@@ -7,6 +7,7 @@ namespace Tests\CrisperCode\Sentry;
 use CrisperCode\Sentry\SentryMiddleware;
 use CrisperCode\Sentry\Tracing;
 use PHPUnit\Framework\TestCase;
+use Tests\CrisperCode\Support\RecordingTransport;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
@@ -15,9 +16,8 @@ use Sentry\Event;
 use Sentry\EventType;
 use Sentry\State\Hub;
 use Sentry\State\HubInterface;
-use Sentry\Transport\Result;
-use Sentry\Transport\ResultStatus;
-use Sentry\Transport\TransportInterface;
+use Sentry\State\Scope;
+use Slim\Exception\HttpException;
 use Slim\Exception\HttpForbiddenException;
 use Slim\Exception\HttpNotFoundException;
 use Slim\Psr7\Factory\ResponseFactory;
@@ -25,34 +25,16 @@ use Slim\Psr7\Factory\ServerRequestFactory;
 
 class SentryMiddlewareTest extends TestCase
 {
-    /** @var list<Event> */
-    private array $sent = [];
+    private RecordingTransport $transport;
 
     private HubInterface $hub;
 
     protected function setUp(): void
     {
-        $this->sent = [];
+        $this->transport = new RecordingTransport();
         Tracing::drainPreRequest();
 
-        $transport = new class ($this->sent) implements TransportInterface {
-            /** @param list<Event> $sent */
-            public function __construct(private array &$sent)
-            {
-            }
-
-            public function send(Event $event): Result
-            {
-                $this->sent[] = $event;
-
-                return new Result(ResultStatus::success(), $event);
-            }
-
-            public function close(?int $timeout = null): Result
-            {
-                return new Result(ResultStatus::success());
-            }
-        };
+        $transport = $this->transport;
 
         $client = ClientBuilder::create([
             'dsn' => 'https://key@example.ingest.de.sentry.io/1',
@@ -71,17 +53,7 @@ class SentryMiddlewareTest extends TestCase
             'dsn' => 'https://key@example.ingest.de.sentry.io/1',
             'traces_sample_rate' => 0.0,
             'default_integrations' => false,
-        ])->setTransport(new class implements TransportInterface {
-            public function send(Event $event): Result
-            {
-                return new Result(ResultStatus::success(), $event);
-            }
-
-            public function close(?int $timeout = null): Result
-            {
-                return new Result(ResultStatus::success());
-            }
-        })->getClient();
+        ])->setTransport(new RecordingTransport())->getClient();
 
         return new Hub($client);
     }
@@ -122,7 +94,7 @@ class SentryMiddlewareTest extends TestCase
     /** @return list<Event> */
     private function eventsOfType(EventType $type): array
     {
-        return array_values(array_filter($this->sent, static fn(Event $e): bool => $e->getType() === $type));
+        return array_values(array_filter($this->transport->sent, static fn(Event $e): bool => $e->getType() === $type));
     }
 
     public function testPassesTheResponseThroughUntouched(): void
@@ -378,13 +350,75 @@ class SentryMiddlewareTest extends TestCase
         $response = (new SentryMiddleware(new Hub()))->process($this->request(), $this->handlerReturning(200));
 
         self::assertSame(200, $response->getStatusCode());
-        self::assertSame([], $this->sent);
+        self::assertSame([], $this->transport->sent);
     }
 
     public function testEveryPathIsTracedUnlessToldOtherwise(): void
     {
         (new SentryMiddleware($this->hub))->process($this->request('GET', '/health'), $this->handlerReturning(200));
 
-        self::assertCount(1, $this->sent);
+        self::assertCount(1, $this->transport->sent);
+    }
+
+    public function testAClientErrorIsNotRecordedAsAFailedTransaction(): void
+    {
+        try {
+            (new SentryMiddleware($this->hub))->process(
+                $this->request(),
+                $this->handlerThrowing(new HttpNotFoundException($this->request()))
+            );
+        } catch (HttpNotFoundException) {
+            // expected
+        }
+
+        $trace = $this->eventsOfType(EventType::transaction())[0]->getContexts()['trace'];
+
+        self::assertSame('not_found', $trace['status']);
+        self::assertSame(404, $trace['data']['http.response.status_code']);
+    }
+
+    public function testAnHttpExceptionWithNoStatusIsReportedAsAFault(): void
+    {
+        try {
+            (new SentryMiddleware($this->hub))->process(
+                $this->request(),
+                $this->handlerThrowing(new HttpException($this->request(), 'upstream failed'))
+            );
+        } catch (HttpException) {
+            // expected
+        }
+
+        self::assertCount(1, $this->eventsOfType(EventType::event()));
+    }
+
+    public function testOneRequestsScopeDoesNotReachTheNextRequestsErrors(): void
+    {
+        $middleware = new SentryMiddleware($this->hub);
+        $hub = $this->hub;
+
+        $tagging = new class ($hub) implements RequestHandlerInterface {
+            public function __construct(private HubInterface $hub)
+            {
+            }
+
+            public function handle(ServerRequestInterface $request): ResponseInterface
+            {
+                $this->hub->configureScope(static function (Scope $scope): void {
+                    $scope->setTag('from', 'first-request');
+                });
+
+                return (new ResponseFactory())->createResponse(200);
+            }
+        };
+
+        $middleware->process($this->request(), $tagging);
+
+        try {
+            $middleware->process($this->request(), $this->handlerThrowing(new \RuntimeException('boom')));
+        } catch (\RuntimeException) {
+            // expected
+        }
+
+        self::assertArrayNotHasKey('from', $this->eventsOfType(EventType::event())[0]->getTags());
     }
 }

@@ -97,31 +97,7 @@ final class Tracing
      */
     public static function span(string $op, string $description, \Closure $body): mixed
     {
-        $hub = SentrySdk::getCurrentHub();
-        $parent = $hub->getSpan();
-
-        if (!$parent instanceof Span || $parent->getSampled() !== true) {
-            return $body();
-        }
-
-        $span = $parent->startChild(
-            SpanContext::make()
-                ->setOp($op)
-                ->setDescription($description)
-        );
-
-        $hub->setSpan($span);
-
-        try {
-            return $body();
-        } catch (\Throwable $e) {
-            $span->setStatus(SpanStatus::internalError());
-
-            throw $e;
-        } finally {
-            $span->finish();
-            $hub->setSpan($parent);
-        }
+        return self::child($op, $description, static fn(?Span $span): mixed => $body());
     }
 
     /**
@@ -136,27 +112,7 @@ final class Tracing
      */
     public static function http(string $method, string $url, \Closure $request): mixed
     {
-        $hub = SentrySdk::getCurrentHub();
-        $parent = $hub->getSpan();
-
-        if (!$parent instanceof Span || $parent->getSampled() !== true) {
-            return $request(null);
-        }
-
-        $span = $parent->startChild(
-            SpanContext::make()
-                ->setOp('http.client')
-                ->setDescription($method . ' ' . self::scrubUrl($url))
-        );
-
-        $hub->setSpan($span);
-
-        try {
-            return $request($span);
-        } finally {
-            $span->finish();
-            $hub->setSpan($parent);
-        }
+        return self::child('http.client', $method . ' ' . self::scrubUrl($url), $request);
     }
 
     /**
@@ -164,12 +120,16 @@ final class Tracing
      *
      * @param string $query the parameterised template, never the bound values
      */
-    public static function recordQuery(string $query, float $startedAt, ?int $rows, ?float $executeMs = null): void
-    {
-        $hub = SentrySdk::getCurrentHub();
-        $parent = $hub->getSpan();
+    public static function recordQuery(
+        string $query,
+        float $startedAt,
+        ?int $rows,
+        ?float $executeMs = null,
+        bool $failed = false,
+    ): void {
+        $parent = self::sampledParent();
 
-        if (!$parent instanceof Span || $parent->getSampled() !== true) {
+        if (!$parent instanceof Span) {
             return;
         }
 
@@ -190,6 +150,9 @@ final class Tracing
         if ($data !== []) {
             $span->setData($data);
         }
+        if ($failed) {
+            $span->setStatus(SpanStatus::internalError());
+        }
 
         $span->finish(microtime(true));
     }
@@ -207,5 +170,49 @@ final class Tracing
         $port = isset($parts['port']) ? ':' . $parts['port'] : '';
 
         return $scheme . $parts['host'] . $port . ($parts['path'] ?? '');
+    }
+
+    /** The open span to attach children to, or null when nothing is being traced. */
+    private static function sampledParent(): ?Span
+    {
+        $parent = SentrySdk::getCurrentHub()->getSpan();
+
+        return $parent instanceof Span && $parent->getSampled() === true ? $parent : null;
+    }
+
+    /**
+     * @template T
+     *
+     * @param \Closure(?Span): T $body
+     *
+     * @return T
+     */
+    private static function child(string $op, string $description, \Closure $body): mixed
+    {
+        $parent = self::sampledParent();
+
+        if (!$parent instanceof Span) {
+            return $body(null);
+        }
+
+        $hub = SentrySdk::getCurrentHub();
+        $span = $parent->startChild(
+            SpanContext::make()
+                ->setOp($op)
+                ->setDescription($description)
+        );
+
+        $hub->setSpan($span);
+
+        try {
+            return $body($span);
+        } catch (\Throwable $e) {
+            $span->setStatus(SpanStatus::internalError());
+
+            throw $e;
+        } finally {
+            $span->finish();
+            $hub->setSpan($parent);
+        }
     }
 }

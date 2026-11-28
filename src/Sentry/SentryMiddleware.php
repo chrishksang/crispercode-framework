@@ -8,6 +8,7 @@ use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\MiddlewareInterface;
 use Psr\Http\Server\RequestHandlerInterface;
+use Sentry\ClientInterface;
 use Sentry\State\HubInterface;
 use Sentry\Tracing\SpanStatus;
 use Sentry\Tracing\Transaction;
@@ -36,11 +37,28 @@ final readonly class SentryMiddleware implements MiddlewareInterface
 
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
+        // A scope per request: under worker mode the hub outlives the request,
+        // and one request's context must not ride along on the next one's errors.
+        $this->hub->pushScope();
+
+        try {
+            return $this->handle($request, $handler);
+        } finally {
+            $this->hub->popScope();
+        }
+    }
+
+    private function handle(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
+    {
         // Drained even on an untraced path, so a once-per-worker measurement
         // cannot attach itself to a later request.
         $preRequest = Tracing::drainPreRequest();
 
-        if (in_array($request->getUri()->getPath(), $this->untracedPaths, true)) {
+        // No client means no DSN: skip building a transaction nothing will send.
+        if (
+            !$this->hub->getClient() instanceof ClientInterface
+            || in_array($request->getUri()->getPath(), $this->untracedPaths, true)
+        ) {
             return $this->reportingOnly($request, $handler);
         }
 
@@ -68,8 +86,6 @@ final readonly class SentryMiddleware implements MiddlewareInterface
             }
         }
 
-        // Restored rather than nulled: under worker mode the hub outlives the request.
-        $previousSpan = $this->hub->getSpan();
         $this->hub->setSpan($transaction);
 
         try {
@@ -80,13 +96,14 @@ final readonly class SentryMiddleware implements MiddlewareInterface
         } catch (\Throwable $e) {
             if ($this->isServerFault($e)) {
                 $this->hub->captureException($e);
+                $transaction->setStatus(SpanStatus::internalError());
+            } else {
+                $transaction->setHttpStatus($e->getCode());
             }
-            $transaction->setStatus(SpanStatus::internalError());
 
             throw $e;
         } finally {
             $this->finishAndMeasure($transaction);
-            $this->hub->setSpan($previousSpan);
         }
     }
 
@@ -121,13 +138,11 @@ final readonly class SentryMiddleware implements MiddlewareInterface
         }
     }
 
-    /** A 4xx is a fact about the request, not a fault; an HttpException can still carry a 5xx. */
+    /** A 4xx is a fact about the request, not a fault. Anything else, including an HttpException with no code, is ours. */
     private function isServerFault(\Throwable $throwable): bool
     {
-        if ($throwable instanceof HttpException) {
-            return $throwable->getCode() >= 500;
-        }
-
-        return true;
+        return !$throwable instanceof HttpException
+            || $throwable->getCode() < 400
+            || $throwable->getCode() >= 500;
     }
 }

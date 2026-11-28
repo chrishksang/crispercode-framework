@@ -12,40 +12,19 @@ use Sentry\SentrySdk;
 use Sentry\State\Hub;
 use Sentry\State\HubInterface;
 use Sentry\Tracing\Span;
-use Sentry\Transport\Result;
-use Sentry\Transport\ResultStatus;
-use Sentry\Transport\TransportInterface;
 
 trait RecordsSpans
 {
-    /** @var list<Event> */
-    private array $sentEvents = [];
+    private RecordingTransport $transport;
 
     private ?HubInterface $hubBeforeSpanCapture = null;
 
     private function captureSpans(): void
     {
-        $this->sentEvents = [];
+        $this->transport = new RecordingTransport();
         $this->hubBeforeSpanCapture = SentrySdk::getCurrentHub();
 
-        $transport = new class ($this->sentEvents) implements TransportInterface {
-            /** @param list<Event> $sent */
-            public function __construct(private array &$sent)
-            {
-            }
-
-            public function send(Event $event): Result
-            {
-                $this->sent[] = $event;
-
-                return new Result(ResultStatus::success(), $event);
-            }
-
-            public function close(?int $timeout = null): Result
-            {
-                return new Result(ResultStatus::success());
-            }
-        };
+        $transport = $this->transport;
 
         SentrySdk::setCurrentHub(new Hub(
             ClientBuilder::create([
@@ -70,12 +49,12 @@ trait RecordsSpans
      */
     private function spansRecordedBy(\Closure $body): array
     {
-        $before = count($this->sentEvents);
+        $before = count($this->transport->sent);
 
         Tracing::transaction('a-request', 'http.server', $body);
 
         $transactions = array_values(array_filter(
-            array_slice($this->sentEvents, $before),
+            array_slice($this->transport->sent, $before),
             static fn(Event $e): bool => $e->getType() === EventType::transaction()
         ));
 

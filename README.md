@@ -134,7 +134,7 @@ Pass another path to `ServerRuntime::fromEnvironment()` if the file lives elsewh
 `CrisperCode\Sentry` reports errors and traces to [Sentry](https://sentry.io). It is optional: install the SDK in the app to use it.
 
 ```bash
-composer require sentry/sentry
+composer require sentry/sentry:^4.31
 ```
 
 | Class | Does |
@@ -170,8 +170,19 @@ if ($sentry->enabled()) {
     QueryTracing::install($db);
 }
 
-// In the Logger factory:
+// In the Logger factory. Two optional arguments set the minimum levels
+// (issues from Warning, logs from Info by default):
 SentrySetup::pushLogHandlers($logger, $sentry, $hub);
+
+// Optional: wrap the configured view and auth service to trace them.
+Twig::class => factory(fn (...): Twig => new TracedTwig($twig)),   // wrap last
+AuthService::class => factory(fn (...): AuthService => new TracedAuthService(...)),
+
+// Console commands. The last argument of each overrides the command name.
+SentryTestCommand::class => factory(fn (SentryConfig $sentry, HubInterface $hub, BuildInfo $build) =>
+    new SentryTestCommand($sentry, $hub, $build->environment, $build->release('myapp'))),
+SentryCheckInCommand::class => factory(fn (SentryConfig $sentry, HubInterface $hub) =>
+    new SentryCheckInCommand($sentry, $hub, ['nightly-backup' => new MonitorConfig(...)])),
 
 // After $containerBuilder->build(), before anything resolves a hub:
 SentrySetup::init(
@@ -193,6 +204,8 @@ Console commands and queue handlers have no middleware, so they open their own t
 ```php
 Tracing::transaction('queue reports:build', 'queue.process', fn () => $this->build($payload));
 ```
+
+Log records sent through `pushLogHandlers()` are buffered. Under FrankenPHP worker mode or in a queue worker, call `\Sentry\flush()` after each request or job, or they are not delivered until the process exits.
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 

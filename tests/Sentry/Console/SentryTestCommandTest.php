@@ -7,26 +7,22 @@ namespace Tests\CrisperCode\Sentry\Console;
 use CrisperCode\Sentry\Console\SentryTestCommand;
 use CrisperCode\Sentry\SentryConfig;
 use PHPUnit\Framework\TestCase;
+use Tests\CrisperCode\Support\RecordingTransport;
 use Sentry\ClientBuilder;
-use Sentry\Event;
 use Sentry\State\Hub;
 use Sentry\State\HubInterface;
-use Sentry\Transport\Result;
-use Sentry\Transport\ResultStatus;
-use Sentry\Transport\TransportInterface;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 
 class SentryTestCommandTest extends TestCase
 {
-    private const DSN = 'https://abc123secret@o1.ingest.de.sentry.io/4512';
+    private const string DSN = 'https://abc123secret@o1.ingest.de.sentry.io/4512';
 
-    /** @var list<Event> */
-    private array $sent = [];
+    private RecordingTransport $transport;
 
     protected function setUp(): void
     {
-        $this->sent = [];
+        $this->transport = new RecordingTransport();
         putenv('COLUMNS=200');
     }
 
@@ -37,29 +33,7 @@ class SentryTestCommandTest extends TestCase
 
     private function hub(bool $transportAccepts = true): HubInterface
     {
-        $transport = new class ($this->sent, $transportAccepts) implements TransportInterface {
-            /** @param list<Event> $sent */
-            public function __construct(private array &$sent, private bool $accepts)
-            {
-            }
-
-            public function send(Event $event): Result
-            {
-                $this->sent[] = $event;
-
-                // A refused send returns no event, which is exactly how the
-                // SDK reports "this did not reach Sentry": captureMessage()
-                // then hands back a null event id.
-                return $this->accepts
-                    ? new Result(ResultStatus::success(), $event)
-                    : new Result(ResultStatus::failed());
-            }
-
-            public function close(?int $timeout = null): Result
-            {
-                return new Result(ResultStatus::success());
-            }
-        };
+        $transport = $this->transport = new RecordingTransport($transportAccepts);
 
         return new Hub(
             ClientBuilder::create(['dsn' => self::DSN, 'default_integrations' => false])
@@ -110,7 +84,7 @@ class SentryTestCommandTest extends TestCase
     {
         $this->tester(new SentryConfig(dsn: self::DSN))->execute([]);
 
-        self::assertSame([], $this->sent);
+        self::assertSame([], $this->transport->sent);
     }
 
     public function testSendPublishesATestEventAndPrintsItsId(): void
@@ -118,9 +92,9 @@ class SentryTestCommandTest extends TestCase
         $tester = $this->tester(new SentryConfig(dsn: self::DSN));
 
         self::assertSame(Command::SUCCESS, $tester->execute(['--send' => true]));
-        self::assertCount(1, $this->sent);
+        self::assertCount(1, $this->transport->sent);
 
-        $eventId = (string) $this->sent[0]->getId();
+        $eventId = (string) $this->transport->sent[0]->getId();
         self::assertStringContainsString($eventId, $tester->getDisplay());
     }
 
@@ -128,7 +102,7 @@ class SentryTestCommandTest extends TestCase
     {
         $this->tester(new SentryConfig(dsn: self::DSN))->execute(['--send' => true]);
 
-        self::assertStringContainsString('sentry:test', (string) $this->sent[0]->getMessage());
+        self::assertStringContainsString('sentry:test', (string) $this->transport->sent[0]->getMessage());
     }
 
     public function testSendFailsWhenTheEventIsNotAccepted(): void
@@ -144,7 +118,7 @@ class SentryTestCommandTest extends TestCase
         $tester = $this->tester(new SentryConfig(), new Hub());
 
         self::assertSame(Command::FAILURE, $tester->execute(['--send' => true]));
-        self::assertSame([], $this->sent);
+        self::assertSame([], $this->transport->sent);
     }
 
     public function testReportsABuildWithNoReleaseAsUntagged(): void
@@ -159,6 +133,6 @@ class SentryTestCommandTest extends TestCase
     {
         $this->tester(new SentryConfig(dsn: self::DSN), name: 'app:sentry:test')->execute(['--send' => true]);
 
-        self::assertStringContainsString('app:sentry:test - test event', (string) $this->sent[0]->getMessage());
+        self::assertStringContainsString('app:sentry:test - test event', (string) $this->transport->sent[0]->getMessage());
     }
 }

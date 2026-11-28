@@ -6,7 +6,9 @@ namespace Tests\CrisperCode\Sentry;
 
 use CrisperCode\Sentry\SentryConfig;
 use CrisperCode\Sentry\SentrySetup;
+use Monolog\Level;
 use Monolog\Logger;
+use Monolog\LogRecord;
 use PHPUnit\Framework\TestCase;
 use Sentry\Monolog\ExceptionToSentryIssueHandler;
 use Sentry\Monolog\LogsHandler;
@@ -40,6 +42,25 @@ class SentrySetupTest extends TestCase
             [LogsHandler::class, ExceptionToSentryIssueHandler::class],
             array_map(get_class(...), $logger->getHandlers())
         );
+    }
+
+    public function testTheHandlerLevelsCanBeRaised(): void
+    {
+        $logger = new Logger('test');
+
+        SentrySetup::pushLogHandlers(
+            $logger,
+            new SentryConfig(dsn: self::DSN),
+            new Hub(),
+            Level::Error,
+            Level::Warning,
+        );
+
+        [$logs, $issues] = $logger->getHandlers();
+
+        self::assertFalse($logs->isHandling(new LogRecord(new \DateTimeImmutable(), 'test', Level::Info, 'm')));
+        self::assertTrue($logs->isHandling(new LogRecord(new \DateTimeImmutable(), 'test', Level::Warning, 'm')));
+        self::assertFalse($issues->isHandling(new LogRecord(new \DateTimeImmutable(), 'test', Level::Warning, 'm')));
     }
 
     public function testLogsCanBeTurnedOffOnTheirOwn(): void

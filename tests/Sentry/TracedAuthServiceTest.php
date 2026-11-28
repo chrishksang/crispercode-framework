@@ -6,7 +6,6 @@ namespace Tests\CrisperCode\Sentry;
 
 use CrisperCode\Sentry\TracedAuthService;
 use CrisperCode\EntityManager\RememberTokenManager;
-use CrisperCode\Service\AuthService;
 use PHPUnit\Framework\TestCase;
 use Tests\CrisperCode\Support\RecordsSpans;
 

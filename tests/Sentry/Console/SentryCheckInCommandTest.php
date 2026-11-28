@@ -7,31 +7,27 @@ namespace Tests\CrisperCode\Sentry\Console;
 use CrisperCode\Sentry\Console\SentryCheckInCommand;
 use CrisperCode\Sentry\SentryConfig;
 use PHPUnit\Framework\TestCase;
+use Tests\CrisperCode\Support\RecordingTransport;
 use Sentry\CheckIn;
 use Sentry\ClientBuilder;
-use Sentry\Event;
 use Sentry\MonitorConfig;
 use Sentry\MonitorSchedule;
 use Sentry\State\Hub;
 use Sentry\State\HubInterface;
-use Sentry\Transport\Result;
-use Sentry\Transport\ResultStatus;
-use Sentry\Transport\TransportInterface;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 
 class SentryCheckInCommandTest extends TestCase
 {
-    private const DSN = 'https://key@example.ingest.de.sentry.io/1';
+    private const string DSN = 'https://key@example.ingest.de.sentry.io/1';
 
     private const string MONITOR = 'nightly-backup';
 
-    /** @var list<Event> */
-    private array $sent = [];
+    private RecordingTransport $transport;
 
     protected function setUp(): void
     {
-        $this->sent = [];
+        $this->transport = new RecordingTransport();
         putenv('COLUMNS=200');
     }
 
@@ -42,24 +38,7 @@ class SentryCheckInCommandTest extends TestCase
 
     private function hub(): HubInterface
     {
-        $transport = new class ($this->sent) implements TransportInterface {
-            /** @param list<Event> $sent */
-            public function __construct(private array &$sent)
-            {
-            }
-
-            public function send(Event $event): Result
-            {
-                $this->sent[] = $event;
-
-                return new Result(ResultStatus::success(), $event);
-            }
-
-            public function close(?int $timeout = null): Result
-            {
-                return new Result(ResultStatus::success());
-            }
-        };
+        $transport = $this->transport;
 
         return new Hub(
             ClientBuilder::create(['dsn' => self::DSN, 'default_integrations' => false])
@@ -83,8 +62,8 @@ class SentryCheckInCommandTest extends TestCase
 
     private function checkIn(): CheckIn
     {
-        self::assertCount(1, $this->sent, 'expected exactly one check-in to have been sent');
-        $checkIn = $this->sent[0]->getCheckIn();
+        self::assertCount(1, $this->transport->sent, 'expected exactly one check-in to have been sent');
+        $checkIn = $this->transport->sent[0]->getCheckIn();
         self::assertInstanceOf(CheckIn::class, $checkIn);
 
         return $checkIn;
@@ -145,6 +124,13 @@ class SentryCheckInCommandTest extends TestCase
         self::assertSame(92.5, $checkIn->getDuration());
     }
 
+    public function testAnEmptyCheckInIdStartsAFreshCheckIn(): void
+    {
+        $this->tester()->execute(['slug' => self::MONITOR, '--status' => 'ok', '--check-in-id' => '']);
+
+        self::assertMatchesRegularExpression('/^[0-9a-f]{32}$/', $this->checkIn()->getId());
+    }
+
     public function testReportsAFailedRun(): void
     {
         $this->tester()->execute(['slug' => self::MONITOR, '--status' => 'error']);
@@ -165,7 +151,7 @@ class SentryCheckInCommandTest extends TestCase
         // sentence, and says so on stderr where it cannot corrupt that.
         self::assertSame('', trim($tester->getDisplay()));
         self::assertStringContainsString('not configured', $tester->getErrorOutput());
-        self::assertSame([], $this->sent);
+        self::assertSame([], $this->transport->sent);
     }
 
     /** @return list<array{array<string, string>}> */
@@ -183,6 +169,6 @@ class SentryCheckInCommandTest extends TestCase
         $tester = $this->tester();
 
         self::assertSame(Command::FAILURE, $tester->execute($arguments));
-        self::assertSame([], $this->sent);
+        self::assertSame([], $this->transport->sent);
     }
 }

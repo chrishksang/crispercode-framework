@@ -31,6 +31,9 @@
     "suggest": {
         "sentry/sentry": "Required by CrisperCode\\Sentry (error reporting and tracing), ^4.31"
     },
+    "conflict": {
+        "sentry/sentry": "<4.31"
+    },
     "autoload": {
         "psr-4": {
             "CrisperCode\\": "src/"

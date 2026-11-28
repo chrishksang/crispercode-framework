@@ -25,14 +25,10 @@ use Symfony\Component\Console\Output\OutputInterface;
  */
 #[AsCommand(
     name: 'sentry:checkin',
-    description: 'Send a Sentry cron check-in for one of the scheduled jobs'
+    description: 'Send a Sentry cron check-in for a monitored job'
 )]
 class SentryCheckInCommand extends Command
 {
-    private const string STATUS_IN_PROGRESS = 'in_progress';
-    private const string STATUS_OK = 'ok';
-    private const string STATUS_ERROR = 'error';
-
     /**
      * @param array<string, MonitorConfig> $monitors monitor slug => its schedule
      * @param ?string                      $name     overrides the command name
@@ -82,22 +78,24 @@ class SentryCheckInCommand extends Command
         }
 
         $duration = $input->getOption('duration');
-        $checkInId = $this->hub->captureCheckIn(
+        // An empty id is what a script passes when its opening check-in printed nothing.
+        $checkInId = trim((string) $input->getOption('check-in-id'));
+        $sentId = $this->hub->captureCheckIn(
             $slug,
             $status,
             is_numeric($duration) ? (float) $duration : null,
             $this->monitors[$slug],
-            $input->getOption('check-in-id') !== null ? (string) $input->getOption('check-in-id') : null
+            $checkInId === '' ? null : $checkInId
         );
         $this->hub->getClient()?->flush();
 
-        if ($checkInId === null) {
+        if ($sentId === null) {
             $errors->writeln('<comment>Sentry did not accept the check-in.</comment>');
 
             return Command::SUCCESS;
         }
 
-        $output->writeln($checkInId);
+        $output->writeln($sentId);
 
         return Command::SUCCESS;
     }
@@ -105,9 +103,9 @@ class SentryCheckInCommand extends Command
     private function status(string $status): ?CheckInStatus
     {
         return match ($status) {
-            self::STATUS_IN_PROGRESS => CheckInStatus::inProgress(),
-            self::STATUS_OK => CheckInStatus::ok(),
-            self::STATUS_ERROR => CheckInStatus::error(),
+            'in_progress' => CheckInStatus::inProgress(),
+            'ok' => CheckInStatus::ok(),
+            'error' => CheckInStatus::error(),
             default => null,
         };
     }

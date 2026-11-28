@@ -35,7 +35,8 @@ final class QueryTracing
                 is_string($args['query'] ?? null) ? $args['query'] : '(unknown query)',
                 $queryStartedAt,
                 is_int($args['rows'] ?? null) ? $args['rows'] : null,
-                is_numeric($args['runtime'] ?? null) ? (float) $args['runtime'] : null
+                is_numeric($args['runtime'] ?? null) ? (float) $args['runtime'] : null,
+                ($args['exception'] ?? null) instanceof \Throwable
             );
         });
     }

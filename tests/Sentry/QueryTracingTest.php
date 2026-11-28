@@ -10,6 +10,7 @@ use MeekroDB;
 use MeekroDBException;
 use Pdo\Sqlite;
 use PHPUnit\Framework\TestCase;
+use Tests\CrisperCode\Support\RecordingTransport;
 use Sentry\ClientBuilder;
 use Sentry\Event;
 use Sentry\EventType;
@@ -17,40 +18,19 @@ use Sentry\SentrySdk;
 use Sentry\State\Hub;
 use Sentry\State\HubInterface;
 use Sentry\Tracing\Span;
-use Sentry\Transport\Result;
-use Sentry\Transport\ResultStatus;
-use Sentry\Transport\TransportInterface;
 
 class QueryTracingTest extends TestCase
 {
-    /** @var list<Event> */
-    private array $sent = [];
+    private RecordingTransport $transport;
 
     private HubInterface $originalHub;
 
     protected function setUp(): void
     {
-        $this->sent = [];
+        $this->transport = new RecordingTransport();
         $this->originalHub = SentrySdk::getCurrentHub();
 
-        $transport = new class ($this->sent) implements TransportInterface {
-            /** @param list<Event> $sent */
-            public function __construct(private array &$sent)
-            {
-            }
-
-            public function send(Event $event): Result
-            {
-                $this->sent[] = $event;
-
-                return new Result(ResultStatus::success(), $event);
-            }
-
-            public function close(?int $timeout = null): Result
-            {
-                return new Result(ResultStatus::success());
-            }
-        };
+        $transport = $this->transport;
 
         SentrySdk::setCurrentHub(new Hub(
             ClientBuilder::create([
@@ -64,15 +44,13 @@ class QueryTracingTest extends TestCase
     protected function tearDown(): void
     {
         SentrySdk::setCurrentHub($this->originalHub);
-        // Static, and so shared with every other test class in the suite.
-        Tracing::drainPreRequest();
     }
 
     /** @return list<Span> */
     private function spansOfLastTransaction(): array
     {
         $transactions = array_values(array_filter(
-            $this->sent,
+            $this->transport->sent,
             static fn(Event $e): bool => $e->getType() === EventType::transaction()
         ));
 
@@ -162,6 +140,8 @@ class QueryTracingTest extends TestCase
         $spans = $this->spansOfLastTransaction();
 
         self::assertCount(2, $spans);
+        self::assertSame('internal_error', (string) $spans[0]->getStatus());
+        self::assertNull($spans[1]->getStatus());
         self::assertSame('SELECT * FROM seed', $spans[1]->getDescription());
 
         // Milliseconds is what a SELECT off an empty in-memory table costs;

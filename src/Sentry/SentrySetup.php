@@ -41,17 +41,25 @@ final class SentrySetup
      * Sends logged exceptions to Sentry as issues and, when enabled, other
      * records to Sentry logs. Both handlers bubble, so existing handlers
      * still receive everything.
+     *
+     * Log records are buffered: a long-lived worker must call \Sentry\flush()
+     * after each request or job, or they wait until the process exits.
      */
-    public static function pushLogHandlers(Logger $logger, SentryConfig $config, HubInterface $hub): void
-    {
+    public static function pushLogHandlers(
+        Logger $logger,
+        SentryConfig $config,
+        HubInterface $hub,
+        Level $issueLevel = Level::Warning,
+        Level $logLevel = Level::Info,
+    ): void {
         if (!$config->enabled()) {
             return;
         }
 
-        $logger->pushHandler(new ExceptionToSentryIssueHandler($hub, Level::Warning));
+        $logger->pushHandler(new ExceptionToSentryIssueHandler($hub, $issueLevel));
 
         if ($config->enableLogs) {
-            $logger->pushHandler(new LogsHandler(Level::Info));
+            $logger->pushHandler(new LogsHandler($logLevel));
         }
     }
 }

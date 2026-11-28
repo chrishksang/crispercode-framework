@@ -6,6 +6,7 @@ namespace Tests\CrisperCode\Sentry;
 
 use CrisperCode\Sentry\Tracing;
 use PHPUnit\Framework\TestCase;
+use Tests\CrisperCode\Support\RecordingTransport;
 use Sentry\ClientBuilder;
 use Sentry\Event;
 use Sentry\EventType;
@@ -13,41 +14,19 @@ use Sentry\SentrySdk;
 use Sentry\State\Hub;
 use Sentry\State\HubInterface;
 use Sentry\Tracing\Span;
-use Sentry\Tracing\TransactionContext;
-use Sentry\Transport\Result;
-use Sentry\Transport\ResultStatus;
-use Sentry\Transport\TransportInterface;
 
 class TracingTest extends TestCase
 {
-    /** @var list<Event> */
-    private array $sent = [];
+    private RecordingTransport $transport;
 
     private HubInterface $originalHub;
 
     protected function setUp(): void
     {
-        $this->sent = [];
+        $this->transport = new RecordingTransport();
         $this->originalHub = SentrySdk::getCurrentHub();
 
-        $transport = new class ($this->sent) implements TransportInterface {
-            /** @param list<Event> $sent */
-            public function __construct(private array &$sent)
-            {
-            }
-
-            public function send(Event $event): Result
-            {
-                $this->sent[] = $event;
-
-                return new Result(ResultStatus::success(), $event);
-            }
-
-            public function close(?int $timeout = null): Result
-            {
-                return new Result(ResultStatus::success());
-            }
-        };
+        $transport = $this->transport;
 
         SentrySdk::setCurrentHub(new Hub(
             ClientBuilder::create([
@@ -82,7 +61,7 @@ class TracingTest extends TestCase
     private function rawSpansOfLastTransaction(): array
     {
         $transactions = array_values(array_filter(
-            $this->sent,
+            $this->transport->sent,
             static fn(Event $e): bool => $e->getType() === EventType::transaction()
         ));
 
@@ -91,13 +70,13 @@ class TracingTest extends TestCase
         return $transactions[0]->getSpans();
     }
 
-    // --- transaction() -----------------------------------------------------
-
     /** A declared return type, so static analysis does not treat the calling closure as never returning. */
     private static function boom(string $message): string
     {
         throw new \RuntimeException($message);
     }
+
+    // --- transaction() -----------------------------------------------------
 
     public function testTransactionReturnsWhatTheBodyReturns(): void
     {
@@ -108,7 +87,7 @@ class TracingTest extends TestCase
     {
         Tracing::transaction('reports:build-report', 'queue.process', static fn(): int => 1);
 
-        $transactions = array_filter($this->sent, static fn(Event $e): bool => $e->getType() === EventType::transaction());
+        $transactions = array_filter($this->transport->sent, static fn(Event $e): bool => $e->getType() === EventType::transaction());
 
         self::assertCount(1, $transactions);
         self::assertSame('reports:build-report', reset($transactions)->getTransaction());
@@ -125,7 +104,7 @@ class TracingTest extends TestCase
             self::assertSame('boom', $e->getMessage());
         }
 
-        self::assertCount(1, array_filter($this->sent, static fn(Event $e): bool => $e->getType() === EventType::transaction()));
+        self::assertCount(1, array_filter($this->transport->sent, static fn(Event $e): bool => $e->getType() === EventType::transaction()));
     }
 
     public function testTransactionLeavesTheHubAsItFoundIt(): void
@@ -311,7 +290,10 @@ class TracingTest extends TestCase
             // the transaction still has to carry the span that failed
         }
 
-        self::assertCount(1, $this->spansOfLastTransaction());
+        $spans = $this->rawSpansOfLastTransaction();
+
+        self::assertCount(1, $spans);
+        self::assertSame('internal_error', (string) $spans[0]->getStatus());
     }
 
     public function testHttpRunsTheRequestWithNoTransactionOpen(): void
@@ -327,7 +309,7 @@ class TracingTest extends TestCase
 
         self::assertTrue($ran);
         self::assertSame('body', $result);
-        self::assertSame([], $this->sent);
+        self::assertSame([], $this->transport->sent);
     }
 
     // --- recordQuery() -----------------------------------------------------
@@ -354,7 +336,7 @@ class TracingTest extends TestCase
     {
         Tracing::recordQuery('SELECT 1', microtime(true), 1);
 
-        self::assertSame([], $this->sent);
+        self::assertSame([], $this->transport->sent);
     }
 
     public function testRecordQueryRecordsExecuteMsAndRowCountAsSpanData(): void
