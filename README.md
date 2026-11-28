@@ -161,9 +161,13 @@ use Sentry\State\HubInterface;
 SentryConfig::class => factory(fn (): SentryConfig => SentryConfig::fromEnvironment()),
 // Lazy, so it is resolved after SentrySetup::init() has replaced the global hub.
 HubInterface::class => factory(fn (): HubInterface => SentrySdk::getCurrentHub()),
-SentryMiddleware::class => factory(
-    fn (HubInterface $hub): SentryMiddleware => new SentryMiddleware($hub, untracedPaths: ['/health'])
-),
+// App is the instance Slim's PHP-DI bridge registers; passing its route resolver names
+// transactions by route pattern (`GET /notes/{id}`) rather than one per URL.
+SentryMiddleware::class => factory(fn (HubInterface $hub, App $app): SentryMiddleware => new SentryMiddleware(
+    $hub,
+    untracedPaths: ['/health'],
+    routeResolver: $app->getRouteResolver(),
+)),
 
 // In the MeekroDB factory:
 if ($sentry->enabled()) {
@@ -198,6 +202,8 @@ Add the middleware directly inside Slim's error middleware, which in Slim means 
 $app->add(SentryMiddleware::class);
 $app->addErrorMiddleware(...);
 ```
+
+`Tracing::recordPreRequest('worker.boot_ms', $ms)` notes a duration measured before the request's transaction existed, such as worker boot or `session_start()`; the middleware attaches it to the next sampled transaction as data and a tag. Passing `measureSendCost: true` to the middleware records what sending each sampled transaction cost the same way.
 
 Console commands and queue handlers have no middleware, so they open their own transaction:
 

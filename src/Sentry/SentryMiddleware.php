@@ -15,6 +15,8 @@ use Sentry\Tracing\Transaction;
 use Sentry\Tracing\TransactionContext;
 use Sentry\Tracing\TransactionSource;
 use Slim\Exception\HttpException;
+use Slim\Interfaces\RouteResolverInterface;
+use Slim\Routing\RoutingResults;
 
 /**
  * Reports uncaught request exceptions and opens the request's transaction.
@@ -26,12 +28,18 @@ use Slim\Exception\HttpException;
 final readonly class SentryMiddleware implements MiddlewareInterface
 {
     /**
-     * @param list<string> $untracedPaths exact paths that get no transaction, such as a polled
-     *                                    healthcheck; their exceptions are still reported
+     * @param list<string>            $untracedPaths   exact paths that get no transaction, such as a polled
+     *                                                 healthcheck; their exceptions are still reported
+     * @param ?RouteResolverInterface $routeResolver   names transactions by route pattern (`GET /notes/{id}`)
+     *                                                 instead of raw path; pass `$app->getRouteResolver()`
+     * @param bool                    $measureSendCost records what sending each sampled transaction cost as
+     *                                                 `sentry.transaction_send_ms` on the next one
      */
     public function __construct(
         private HubInterface $hub,
         private array $untracedPaths = [],
+        private ?RouteResolverInterface $routeResolver = null,
+        private bool $measureSendCost = false,
     ) {
     }
 
@@ -62,13 +70,17 @@ final readonly class SentryMiddleware implements MiddlewareInterface
             return $this->reportingOnly($request, $handler);
         }
 
-        // Named by raw path: this runs before routing, so no pattern exists yet.
+        // Opened under the raw path: this runs before routing.
         $transaction = $this->hub->startTransaction(
             TransactionContext::make()
                 ->setName($request->getMethod() . ' ' . $request->getUri()->getPath())
                 ->setSource(TransactionSource::url())
                 ->setOp('http.server')
         );
+
+        if ($transaction->getSampled() === true) {
+            $this->nameByRoute($transaction, $request);
+        }
 
         if ($preRequest !== []) {
             if ($transaction->getSampled() === true) {
@@ -108,6 +120,36 @@ final readonly class SentryMiddleware implements MiddlewareInterface
     }
 
     /**
+     * Without this every id in a URL makes its own transaction name. A path
+     * that matches no route keeps its raw name.
+     */
+    private function nameByRoute(Transaction $transaction, ServerRequestInterface $request): void
+    {
+        if (!$this->routeResolver instanceof RouteResolverInterface) {
+            return;
+        }
+
+        try {
+            $results = $this->routeResolver->computeRoutingResults(
+                $request->getUri()->getPath(),
+                $request->getMethod()
+            );
+            $identifier = $results->getRouteIdentifier();
+
+            if ($results->getRouteStatus() !== RoutingResults::FOUND || $identifier === null) {
+                return;
+            }
+
+            $pattern = $this->routeResolver->resolveRoute($identifier)->getPattern();
+        } catch (\Throwable) {
+            return;
+        }
+
+        $transaction->setName($request->getMethod() . ' ' . $pattern);
+        $transaction->getMetadata()->setSource(TransactionSource::route());
+    }
+
+    /**
      * finish() sends a sampled transaction synchronously. The cost is only
      * known afterwards, so it is reported on the next sampled transaction.
      */
@@ -118,7 +160,7 @@ final readonly class SentryMiddleware implements MiddlewareInterface
         $startedAt = microtime(true);
         $transaction->finish();
 
-        if ($sampled) {
+        if ($sampled && $this->measureSendCost) {
             Tracing::recordPreRequest('sentry.transaction_send_ms', (microtime(true) - $startedAt) * 1000);
         }
     }
