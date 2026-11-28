@@ -1,0 +1,74 @@
+<?php
+
+declare(strict_types=1);
+
+namespace CrisperCode\Diagnostics;
+
+/** Deployed build, from the APP_VERSION / APP_REVISION env vars the image sets. */
+final readonly class BuildInfo
+{
+    private const string RELEASED_VERSION = '/^\d+\.\d+\.\d+\z/';
+
+    private const int SHORT_REVISION_LENGTH = 7;
+
+    /**
+     * @param string $repositoryUrl e.g. https://github.com/owner/repo; must be a constant, never request input
+     */
+    public function __construct(
+        public string $version,
+        public string $revision,
+        public string $environment,
+        public string $repositoryUrl,
+    ) {
+    }
+
+    public static function fromEnvironment(string $environment, string $repositoryUrl): self
+    {
+        return new self(
+            version: self::env('APP_VERSION'),
+            revision: self::env('APP_REVISION'),
+            environment: $environment,
+            repositoryUrl: $repositoryUrl,
+        );
+    }
+
+    /** Validated because it lands in an href; \z because $ also matches before a trailing newline. */
+    public function releaseUrl(): ?string
+    {
+        if (!$this->isReleased()) {
+            return null;
+        }
+
+        return rtrim($this->repositoryUrl, '/') . '/releases/tag/v' . $this->version;
+    }
+
+    public function shortRevision(): ?string
+    {
+        return $this->revision === '' ? null : substr($this->revision, 0, self::SHORT_REVISION_LENGTH);
+    }
+
+    /**
+     * Release name for error trackers, `package@version` or `package@revision`.
+     * Null for an unidentified build, so local runs don't pile into one release.
+     */
+    public function release(string $package): ?string
+    {
+        if ($this->isReleased()) {
+            return $package . '@' . $this->version;
+        }
+
+        return $this->revision === '' ? null : $package . '@' . $this->revision;
+    }
+
+    private function isReleased(): bool
+    {
+        return preg_match(self::RELEASED_VERSION, $this->version) === 1;
+    }
+
+    private static function env(string $name): string
+    {
+        $value = getenv($name);
+
+        return is_string($value) ? $value : '';
+    }
+}
