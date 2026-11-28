@@ -96,7 +96,7 @@ Legacy `MYSQL_*` variables are also supported.
 |---|---|
 | `BuildInfo` | App version, revision and environment, a validated GitHub release URL, and a `package@version` release name for error trackers |
 | `ServerRuntime` | FrankenPHP, Caddy and PHP versions, SAPI, ini limits, extensions, OPcache/JIT, timezone |
-| `DatabaseInfoReader` | Driver and server version from the open connection, plus a fixed set of MySQL/MariaDB status values |
+| `DatabaseInfoReader` | Driver and server version from the open connection, plus a fixed set of MySQL/MariaDB status values. `DatabaseInfo::$status` holds the raw server values by variable name; `labelledStatus()` returns them labelled and formatted for display |
 
 The framework registers nothing itself. Wire the classes in the app's container (PHP-DI shown):
 
@@ -112,6 +112,8 @@ BuildInfo::class => factory(fn (FrameworkConfig $config): BuildInfo => BuildInfo
 ServerRuntime::class => factory(fn (): ServerRuntime => ServerRuntime::fromEnvironment()),
 // DatabaseInfoReader autowires from MeekroDB.
 ```
+
+Unreadable values are null, never a placeholder string, so templates choose their own fallback.
 
 Call `DatabaseInfoReader::read()` on every request rather than caching its result: under FrankenPHP worker mode a container singleton would freeze the values at the worker's first request.
 

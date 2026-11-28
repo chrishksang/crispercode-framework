@@ -15,9 +15,9 @@ class BuildInfoTest extends TestCase
     private function build(
         string $version = '0.4.1',
         string $revision = 'abc1234',
-        string $repositoryUrl = self::REPO,
+        string $githubRepositoryUrl = self::REPO,
     ): BuildInfo {
-        return new BuildInfo($version, $revision, 'production', $repositoryUrl);
+        return new BuildInfo($version, $revision, 'production', $githubRepositoryUrl);
     }
 
     public function testAReleasedVersionLinksToItsGithubRelease(): void
@@ -83,7 +83,7 @@ class BuildInfoTest extends TestCase
         self::assertSame('1.2.3', $info->version);
         self::assertSame('983bda2', $info->shortRevision());
         self::assertSame('production', $info->environment);
-        self::assertSame(self::REPO, $info->repositoryUrl);
+        self::assertSame(self::REPO, $info->githubRepositoryUrl);
     }
 
     public function testWhitespaceAroundTheBuildArgsIsIgnored(): void
@@ -106,7 +106,7 @@ class BuildInfoTest extends TestCase
 
     public function testATrailingSlashOnTheRepositoryUrlIsTolerated(): void
     {
-        $info = $this->build(repositoryUrl: self::REPO . '/');
+        $info = $this->build(githubRepositoryUrl: self::REPO . '/');
 
         self::assertSame(self::REPO . '/releases/tag/v0.4.1', $info->releaseUrl());
     }

@@ -13,23 +13,23 @@ final readonly class BuildInfo
     private const int SHORT_REVISION_LENGTH = 7;
 
     /**
-     * @param string $repositoryUrl GitHub repository, e.g. https://github.com/owner/repo; a constant, never request input
+     * @param string $githubRepositoryUrl GitHub repository, e.g. https://github.com/owner/repo; a constant, never request input
      */
     public function __construct(
         public string $version,
         public string $revision,
         public string $environment,
-        public string $repositoryUrl,
+        public string $githubRepositoryUrl,
     ) {
     }
 
-    public static function fromEnvironment(string $environment, string $repositoryUrl): self
+    public static function fromEnvironment(string $environment, string $githubRepositoryUrl): self
     {
         return new self(
             version: self::env('APP_VERSION'),
             revision: self::env('APP_REVISION'),
             environment: $environment,
-            repositoryUrl: $repositoryUrl,
+            githubRepositoryUrl: $githubRepositoryUrl,
         );
     }
 
@@ -40,7 +40,7 @@ final readonly class BuildInfo
             return null;
         }
 
-        return rtrim($this->repositoryUrl, '/') . '/releases/tag/v' . $this->version;
+        return rtrim($this->githubRepositoryUrl, '/') . '/releases/tag/v' . $this->version;
     }
 
     public function shortRevision(): ?string

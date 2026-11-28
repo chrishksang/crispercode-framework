@@ -21,7 +21,7 @@ final readonly class ServerRuntime
     ];
 
     /**
-     * @param array<string, string>  $limits     ini name => value
+     * @param array<string, ?string> $limits     ini name => value, null when unreadable
      * @param array<string, ?string> $extensions extension name => version, sorted by name
      */
     public function __construct(
@@ -32,7 +32,7 @@ final readonly class ServerRuntime
         public array $limits,
         public array $extensions,
         public bool $opcacheEnabled,
-        public string $jitMode,
+        public ?string $jitMode,
         public string $timezone,
     ) {
     }
@@ -79,7 +79,7 @@ final readonly class ServerRuntime
         return $matched === 1 ? $matches[1] : null;
     }
 
-    /** @return array<string, string> */
+    /** @return array<string, ?string> */
     private static function limits(): array
     {
         $limits = [];
@@ -120,10 +120,10 @@ final readonly class ServerRuntime
         return is_array($status) && ($status['opcache_enabled'] ?? false) === true;
     }
 
-    private static function iniString(string $name): string
+    private static function iniString(string $name): ?string
     {
         $value = ini_get($name);
 
-        return is_string($value) && $value !== '' ? $value : 'unknown';
+        return is_string($value) && $value !== '' ? $value : null;
     }
 }
