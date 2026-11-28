@@ -7,12 +7,13 @@ namespace CrisperCode\Diagnostics;
 /** Deployed build, from the APP_VERSION / APP_REVISION env vars the image sets. */
 final readonly class BuildInfo
 {
+    /** \z because $ also matches before a trailing newline. */
     private const string RELEASED_VERSION = '/^\d+\.\d+\.\d+\z/';
 
     private const int SHORT_REVISION_LENGTH = 7;
 
     /**
-     * @param string $repositoryUrl e.g. https://github.com/owner/repo; must be a constant, never request input
+     * @param string $repositoryUrl GitHub repository, e.g. https://github.com/owner/repo; a constant, never request input
      */
     public function __construct(
         public string $version,
@@ -32,7 +33,7 @@ final readonly class BuildInfo
         );
     }
 
-    /** Validated because it lands in an href; \z because $ also matches before a trailing newline. */
+    /** Null unless the version is exactly X.Y.Z, because it lands in an href. */
     public function releaseUrl(): ?string
     {
         if (!$this->isReleased()) {
@@ -69,6 +70,6 @@ final readonly class BuildInfo
     {
         $value = getenv($name);
 
-        return is_string($value) ? $value : '';
+        return is_string($value) ? trim($value) : '';
     }
 }

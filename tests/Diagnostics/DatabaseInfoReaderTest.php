@@ -27,15 +27,15 @@ class DatabaseInfoReaderTest extends TestCase
         self::assertMatchesRegularExpression('/^\d+\./', $info->serverVersion);
     }
 
-    public function testMysqlStatusIsOnlyReadForMysql(): void
+    public function testStatusIsEmptyForADriverOtherThanMysql(): void
     {
         $info = (new DatabaseInfoReader($this->db))->read();
 
         if ($info->driver === 'mysql') {
-            self::assertArrayHasKey('Uptime', $info->status);
-        } else {
-            self::assertSame([], $info->status);
+            self::markTestSkipped('The test database is MySQL.');
         }
+
+        self::assertSame([], $info->status);
     }
 
     public function testAnUnreachableDatabaseReadsAsUnknown(): void

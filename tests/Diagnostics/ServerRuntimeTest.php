@@ -10,13 +10,17 @@ use PHPUnit\Framework\TestCase;
 
 class ServerRuntimeTest extends TestCase
 {
-    /** Under CLI the frankenphp module is absent, so this exercises the fallback. */
+    private const string VERSION_LINE = "FrankenPHP v1.2.3 PHP 7.8.9 Caddy v4.5.6 h1:fixturehash=\n";
+
+    /** The loaded frankenphp module outranks the line, so its fallback is only checked without it. */
     public function testBothVersionsAreReadOffTheBakedLine(): void
     {
-        $runtime = ServerRuntime::fromVersionLine("FrankenPHP v1.2.3 PHP 7.8.9 Caddy v4.5.6 h1:fixturehash=\n");
+        $runtime = ServerRuntime::fromVersionLine(self::VERSION_LINE);
 
-        self::assertSame('1.2.3', $runtime->frankenphpVersion);
         self::assertSame('4.5.6', $runtime->caddyVersion);
+        if (!extension_loaded('frankenphp')) {
+            self::assertSame('1.2.3', $runtime->frankenphpVersion);
+        }
     }
 
     #[DataProvider('unusableVersionLines')]
@@ -24,8 +28,10 @@ class ServerRuntimeTest extends TestCase
     {
         $runtime = ServerRuntime::fromVersionLine($line);
 
-        self::assertNull($runtime->frankenphpVersion);
         self::assertNull($runtime->caddyVersion);
+        if (!extension_loaded('frankenphp')) {
+            self::assertNull($runtime->frankenphpVersion);
+        }
     }
 
     /** @return array<string, array{?string}> */
@@ -43,18 +49,22 @@ class ServerRuntimeTest extends TestCase
     public function testEachVersionIsReadIndependentlyOfTheOther(): void
     {
         $frankenOnly = ServerRuntime::fromVersionLine('FrankenPHP v1.2.3');
-        self::assertSame('1.2.3', $frankenOnly->frankenphpVersion);
         self::assertNull($frankenOnly->caddyVersion);
+        if (!extension_loaded('frankenphp')) {
+            self::assertSame('1.2.3', $frankenOnly->frankenphpVersion);
+        }
 
         $caddyOnly = ServerRuntime::fromVersionLine('Caddy v4.5.6');
-        self::assertNull($caddyOnly->frankenphpVersion);
         self::assertSame('4.5.6', $caddyOnly->caddyVersion);
+        if (!extension_loaded('frankenphp')) {
+            self::assertNull($caddyOnly->frankenphpVersion);
+        }
     }
 
     public function testFromEnvironmentReadsTheGivenVersionFile(): void
     {
         $file = (string) tempnam(sys_get_temp_dir(), 'version');
-        file_put_contents($file, "FrankenPHP v1.2.3 PHP 7.8.9 Caddy v4.5.6 h1:fixturehash=\n");
+        file_put_contents($file, self::VERSION_LINE);
 
         try {
             $runtime = ServerRuntime::fromEnvironment($file);

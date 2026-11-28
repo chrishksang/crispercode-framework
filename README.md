@@ -125,7 +125,7 @@ Caddy's version is not exposed to PHP, so `ServerRuntime` reads it from a file t
 RUN frankenphp version > /etc/frankenphp-version
 ```
 
-Pass another path to `ServerRuntime::fromEnvironment()` if the file lives elsewhere. A missing or unparseable file reports the versions as unknown.
+Pass another path to `ServerRuntime::fromEnvironment()` if the file lives elsewhere. A missing or unparseable file leaves `caddyVersion` null (and `frankenphpVersion` too, outside the FrankenPHP SAPI).
 
 ## Testing (contributors)
 

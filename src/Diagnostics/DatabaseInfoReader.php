@@ -41,7 +41,7 @@ class DatabaseInfoReader
         return new DatabaseInfo(
             driver: $driver,
             serverVersion: $this->attribute($pdo, PDO::ATTR_SERVER_VERSION),
-            status: $driver === 'mysql' ? $this->mysqlStatus($pdo) : [],
+            status: $driver === 'mysql' ? $this->mysqlStatus() : [],
         );
     }
 
@@ -57,11 +57,10 @@ class DatabaseInfoReader
                 continue;
             }
 
-            $value = (string) $raw[$name];
             $status[$label] = match ($name) {
-                'Uptime' => self::duration((int) $value),
-                'innodb_buffer_pool_size' => self::megabytes((int) $value),
-                default => $value,
+                'Uptime' => self::duration((int) $raw[$name]),
+                'innodb_buffer_pool_size' => self::megabytes((int) $raw[$name]),
+                default => (string) $raw[$name],
             };
         }
 
@@ -76,24 +75,30 @@ class DatabaseInfoReader
             return null;
         }
 
-        return is_scalar($value) ? (string) $value : null;
+        return is_string($value) && $value !== '' ? $value : null;
     }
 
-    /** @return array<string, string> */
-    private function mysqlStatus(PDO $pdo): array
+    /**
+     * Through MeekroDB rather than the PDO handle, so a connection that went
+     * stale while the worker idled is reopened first.
+     *
+     * @return array<string, string>
+     */
+    private function mysqlStatus(): array
     {
-        $names = "'" . implode("','", array_keys(self::MYSQL_STATUS)) . "'";
         $raw = [];
 
-        try {
-            foreach (['STATUS', 'VARIABLES'] as $kind) {
-                $statement = $pdo->query("SHOW GLOBAL {$kind} WHERE Variable_name IN ({$names})");
-                if ($statement !== false) {
-                    $raw += $statement->fetchAll(PDO::FETCH_KEY_PAIR);
-                }
+        foreach (['STATUS', 'VARIABLES'] as $kind) {
+            try {
+                $rows = $this->db->query(
+                    "SHOW GLOBAL {$kind} WHERE Variable_name IN %ls",
+                    array_keys(self::MYSQL_STATUS)
+                );
+            } catch (Throwable) {
+                continue;
             }
-        } catch (Throwable) {
-            return [];
+
+            $raw += array_column($rows, 'Value', 'Variable_name');
         }
 
         return self::formatStatus($raw);
