@@ -9,3 +9,8 @@ parameters:
     bootstrapFiles:
         - vendor/autoload.php
     treatPhpDocTypesAsCertain: false
+    ignoreErrors:
+        # The recording transports write into the test's array by reference.
+        -
+            identifier: property.onlyWritten
+            path: tests/Sentry/*

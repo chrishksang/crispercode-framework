@@ -25,7 +25,11 @@
         "phpstan/phpstan": "^2.1",
         "squizlabs/php_codesniffer": "^3.10",
         "rector/rector": "^2.0",
-        "symfony/translation-contracts": "^3.5"
+        "symfony/translation-contracts": "^3.5",
+        "sentry/sentry": "^4.31"
+    },
+    "suggest": {
+        "sentry/sentry": "Required by CrisperCode\\Sentry (error reporting and tracing), ^4.31"
     },
     "autoload": {
         "psr-4": {
