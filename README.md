@@ -129,6 +129,92 @@ RUN frankenphp version > /etc/frankenphp-version
 
 Pass another path to `ServerRuntime::fromEnvironment()` if the file lives elsewhere. A missing or unparseable file leaves `caddyVersion` null (and `frankenphpVersion` too, outside the FrankenPHP SAPI).
 
+## Sentry
+
+`CrisperCode\Sentry` reports errors and traces to [Sentry](https://sentry.io). It is optional: install the SDK in the app to use it.
+
+```bash
+composer require sentry/sentry:^4.31
+```
+
+| Class | Does |
+|---|---|
+| `SentryConfig` | Reads `SENTRY_DSN`, `SENTRY_TRACES_SAMPLE_RATE` (default 0.2) and `SENTRY_ENABLE_LOGS` (default on). An empty DSN turns everything off |
+| `SentrySetup` | `init()` starts the SDK and never throws; `pushLogHandlers()` sends logged exceptions and log records from a Monolog logger |
+| `SentryMiddleware` | Reports uncaught exceptions (5xx only) and opens a transaction per request |
+| `Tracing` | `transaction()` for console commands and queue jobs; `span()` and `http()` for work inside one |
+| `QueryTracing` | One span per MeekroDB query |
+| `TracedTwig`, `TracedAuthService` | Drop-in subclasses that record template renders and remember-me logins as spans |
+| `Console\SentryTestCommand` | `sentry:test [--send]`: shows the resolved config and checks the host can reach Sentry |
+| `Console\SentryCheckInCommand` | `sentry:checkin <slug> --status=...`: cron check-ins from shell scripts |
+
+Wire it in the app's bootstrap (PHP-DI shown):
+
+```php
+use CrisperCode\Sentry\QueryTracing;
+use CrisperCode\Sentry\SentryConfig;
+use CrisperCode\Sentry\SentryMiddleware;
+use CrisperCode\Sentry\SentrySetup;
+use Sentry\SentrySdk;
+use Sentry\State\HubInterface;
+
+SentryConfig::class => factory(fn (): SentryConfig => SentryConfig::fromEnvironment()),
+// Lazy, so it is resolved after SentrySetup::init() has replaced the global hub.
+HubInterface::class => factory(fn (): HubInterface => SentrySdk::getCurrentHub()),
+// App is the instance Slim's PHP-DI bridge registers; passing its route resolver names
+// transactions by route pattern (`GET /notes/{id}`) rather than one per URL.
+SentryMiddleware::class => factory(fn (HubInterface $hub, App $app): SentryMiddleware => new SentryMiddleware(
+    $hub,
+    untracedPaths: ['/health'],
+    routeResolver: $app->getRouteResolver(),
+)),
+
+// In the MeekroDB factory:
+if ($sentry->enabled()) {
+    QueryTracing::install($db);
+}
+
+// In the Logger factory. Two optional arguments set the minimum levels
+// (issues from Warning, logs from Info by default):
+SentrySetup::pushLogHandlers($logger, $sentry, $hub);
+
+// Optional: wrap the configured view and auth service to trace them.
+Twig::class => factory(fn (...): Twig => new TracedTwig($twig)),   // wrap last
+AuthService::class => factory(fn (...): AuthService => new TracedAuthService(...)),
+
+// Console commands. The last argument of each overrides the command name.
+SentryTestCommand::class => factory(fn (SentryConfig $sentry, HubInterface $hub, BuildInfo $build) =>
+    new SentryTestCommand($sentry, $hub, $build->environment, $build->release('myapp'))),
+SentryCheckInCommand::class => factory(fn (SentryConfig $sentry, HubInterface $hub) =>
+    new SentryCheckInCommand($sentry, $hub, ['nightly-backup' => new MonitorConfig(...)])),
+
+// After $containerBuilder->build(), before anything resolves a hub:
+SentrySetup::init(
+    $container->get(SentryConfig::class),
+    $container->get(FrameworkConfig::class)->getEnvironment(),
+    $container->get(BuildInfo::class)->release('myapp'),
+);
+```
+
+Add the middleware directly inside Slim's error middleware, which in Slim means adding it just before:
+
+```php
+$app->add(SentryMiddleware::class);
+$app->addErrorMiddleware(...);
+```
+
+`Tracing::recordPreRequest('worker.boot_ms', $ms)` notes a duration measured before the request's transaction existed, such as worker boot or `session_start()`; the middleware attaches it to the next sampled transaction as data and a tag. Passing `measureSendCost: true` to the middleware records what sending each sampled transaction cost the same way.
+
+Console commands and queue handlers have no middleware, so they open their own transaction:
+
+```php
+Tracing::transaction('queue reports:build', 'queue.process', fn () => $this->build($payload));
+```
+
+Log records sent through `pushLogHandlers()` are buffered. Under FrankenPHP worker mode or in a queue worker, call `\Sentry\flush()` after each request or job, or they are not delivered until the process exits.
+
+In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
+
 ## Testing (contributors)
 
 ```bash

@@ -1,0 +1,95 @@
+<?php
+
+declare(strict_types=1);
+
+namespace CrisperCode\Sentry;
+
+use Sentry\Dsn;
+
+/** Env contract for Sentry. An empty DSN is the off switch. */
+final readonly class SentryConfig
+{
+    /**
+     * Below 1.0 because a sampled request sends its transaction synchronously,
+     * inside its own response time.
+     */
+    public const float DEFAULT_TRACES_SAMPLE_RATE = 0.2;
+
+    public function __construct(
+        public string $dsn = '',
+        public float $tracesSampleRate = self::DEFAULT_TRACES_SAMPLE_RATE,
+        public bool $enableLogs = true,
+    ) {
+        if ($this->tracesSampleRate < 0.0 || $this->tracesSampleRate > 1.0) {
+            throw new \InvalidArgumentException(
+                "tracesSampleRate must be between 0.0 and 1.0, got {$this->tracesSampleRate}"
+            );
+        }
+    }
+
+    /**
+     * Reads SENTRY_DSN, SENTRY_TRACES_SAMPLE_RATE and SENTRY_ENABLE_LOGS.
+     *
+     * The rate is clamped rather than validated: a typo in a hand-edited .env
+     * must not stop the app booting.
+     */
+    public static function fromEnvironment(): self
+    {
+        $dsn = getenv('SENTRY_DSN');
+        $rate = getenv('SENTRY_TRACES_SAMPLE_RATE');
+        $logs = getenv('SENTRY_ENABLE_LOGS');
+
+        return new self(
+            // A padded value would read as enabled and then fail to parse.
+            dsn: is_string($dsn) ? trim($dsn) : '',
+            tracesSampleRate: is_numeric($rate)
+                ? max(0.0, min(1.0, (float) $rate))
+                : self::DEFAULT_TRACES_SAMPLE_RATE,
+            // Only an explicit falsehood turns logs off.
+            enableLogs: !in_array(strtolower(trim((string) $logs)), ['0', 'false', 'off', 'no'], true),
+        );
+    }
+
+    public function enabled(): bool
+    {
+        return trim($this->dsn) !== '';
+    }
+
+    /**
+     * The options array for \Sentry\init().
+     *
+     * @return array<string, mixed>
+     */
+    public function toOptions(string $environment, ?string $release): array
+    {
+        $options = [
+            'dsn' => $this->dsn,
+            'traces_sample_rate' => $this->tracesSampleRate,
+            'enable_logs' => $this->enableLogs,
+            'environment' => $environment,
+        ];
+
+        // Omitted rather than empty: Sentry files '' as a release of that name.
+        if ($release !== null && $release !== '') {
+            $options['release'] = $release;
+        }
+
+        return $options;
+    }
+
+    /** Host and project id, never the key, so it is safe to print. */
+    public function describeDsn(): ?string
+    {
+        if (!$this->enabled()) {
+            return null;
+        }
+
+        try {
+            $parsed = Dsn::createFromString($this->dsn);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
+
+        return $parsed->getHost() . '/' . $parsed->getProjectId();
+    }
+}
