@@ -1,0 +1,52 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\CrisperCode\Diagnostics;
+
+use CrisperCode\Diagnostics\DatabaseInfoReader;
+use MeekroDB;
+use PHPUnit\Framework\TestCase;
+use RuntimeException;
+
+class DatabaseInfoReaderTest extends TestCase
+{
+    private MeekroDB $db;
+
+    protected function setUp(): void
+    {
+        $this->db = createTestDatabase();
+    }
+
+    public function testTheDriverAndVersionComeFromTheOpenConnection(): void
+    {
+        $info = (new DatabaseInfoReader($this->db))->read();
+
+        self::assertNotNull($info->driver);
+        self::assertNotNull($info->serverVersion);
+        self::assertMatchesRegularExpression('/^\d+\./', $info->serverVersion);
+    }
+
+    public function testStatusIsEmptyForADriverOtherThanMysql(): void
+    {
+        $info = (new DatabaseInfoReader($this->db))->read();
+
+        if ($info->driver === 'mysql') {
+            self::markTestSkipped('The test database is MySQL.');
+        }
+
+        self::assertSame([], $info->status);
+    }
+
+    public function testAnUnreachableDatabaseReadsAsUnknown(): void
+    {
+        $db = $this->createStub(MeekroDB::class);
+        $db->method('get')->willThrowException(new RuntimeException('connection refused'));
+
+        $info = (new DatabaseInfoReader($db))->read();
+
+        self::assertNull($info->driver);
+        self::assertNull($info->serverVersion);
+        self::assertSame([], $info->status);
+    }
+}

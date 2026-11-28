@@ -88,6 +88,47 @@ If you prefer, you can configure database settings via environment variables:
 
 Legacy `MYSQL_*` variables are also supported.
 
+## Diagnostics
+
+`CrisperCode\Diagnostics` holds the read-only facts behind an admin status page. Controllers, routes and templates stay in the app.
+
+| Class | Reports |
+|---|---|
+| `BuildInfo` | App version, revision and environment, a validated GitHub release URL, and a `package@version` release name for error trackers |
+| `ServerRuntime` | FrankenPHP, Caddy and PHP versions, SAPI, ini limits, extensions, OPcache/JIT, timezone |
+| `DatabaseInfoReader` | Driver and server version from the open connection, plus a fixed set of MySQL/MariaDB status values. `DatabaseInfo::$status` holds the raw server values by variable name; `labelledStatus()` returns them labelled and formatted for display |
+
+The framework registers nothing itself. Wire the classes in the app's container (PHP-DI shown):
+
+```php
+use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Diagnostics\BuildInfo;
+use CrisperCode\Diagnostics\ServerRuntime;
+
+BuildInfo::class => factory(fn (FrameworkConfig $config): BuildInfo => BuildInfo::fromEnvironment(
+    $config->getEnvironment(),
+    'https://github.com/owner/repo',
+)),
+ServerRuntime::class => factory(fn (): ServerRuntime => ServerRuntime::fromEnvironment()),
+// DatabaseInfoReader autowires from MeekroDB.
+```
+
+Unreadable values are null, never a placeholder string, so templates choose their own fallback.
+
+Call `DatabaseInfoReader::read()` on every request rather than caching its result: under FrankenPHP worker mode a container singleton would freeze the values at the worker's first request.
+
+### Image contract
+
+`BuildInfo` reads the `APP_VERSION` and `APP_REVISION` environment variables. Leave both empty for an unreleased build; only an `X.Y.Z` version produces a release link.
+
+Caddy's version is not exposed to PHP, so `ServerRuntime` reads it from a file the image bakes at build time. Add this to the Dockerfile:
+
+```dockerfile
+RUN frankenphp version > /etc/frankenphp-version
+```
+
+Pass another path to `ServerRuntime::fromEnvironment()` if the file lives elsewhere. A missing or unparseable file leaves `caddyVersion` null (and `frankenphpVersion` too, outside the FrankenPHP SAPI).
+
 ## Testing (contributors)
 
 ```bash
