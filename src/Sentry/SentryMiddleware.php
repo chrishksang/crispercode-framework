@@ -8,8 +8,8 @@ use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\MiddlewareInterface;
 use Psr\Http\Server\RequestHandlerInterface;
-use Sentry\ClientInterface;
-use Sentry\State\HubInterface;
+use Sentry\Dsn;
+use Sentry\SentrySdk;
 use Sentry\Tracing\SpanStatus;
 use Sentry\Tracing\Transaction;
 use Sentry\Tracing\TransactionContext;
@@ -36,7 +36,6 @@ final readonly class SentryMiddleware implements MiddlewareInterface
      *                                                 `sentry.transaction_send_ms` on the next one
      */
     public function __construct(
-        private HubInterface $hub,
         private array $untracedPaths = [],
         private ?RouteResolverInterface $routeResolver = null,
         private bool $measureSendCost = false,
@@ -45,14 +44,14 @@ final readonly class SentryMiddleware implements MiddlewareInterface
 
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
-        // A scope per request: under worker mode the hub outlives the request,
+        // A scope per request: under worker mode the SDK outlives the request,
         // and one request's context must not ride along on the next one's errors.
-        $this->hub->pushScope();
+        SentrySdk::pushIsolationScope();
 
         try {
             return $this->handle($request, $handler);
         } finally {
-            $this->hub->popScope();
+            SentrySdk::popIsolationScope();
         }
     }
 
@@ -62,16 +61,17 @@ final readonly class SentryMiddleware implements MiddlewareInterface
         // cannot attach itself to a later request.
         $preRequest = Tracing::drainPreRequest();
 
-        // No client means no DSN: skip building a transaction nothing will send.
+        // No DSN: skip building a transaction nothing will send. The SDK
+        // always has a client, a no-op one until it is initialised.
         if (
-            !$this->hub->getClient() instanceof ClientInterface
+            !SentrySdk::getClient()->getOptions()->getDsn() instanceof Dsn
             || in_array($request->getUri()->getPath(), $this->untracedPaths, true)
         ) {
             return $this->reportingOnly($request, $handler);
         }
 
         // Opened under the raw path: this runs before routing.
-        $transaction = $this->hub->startTransaction(
+        $transaction = \Sentry\startTransaction(
             TransactionContext::make()
                 ->setName($request->getMethod() . ' ' . $request->getUri()->getPath())
                 ->setSource(TransactionSource::url())
@@ -98,7 +98,7 @@ final readonly class SentryMiddleware implements MiddlewareInterface
             }
         }
 
-        $this->hub->setSpan($transaction);
+        SentrySdk::getIsolationScope()->setSpan($transaction);
 
         try {
             $response = $handler->handle($request);
@@ -107,7 +107,7 @@ final readonly class SentryMiddleware implements MiddlewareInterface
             return $response;
         } catch (\Throwable $e) {
             if ($this->isServerFault($e)) {
-                $this->hub->captureException($e);
+                \Sentry\captureException($e);
                 $transaction->setStatus(SpanStatus::internalError());
             } else {
                 $transaction->setHttpStatus($e->getCode());
@@ -173,7 +173,7 @@ final readonly class SentryMiddleware implements MiddlewareInterface
             return $handler->handle($request);
         } catch (\Throwable $e) {
             if ($this->isServerFault($e)) {
-                $this->hub->captureException($e);
+                \Sentry\captureException($e);
             }
 
             throw $e;

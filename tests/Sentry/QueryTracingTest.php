@@ -15,35 +15,31 @@ use Sentry\ClientBuilder;
 use Sentry\Event;
 use Sentry\EventType;
 use Sentry\SentrySdk;
-use Sentry\State\Hub;
-use Sentry\State\HubInterface;
 use Sentry\Tracing\Span;
 
 class QueryTracingTest extends TestCase
 {
     private RecordingTransport $transport;
 
-    private HubInterface $originalHub;
-
     protected function setUp(): void
     {
         $this->transport = new RecordingTransport();
-        $this->originalHub = SentrySdk::getCurrentHub();
 
         $transport = $this->transport;
 
-        SentrySdk::setCurrentHub(new Hub(
+        SentrySdk::init(
             ClientBuilder::create([
                 'dsn' => 'https://key@example.ingest.de.sentry.io/1',
                 'traces_sample_rate' => 1.0,
                 'default_integrations' => false,
             ])->setTransport($transport)->getClient()
-        ));
+        );
     }
 
     protected function tearDown(): void
     {
-        SentrySdk::setCurrentHub($this->originalHub);
+        // Back to the uninitialised SDK, so no other test reports through this client.
+        SentrySdk::init();
     }
 
     /** @return list<Span> */

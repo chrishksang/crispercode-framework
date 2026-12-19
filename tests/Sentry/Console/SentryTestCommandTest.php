@@ -9,8 +9,7 @@ use CrisperCode\Sentry\SentryConfig;
 use PHPUnit\Framework\TestCase;
 use Tests\CrisperCode\Support\RecordingTransport;
 use Sentry\ClientBuilder;
-use Sentry\State\Hub;
-use Sentry\State\HubInterface;
+use Sentry\SentrySdk;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 
@@ -29,26 +28,27 @@ class SentryTestCommandTest extends TestCase
     protected function tearDown(): void
     {
         putenv('COLUMNS');
+        // Back to the uninitialised SDK, so no other test reports through this client.
+        SentrySdk::init();
     }
 
-    private function hub(bool $transportAccepts = true): HubInterface
-    {
-        $transport = $this->transport = new RecordingTransport($transportAccepts);
-
-        return new Hub(
-            ClientBuilder::create(['dsn' => self::DSN, 'default_integrations' => false])
-                ->setTransport($transport)
-                ->getClient()
-        );
-    }
-
+    /** @param bool $initialised false leaves the SDK as an unconfigured host has it */
     private function tester(
         SentryConfig $config,
-        ?HubInterface $hub = null,
+        bool $transportAccepts = true,
         ?string $release = 'app@1.2.3',
         ?string $name = null,
+        bool $initialised = true,
     ): CommandTester {
-        return new CommandTester(new SentryTestCommand($config, $hub ?? $this->hub(), 'production', $release, $name));
+        $transport = $this->transport = new RecordingTransport($transportAccepts);
+
+        SentrySdk::init($initialised
+            ? ClientBuilder::create(['dsn' => self::DSN, 'default_integrations' => false])
+                ->setTransport($transport)
+                ->getClient()
+            : null);
+
+        return new CommandTester(new SentryTestCommand($config, 'production', $release, $name));
     }
 
     public function testReportsTheResolvedConfiguration(): void
@@ -107,7 +107,7 @@ class SentryTestCommandTest extends TestCase
 
     public function testSendFailsWhenTheEventIsNotAccepted(): void
     {
-        $tester = $this->tester(new SentryConfig(dsn: self::DSN), $this->hub(transportAccepts: false));
+        $tester = $this->tester(new SentryConfig(dsn: self::DSN), transportAccepts: false);
 
         self::assertSame(Command::FAILURE, $tester->execute(['--send' => true]));
         self::assertStringContainsString('not accepted', $tester->getDisplay());
@@ -115,7 +115,7 @@ class SentryTestCommandTest extends TestCase
 
     public function testSendFailsWhenThereIsNoDsnToSendTo(): void
     {
-        $tester = $this->tester(new SentryConfig(), new Hub());
+        $tester = $this->tester(new SentryConfig(), initialised: false);
 
         self::assertSame(Command::FAILURE, $tester->execute(['--send' => true]));
         self::assertSame([], $this->transport->sent);
@@ -123,7 +123,7 @@ class SentryTestCommandTest extends TestCase
 
     public function testReportsABuildWithNoReleaseAsUntagged(): void
     {
-        $tester = $this->tester(new SentryConfig(dsn: self::DSN), null, null);
+        $tester = $this->tester(new SentryConfig(dsn: self::DSN), release: null);
         $tester->execute([]);
 
         self::assertStringContainsString('(none - untagged build)', $tester->getDisplay());

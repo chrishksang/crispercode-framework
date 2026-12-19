@@ -7,6 +7,10 @@ namespace Tests\CrisperCode\Sentry;
 use CrisperCode\Sentry\SentryConfig;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Sentry\DataCollection\HttpMessageType;
+use Sentry\Logs\Log;
+use Sentry\Logs\LogLevel;
+use Sentry\Options;
 
 class SentryConfigTest extends TestCase
 {
@@ -151,7 +155,7 @@ class SentryConfigTest extends TestCase
         self::assertTrue(SentryConfig::fromEnvironment()->enableLogs);
     }
 
-    public function testOptionsCarryTheDsnRateLogsAndEnvironment(): void
+    public function testOptionsCarryTheDsnRateAndEnvironment(): void
     {
         $config = new SentryConfig(
             dsn: 'https://key@example.ingest.de.sentry.io/1',
@@ -163,9 +167,51 @@ class SentryConfigTest extends TestCase
 
         self::assertSame('https://key@example.ingest.de.sentry.io/1', $options['dsn']);
         self::assertSame(0.5, $options['traces_sample_rate']);
-        self::assertFalse($options['enable_logs']);
         self::assertSame('production', $options['environment']);
         self::assertSame('1.2.3', $options['release']);
+    }
+
+    public function testTheOptionsAreAcceptedByTheSdk(): void
+    {
+        $options = new Options((new SentryConfig(dsn: 'https://key@example.ingest.de.sentry.io/1'))
+            ->toOptions('production', '1.2.3'));
+
+        self::assertSame('production', $options->getEnvironment());
+    }
+
+    public function testLogsAreSentUnlessTurnedOff(): void
+    {
+        $options = new Options((new SentryConfig(dsn: 'https://key@example.ingest.de.sentry.io/1'))
+            ->toOptions('production', null));
+
+        $log = $this->log();
+
+        self::assertSame($log, ($options->getBeforeSendLogCallback())($log));
+    }
+
+    public function testTurningLogsOffDropsEveryLog(): void
+    {
+        $options = new Options((new SentryConfig(dsn: 'https://key@example.ingest.de.sentry.io/1', enableLogs: false))
+            ->toOptions('production', null));
+
+        self::assertNull(($options->getBeforeSendLogCallback())($this->log()));
+    }
+
+    public function testDataCollectionStaysAsRestrictiveAsTheOldDefault(): void
+    {
+        $collection = (new Options((new SentryConfig(dsn: 'https://key@example.ingest.de.sentry.io/1'))
+            ->toOptions('production', null)))->getDataCollection();
+
+        self::assertFalse($collection->shouldCollectUserInfo());
+        self::assertFalse($collection->shouldCollectDatabaseQueryData());
+        self::assertFalse($collection->shouldCollectQueues());
+        self::assertFalse($collection->shouldCollectHttpBody(HttpMessageType::outgoingRequest()));
+        self::assertTrue($collection->shouldCollectHttpBody(HttpMessageType::incomingRequest()));
+    }
+
+    private function log(): Log
+    {
+        return new Log(1.0, '0123456789abcdef0123456789abcdef', LogLevel::info(), 'm');
     }
 
     public function testOptionsOmitTheReleaseEntirelyWhenThereIsNone(): void

@@ -8,7 +8,6 @@ use Monolog\Level;
 use Monolog\Logger;
 use Sentry\Monolog\ExceptionToSentryIssueHandler;
 use Sentry\Monolog\LogsHandler;
-use Sentry\State\HubInterface;
 
 /** The two pieces of wiring every app repeats in its bootstrap. */
 final class SentrySetup
@@ -17,8 +16,9 @@ final class SentrySetup
      * Initialises the SDK when a DSN is configured. Never throws: a malformed
      * DSN must leave the app serving traffic without reporting.
      *
-     * \Sentry\init() replaces the global hub, so call this before anything
-     * resolves a HubInterface.
+     * Call it once, early in bootstrap: everything else in CrisperCode\Sentry
+     * reads the SDK's global client and scope, so nothing has to be resolved
+     * after it.
      */
     public static function init(SentryConfig $config, string $environment, ?string $release): bool
     {
@@ -48,7 +48,6 @@ final class SentrySetup
     public static function pushLogHandlers(
         Logger $logger,
         SentryConfig $config,
-        HubInterface $hub,
         Level $issueLevel = Level::Warning,
         Level $logLevel = Level::Info,
     ): void {
@@ -56,7 +55,7 @@ final class SentrySetup
             return;
         }
 
-        $logger->pushHandler(new ExceptionToSentryIssueHandler($hub, $issueLevel));
+        $logger->pushHandler(new ExceptionToSentryIssueHandler($issueLevel));
 
         if ($config->enableLogs) {
             $logger->pushHandler(new LogsHandler($logLevel));

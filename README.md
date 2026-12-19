@@ -134,7 +134,7 @@ Pass another path to `ServerRuntime::fromEnvironment()` if the file lives elsewh
 `CrisperCode\Sentry` reports errors and traces to [Sentry](https://sentry.io). It is optional: install the SDK in the app to use it.
 
 ```bash
-composer require sentry/sentry:^4.31
+composer require sentry/sentry:^5.0
 ```
 
 | Class | Does |
@@ -155,16 +155,11 @@ use CrisperCode\Sentry\QueryTracing;
 use CrisperCode\Sentry\SentryConfig;
 use CrisperCode\Sentry\SentryMiddleware;
 use CrisperCode\Sentry\SentrySetup;
-use Sentry\SentrySdk;
-use Sentry\State\HubInterface;
 
 SentryConfig::class => factory(fn (): SentryConfig => SentryConfig::fromEnvironment()),
-// Lazy, so it is resolved after SentrySetup::init() has replaced the global hub.
-HubInterface::class => factory(fn (): HubInterface => SentrySdk::getCurrentHub()),
 // App is the instance Slim's PHP-DI bridge registers; passing its route resolver names
 // transactions by route pattern (`GET /notes/{id}`) rather than one per URL.
-SentryMiddleware::class => factory(fn (HubInterface $hub, App $app): SentryMiddleware => new SentryMiddleware(
-    $hub,
+SentryMiddleware::class => factory(fn (App $app): SentryMiddleware => new SentryMiddleware(
     untracedPaths: ['/health'],
     routeResolver: $app->getRouteResolver(),
 )),
@@ -176,19 +171,19 @@ if ($sentry->enabled()) {
 
 // In the Logger factory. Two optional arguments set the minimum levels
 // (issues from Warning, logs from Info by default):
-SentrySetup::pushLogHandlers($logger, $sentry, $hub);
+SentrySetup::pushLogHandlers($logger, $sentry);
 
 // Optional: wrap the configured view and auth service to trace them.
 Twig::class => factory(fn (...): Twig => new TracedTwig($twig)),   // wrap last
 AuthService::class => factory(fn (...): AuthService => new TracedAuthService(...)),
 
 // Console commands. The last argument of each overrides the command name.
-SentryTestCommand::class => factory(fn (SentryConfig $sentry, HubInterface $hub, BuildInfo $build) =>
-    new SentryTestCommand($sentry, $hub, $build->environment, $build->release('myapp'))),
-SentryCheckInCommand::class => factory(fn (SentryConfig $sentry, HubInterface $hub) =>
-    new SentryCheckInCommand($sentry, $hub, ['nightly-backup' => new MonitorConfig(...)])),
+SentryTestCommand::class => factory(fn (SentryConfig $sentry, BuildInfo $build) =>
+    new SentryTestCommand($sentry, $build->environment, $build->release('myapp'))),
+SentryCheckInCommand::class => factory(fn (SentryConfig $sentry) =>
+    new SentryCheckInCommand($sentry, ['nightly-backup' => new MonitorConfig(...)])),
 
-// After $containerBuilder->build(), before anything resolves a hub:
+// After $containerBuilder->build():
 SentrySetup::init(
     $container->get(SentryConfig::class),
     $container->get(FrameworkConfig::class)->getEnvironment(),
@@ -212,6 +207,8 @@ Tracing::transaction('queue reports:build', 'queue.process', fn () => $this->bui
 ```
 
 Log records sent through `pushLogHandlers()` are buffered. Under FrankenPHP worker mode or in a queue worker, call `\Sentry\flush()` after each request or job, or they are not delivered until the process exits.
+
+Everything here reads the SDK's global client and current isolation scope, so nothing needs a Sentry object injected. `SentryConfig::toOptions()` keeps data collection close to the SDK 4 default with `send_default_pii` off (no IPs, cookies, query data or response bodies); Sentry 5 also drops transactions that end in 301, 305-399 or 401-404 by default.
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 
