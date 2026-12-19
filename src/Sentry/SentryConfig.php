@@ -65,9 +65,24 @@ final readonly class SentryConfig
         $options = [
             'dsn' => $this->dsn,
             'traces_sample_rate' => $this->tracesSampleRate,
-            'enable_logs' => $this->enableLogs,
             'environment' => $environment,
+            // The SDK's defaults collect IPs, cookies, headers, bodies and query
+            // data. This is what it collected before data_collection replaced
+            // send_default_pii: request bodies only, sensitive names filtered.
+            'data_collection' => [
+                'user_info' => false,
+                'cookies' => ['mode' => 'off'],
+                'http_bodies' => ['incomingRequest'],
+                'gen_ai' => ['inputs' => false, 'outputs' => false],
+                'database_query_data' => false,
+                'queues' => false,
+            ],
         ];
+
+        // The SDK sends logs whenever its logger is used, so off means dropping them here.
+        if (!$this->enableLogs) {
+            $options['before_send_log'] = static fn(): null => null;
+        }
 
         // Omitted rather than empty: Sentry files '' as a release of that name.
         if ($release !== null && $release !== '') {

@@ -11,35 +11,31 @@ use Sentry\ClientBuilder;
 use Sentry\Event;
 use Sentry\EventType;
 use Sentry\SentrySdk;
-use Sentry\State\Hub;
-use Sentry\State\HubInterface;
 use Sentry\Tracing\Span;
 
 class TracingTest extends TestCase
 {
     private RecordingTransport $transport;
 
-    private HubInterface $originalHub;
-
     protected function setUp(): void
     {
         $this->transport = new RecordingTransport();
-        $this->originalHub = SentrySdk::getCurrentHub();
 
         $transport = $this->transport;
 
-        SentrySdk::setCurrentHub(new Hub(
+        SentrySdk::init(
             ClientBuilder::create([
                 'dsn' => 'https://key@example.ingest.de.sentry.io/1',
                 'traces_sample_rate' => 1.0,
                 'default_integrations' => false,
             ])->setTransport($transport)->getClient()
-        ));
+        );
     }
 
     protected function tearDown(): void
     {
-        SentrySdk::setCurrentHub($this->originalHub);
+        // Back to the uninitialised SDK, so no other test reports through this client.
+        SentrySdk::init();
         // Static, and so shared with every other test class in the suite.
         Tracing::drainPreRequest();
     }
@@ -107,13 +103,13 @@ class TracingTest extends TestCase
         self::assertCount(1, array_filter($this->transport->sent, static fn(Event $e): bool => $e->getType() === EventType::transaction()));
     }
 
-    public function testTransactionLeavesTheHubAsItFoundIt(): void
+    public function testTransactionLeavesTheScopeAsItFoundIt(): void
     {
-        $before = SentrySdk::getCurrentHub()->getSpan();
+        $before = SentrySdk::getIsolationScope()->getSpan();
 
         Tracing::transaction('a-job', 'queue.process', static fn(): int => 1);
 
-        self::assertSame($before, SentrySdk::getCurrentHub()->getSpan());
+        self::assertSame($before, SentrySdk::getIsolationScope()->getSpan());
     }
 
     // --- span() ------------------------------------------------------------
@@ -159,14 +155,14 @@ class TracingTest extends TestCase
         self::assertSame('boom.twig', $this->spansOfLastTransaction()[0]['description']);
     }
 
-    public function testSpanRestoresThePreviousSpanOnTheHub(): void
+    public function testSpanRestoresThePreviousSpanOnTheScope(): void
     {
         Tracing::transaction('a-request', 'http.server', static function (): void {
-            $before = SentrySdk::getCurrentHub()->getSpan();
+            $before = SentrySdk::getIsolationScope()->getSpan();
 
             Tracing::span('middleware.stack', 'RequestStateMiddleware', static fn(): null => null);
 
-            self::assertSame($before, SentrySdk::getCurrentHub()->getSpan());
+            self::assertSame($before, SentrySdk::getIsolationScope()->getSpan());
         });
     }
 

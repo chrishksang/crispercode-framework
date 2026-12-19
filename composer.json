@@ -26,13 +26,13 @@
         "phpstan/phpstan": "^2.1",
         "squizlabs/php_codesniffer": "^3.13.6",
         "rector/rector": "^2.0",
-        "sentry/sentry": "^4.31"
+        "sentry/sentry": "^5.0"
     },
     "suggest": {
-        "sentry/sentry": "Required by CrisperCode\\Sentry (error reporting and tracing), ^4.31"
+        "sentry/sentry": "Required by CrisperCode\\Sentry (error reporting and tracing), ^5.0"
     },
     "conflict": {
-        "sentry/sentry": "<4.31",
+        "sentry/sentry": "<5.0",
         "mtdowling/jmespath.php": "<2.9.1"
     },
     "autoload": {

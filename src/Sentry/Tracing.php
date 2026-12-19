@@ -14,7 +14,7 @@ use Sentry\Tracing\TransactionSource;
 /**
  * Tracing helpers. Each is inert unless a sampled transaction is open.
  *
- * Static, on the SDK's global hub, so callers such as database hooks and HTTP
+ * Static, on the SDK's current isolation scope, so callers such as database hooks and HTTP
  * clients need no Sentry dependency in their constructors.
  */
 final class Tracing
@@ -38,17 +38,17 @@ final class Tracing
      */
     public static function transaction(string $name, string $op, \Closure $body): mixed
     {
-        $hub = SentrySdk::getCurrentHub();
+        $scope = SentrySdk::getIsolationScope();
 
-        $transaction = $hub->startTransaction(
+        $transaction = \Sentry\startTransaction(
             TransactionContext::make()
                 ->setName($name)
                 ->setSource(TransactionSource::task())
                 ->setOp($op)
         );
 
-        $previousSpan = $hub->getSpan();
-        $hub->setSpan($transaction);
+        $previousSpan = $scope->getSpan();
+        $scope->setSpan($transaction);
 
         try {
             return $body();
@@ -60,7 +60,7 @@ final class Tracing
             $transaction->finish();
             // Restored, not nulled: a long-lived worker would otherwise attach
             // later work to this transaction.
-            $hub->setSpan($previousSpan);
+            $scope->setSpan($previousSpan);
         }
     }
 
@@ -175,7 +175,7 @@ final class Tracing
     /** The open span to attach children to, or null when nothing is being traced. */
     private static function sampledParent(): ?Span
     {
-        $parent = SentrySdk::getCurrentHub()->getSpan();
+        $parent = SentrySdk::getIsolationScope()->getSpan();
 
         return $parent instanceof Span && $parent->getSampled() === true ? $parent : null;
     }
@@ -195,14 +195,14 @@ final class Tracing
             return $body(null);
         }
 
-        $hub = SentrySdk::getCurrentHub();
+        $scope = SentrySdk::getIsolationScope();
         $span = $parent->startChild(
             SpanContext::make()
                 ->setOp($op)
                 ->setDescription($description)
         );
 
-        $hub->setSpan($span);
+        $scope->setSpan($span);
 
         try {
             return $body($span);
@@ -212,7 +212,7 @@ final class Tracing
             throw $e;
         } finally {
             $span->finish();
-            $hub->setSpan($parent);
+            $scope->setSpan($parent);
         }
     }
 }

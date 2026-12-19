@@ -6,8 +6,8 @@ namespace CrisperCode\Sentry\Console;
 
 use CrisperCode\Sentry\SentryConfig;
 use Sentry\EventId;
+use Sentry\SentrySdk;
 use Sentry\Severity;
-use Sentry\State\HubInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputInterface;
@@ -31,7 +31,6 @@ class SentryTestCommand extends Command
      */
     public function __construct(
         private readonly SentryConfig $config,
-        private readonly HubInterface $hub,
         private readonly string $environment,
         private readonly ?string $release,
         ?string $name = null,
@@ -90,13 +89,13 @@ class SentryTestCommand extends Command
 
         $io->writeln('');
 
-        $eventId = $this->hub->captureMessage(
+        $eventId = \Sentry\captureMessage(
             sprintf('%s - test event from %s', (string) $this->getName(), $this->environment),
             Severity::info()
         );
 
         // Bounded by the SDK's own HTTP timeouts, so blocked egress fails rather than hangs.
-        $this->hub->getClient()?->flush();
+        SentrySdk::getClient()->flush();
 
         if (!$eventId instanceof EventId) {
             $io->writeln('<error>The test event was not accepted. Sentry is configured but unreachable.</error>');

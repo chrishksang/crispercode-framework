@@ -12,7 +12,6 @@ use Monolog\LogRecord;
 use PHPUnit\Framework\TestCase;
 use Sentry\Monolog\ExceptionToSentryIssueHandler;
 use Sentry\Monolog\LogsHandler;
-use Sentry\State\Hub;
 
 class SentrySetupTest extends TestCase
 {
@@ -27,7 +26,7 @@ class SentrySetupTest extends TestCase
     {
         $logger = new Logger('test');
 
-        SentrySetup::pushLogHandlers($logger, new SentryConfig(), new Hub());
+        SentrySetup::pushLogHandlers($logger, new SentryConfig());
 
         self::assertSame([], $logger->getHandlers());
     }
@@ -36,7 +35,7 @@ class SentrySetupTest extends TestCase
     {
         $logger = new Logger('test');
 
-        SentrySetup::pushLogHandlers($logger, new SentryConfig(dsn: self::DSN), new Hub());
+        SentrySetup::pushLogHandlers($logger, new SentryConfig(dsn: self::DSN));
 
         self::assertSame(
             [LogsHandler::class, ExceptionToSentryIssueHandler::class],
@@ -51,7 +50,6 @@ class SentrySetupTest extends TestCase
         SentrySetup::pushLogHandlers(
             $logger,
             new SentryConfig(dsn: self::DSN),
-            new Hub(),
             Level::Error,
             Level::Warning,
         );
@@ -67,7 +65,7 @@ class SentrySetupTest extends TestCase
     {
         $logger = new Logger('test');
 
-        SentrySetup::pushLogHandlers($logger, new SentryConfig(dsn: self::DSN, enableLogs: false), new Hub());
+        SentrySetup::pushLogHandlers($logger, new SentryConfig(dsn: self::DSN, enableLogs: false));
 
         self::assertSame(
             [ExceptionToSentryIssueHandler::class],

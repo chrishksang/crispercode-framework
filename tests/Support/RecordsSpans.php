@@ -9,38 +9,31 @@ use Sentry\ClientBuilder;
 use Sentry\Event;
 use Sentry\EventType;
 use Sentry\SentrySdk;
-use Sentry\State\Hub;
-use Sentry\State\HubInterface;
 use Sentry\Tracing\Span;
 
 trait RecordsSpans
 {
     private RecordingTransport $transport;
 
-    private ?HubInterface $hubBeforeSpanCapture = null;
-
     private function captureSpans(): void
     {
         $this->transport = new RecordingTransport();
-        $this->hubBeforeSpanCapture = SentrySdk::getCurrentHub();
 
         $transport = $this->transport;
 
-        SentrySdk::setCurrentHub(new Hub(
+        SentrySdk::init(
             ClientBuilder::create([
                 'dsn' => 'https://key@example.ingest.de.sentry.io/1',
                 'traces_sample_rate' => 1.0,
                 'default_integrations' => false,
             ])->setTransport($transport)->getClient()
-        ));
+        );
     }
 
     private function releaseSpanCapture(): void
     {
-        if ($this->hubBeforeSpanCapture instanceof HubInterface) {
-            SentrySdk::setCurrentHub($this->hubBeforeSpanCapture);
-            $this->hubBeforeSpanCapture = null;
-        }
+        // Back to the uninitialised SDK, so no other test reports through this client.
+        SentrySdk::init();
     }
 
     /**

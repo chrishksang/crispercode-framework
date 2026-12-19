@@ -7,7 +7,7 @@ namespace CrisperCode\Sentry\Console;
 use CrisperCode\Sentry\SentryConfig;
 use Sentry\CheckInStatus;
 use Sentry\MonitorConfig;
-use Sentry\State\HubInterface;
+use Sentry\SentrySdk;
 use Symfony\Component\Console\Attribute\AsCommand;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Input\InputArgument;
@@ -35,7 +35,6 @@ class SentryCheckInCommand extends Command
      */
     public function __construct(
         private readonly SentryConfig $config,
-        private readonly HubInterface $hub,
         private readonly array $monitors,
         ?string $name = null,
     ) {
@@ -80,14 +79,14 @@ class SentryCheckInCommand extends Command
         $duration = $input->getOption('duration');
         // An empty id is what a script passes when its opening check-in printed nothing.
         $checkInId = trim((string) $input->getOption('check-in-id'));
-        $sentId = $this->hub->captureCheckIn(
+        $sentId = \Sentry\captureCheckIn(
             $slug,
             $status,
             is_numeric($duration) ? (float) $duration : null,
             $this->monitors[$slug],
             $checkInId === '' ? null : $checkInId
         );
-        $this->hub->getClient()?->flush();
+        SentrySdk::getClient()->flush();
 
         if ($sentId === null) {
             $errors->writeln('<comment>Sentry did not accept the check-in.</comment>');

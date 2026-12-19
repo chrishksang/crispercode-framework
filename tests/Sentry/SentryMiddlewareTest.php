@@ -14,9 +14,8 @@ use Psr\Http\Server\RequestHandlerInterface;
 use Sentry\ClientBuilder;
 use Sentry\Event;
 use Sentry\EventType;
-use Sentry\State\Hub;
-use Sentry\State\HubInterface;
-use Sentry\State\Scope;
+use Sentry\SentrySdk;
+use Sentry\State\IsolationScope;
 use Slim\CallableResolver;
 use Slim\Exception\HttpException;
 use Slim\Exception\HttpForbiddenException;
@@ -32,8 +31,6 @@ class SentryMiddlewareTest extends TestCase
 {
     private RecordingTransport $transport;
 
-    private HubInterface $hub;
-
     protected function setUp(): void
     {
         $this->transport = new RecordingTransport();
@@ -47,12 +44,21 @@ class SentryMiddlewareTest extends TestCase
             // Off so an event's exception list is exactly what the middleware
             // captured, with nothing the SDK's global error handlers added.
             'default_integrations' => false,
+            // The SDK drops 301, 305-399 and 401-404 transactions by default;
+            // these tests look at how such responses are marked.
+            'trace_ignore_status_codes' => [],
         ])->setTransport($transport)->getClient();
 
-        $this->hub = new Hub($client);
+        SentrySdk::init($client);
     }
 
-    private function unsampledHub(): HubInterface
+    protected function tearDown(): void
+    {
+        // Back to the uninitialised SDK, so no other test reports through this client.
+        SentrySdk::init();
+    }
+
+    private function useAnUnsampledClient(): void
     {
         $client = ClientBuilder::create([
             'dsn' => 'https://key@example.ingest.de.sentry.io/1',
@@ -60,7 +66,7 @@ class SentryMiddlewareTest extends TestCase
             'default_integrations' => false,
         ])->setTransport(new RecordingTransport())->getClient();
 
-        return new Hub($client);
+        SentrySdk::init($client);
     }
 
     private function request(string $method = 'GET', string $path = '/items/123'): ServerRequestInterface
@@ -104,14 +110,14 @@ class SentryMiddlewareTest extends TestCase
 
     public function testPassesTheResponseThroughUntouched(): void
     {
-        $response = (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(204));
+        $response = (new SentryMiddleware(['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(204));
 
         self::assertSame(204, $response->getStatusCode());
     }
 
     public function testCapturesAThrownException(): void
     {
-        $middleware = new SentryMiddleware($this->hub, ['/health'], measureSendCost: true);
+        $middleware = new SentryMiddleware(['/health'], measureSendCost: true);
 
         try {
             $middleware->process($this->request(), $this->handlerThrowing(new \RuntimeException('boom')));
@@ -131,7 +137,7 @@ class SentryMiddlewareTest extends TestCase
         $thrown = new \RuntimeException('boom');
 
         try {
-            (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process($this->request(), $this->handlerThrowing($thrown));
+            (new SentryMiddleware(['/health'], measureSendCost: true))->process($this->request(), $this->handlerThrowing($thrown));
             self::fail('The middleware must re-throw.');
         } catch (\Throwable $caught) {
             self::assertSame($thrown, $caught);
@@ -153,7 +159,7 @@ class SentryMiddlewareTest extends TestCase
     public function testDoesNotCaptureAClientError(\Throwable $clientError): void
     {
         try {
-            (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process($this->request(), $this->handlerThrowing($clientError));
+            (new SentryMiddleware(['/health'], measureSendCost: true))->process($this->request(), $this->handlerThrowing($clientError));
         } catch (\Throwable) {
             // re-thrown as always; the point is what was NOT sent
         }
@@ -165,7 +171,7 @@ class SentryMiddlewareTest extends TestCase
     {
         Tracing::recordPreRequest('worker.boot_ms', 12.345);
 
-        (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process(
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process(
             $this->request('GET', '/health'),
             $this->handlerReturning(200)
         );
@@ -178,7 +184,7 @@ class SentryMiddlewareTest extends TestCase
         Tracing::recordPreRequest('worker.boot_ms', 12.345);
         Tracing::recordPreRequest('session.start_ms', 3.21);
 
-        (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(200));
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(200));
 
         $transaction = $this->eventsOfType(EventType::transaction())[0];
         $contexts = $transaction->getContexts();
@@ -195,7 +201,7 @@ class SentryMiddlewareTest extends TestCase
         Tracing::recordPreRequest('worker.boot_ms', 12.345);
         Tracing::recordPreRequest('session.start_ms', 3.21);
 
-        (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(200));
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(200));
 
         $tags = $this->eventsOfType(EventType::transaction())[0]->getTags();
 
@@ -205,7 +211,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testDoesNotTagATransactionWithTimingsNobodyRecorded(): void
     {
-        (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(200));
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(200));
 
         $tags = $this->eventsOfType(EventType::transaction())[0]->getTags();
 
@@ -215,7 +221,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testRecordsWhatFinishingTheTransactionCost(): void
     {
-        (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(200));
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process($this->request(), $this->handlerReturning(200));
 
         $recorded = Tracing::drainPreRequest();
 
@@ -225,7 +231,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testTheSendCostLandsOnTheFollowingTransaction(): void
     {
-        $middleware = new SentryMiddleware($this->hub, ['/health'], measureSendCost: true);
+        $middleware = new SentryMiddleware(['/health'], measureSendCost: true);
         $middleware->process($this->request(), $this->handlerReturning(200));
         $middleware->process($this->request(), $this->handlerReturning(200));
 
@@ -243,7 +249,9 @@ class SentryMiddlewareTest extends TestCase
     {
         Tracing::recordPreRequest('worker.boot_ms', 12.345);
 
-        (new SentryMiddleware($this->unsampledHub(), ['/health'], measureSendCost: true))->process(
+        $this->useAnUnsampledClient();
+
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process(
             $this->request(),
             $this->handlerReturning(200)
         );
@@ -255,7 +263,9 @@ class SentryMiddlewareTest extends TestCase
     {
         Tracing::recordPreRequest('sentry.transaction_send_ms', 42.0);
 
-        (new SentryMiddleware($this->unsampledHub(), ['/health'], measureSendCost: true))->process(
+        $this->useAnUnsampledClient();
+
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process(
             $this->request(),
             $this->handlerReturning(200)
         );
@@ -265,7 +275,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testRecordsNoSendCostOnTheHealthcheckPath(): void
     {
-        (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process(
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process(
             $this->request('GET', '/health'),
             $this->handlerReturning(200)
         );
@@ -278,7 +288,7 @@ class SentryMiddlewareTest extends TestCase
         $request = $this->request();
 
         try {
-            (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process(
+            (new SentryMiddleware(['/health'], measureSendCost: true))->process(
                 $request,
                 $this->handlerThrowing(new \Slim\Exception\HttpInternalServerErrorException($request))
             );
@@ -291,7 +301,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testFinishesATransactionForASuccessfulRequest(): void
     {
-        (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process($this->request('GET', '/items/123'), $this->handlerReturning(200));
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process($this->request('GET', '/items/123'), $this->handlerReturning(200));
 
         $transactions = $this->eventsOfType(EventType::transaction());
 
@@ -302,7 +312,7 @@ class SentryMiddlewareTest extends TestCase
     public function testFinishesTheTransactionEvenWhenTheRequestBlewUp(): void
     {
         try {
-            (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process(
+            (new SentryMiddleware(['/health'], measureSendCost: true))->process(
                 $this->request(),
                 $this->handlerThrowing(new \RuntimeException('boom'))
             );
@@ -315,7 +325,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testDoesNotOpenATransactionForTheHealthcheck(): void
     {
-        (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process(
+        (new SentryMiddleware(['/health'], measureSendCost: true))->process(
             $this->request('GET', '/health'),
             $this->handlerReturning(200)
         );
@@ -326,7 +336,7 @@ class SentryMiddlewareTest extends TestCase
     public function testStillReportsAnExceptionRaisedOnAnUntracedPath(): void
     {
         try {
-            (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process(
+            (new SentryMiddleware(['/health'], measureSendCost: true))->process(
                 $this->request('GET', '/health'),
                 $this->handlerThrowing(new \RuntimeException('the database is gone'))
             );
@@ -342,7 +352,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testPassesTheHealthcheckResponseThroughUntouched(): void
     {
-        $response = (new SentryMiddleware($this->hub, ['/health'], measureSendCost: true))->process(
+        $response = (new SentryMiddleware(['/health'], measureSendCost: true))->process(
             $this->request('GET', '/health'),
             $this->handlerReturning(200)
         );
@@ -352,7 +362,9 @@ class SentryMiddlewareTest extends TestCase
 
     public function testIsInertWhenNoClientIsBound(): void
     {
-        $response = (new SentryMiddleware(new Hub()))->process($this->request(), $this->handlerReturning(200));
+        SentrySdk::init();
+
+        $response = (new SentryMiddleware())->process($this->request(), $this->handlerReturning(200));
 
         self::assertSame(200, $response->getStatusCode());
         self::assertSame([], $this->transport->sent);
@@ -360,7 +372,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testEveryPathIsTracedUnlessToldOtherwise(): void
     {
-        (new SentryMiddleware($this->hub))->process($this->request('GET', '/health'), $this->handlerReturning(200));
+        (new SentryMiddleware())->process($this->request('GET', '/health'), $this->handlerReturning(200));
 
         self::assertCount(1, $this->transport->sent);
     }
@@ -368,7 +380,7 @@ class SentryMiddlewareTest extends TestCase
     public function testAClientErrorIsNotRecordedAsAFailedTransaction(): void
     {
         try {
-            (new SentryMiddleware($this->hub))->process(
+            (new SentryMiddleware())->process(
                 $this->request(),
                 $this->handlerThrowing(new HttpNotFoundException($this->request()))
             );
@@ -385,7 +397,7 @@ class SentryMiddlewareTest extends TestCase
     public function testAnHttpExceptionWithNoStatusIsReportedAsAFault(): void
     {
         try {
-            (new SentryMiddleware($this->hub))->process(
+            (new SentryMiddleware())->process(
                 $this->request(),
                 $this->handlerThrowing(new HttpException($this->request(), 'upstream failed'))
             );
@@ -398,17 +410,12 @@ class SentryMiddlewareTest extends TestCase
 
     public function testOneRequestsScopeDoesNotReachTheNextRequestsErrors(): void
     {
-        $middleware = new SentryMiddleware($this->hub);
-        $hub = $this->hub;
+        $middleware = new SentryMiddleware();
 
-        $tagging = new class ($hub) implements RequestHandlerInterface {
-            public function __construct(private HubInterface $hub)
-            {
-            }
-
+        $tagging = new class () implements RequestHandlerInterface {
             public function handle(ServerRequestInterface $request): ResponseInterface
             {
-                $this->hub->configureScope(static function (Scope $scope): void {
+                \Sentry\configureIsolationScope(static function (IsolationScope $scope): void {
                     $scope->setTag('from', 'first-request');
                 });
 
@@ -429,7 +436,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testTheSendCostIsNotMeasuredUnlessAskedFor(): void
     {
-        (new SentryMiddleware($this->hub))->process($this->request(), $this->handlerReturning(200));
+        (new SentryMiddleware())->process($this->request(), $this->handlerReturning(200));
 
         self::assertSame([], Tracing::drainPreRequest());
     }
@@ -447,7 +454,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testAMatchedRouteNamesTheTransactionByItsPattern(): void
     {
-        (new SentryMiddleware($this->hub, routeResolver: $this->routes()))
+        (new SentryMiddleware(routeResolver: $this->routes()))
             ->process($this->request('GET', '/items/123'), $this->handlerReturning(200));
 
         $transaction = $this->eventsOfType(EventType::transaction())[0];
@@ -458,7 +465,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testAPathWithNoRouteKeepsItsRawName(): void
     {
-        (new SentryMiddleware($this->hub, routeResolver: $this->routes()))
+        (new SentryMiddleware(routeResolver: $this->routes()))
             ->process($this->request('GET', '/nothing/here'), $this->handlerReturning(404));
 
         $transaction = $this->eventsOfType(EventType::transaction())[0];
@@ -469,7 +476,7 @@ class SentryMiddlewareTest extends TestCase
 
     public function testAMethodTheRouteDoesNotAllowKeepsItsRawName(): void
     {
-        (new SentryMiddleware($this->hub, routeResolver: $this->routes()))
+        (new SentryMiddleware(routeResolver: $this->routes()))
             ->process($this->request('DELETE', '/items/123'), $this->handlerReturning(405));
 
         self::assertSame('DELETE /items/123', $this->eventsOfType(EventType::transaction())[0]->getTransaction());
@@ -480,7 +487,7 @@ class SentryMiddlewareTest extends TestCase
         $resolver = $this->createStub(RouteResolverInterface::class);
         $resolver->method('computeRoutingResults')->willThrowException(new \RuntimeException('router broke'));
 
-        $response = (new SentryMiddleware($this->hub, routeResolver: $resolver))
+        $response = (new SentryMiddleware(routeResolver: $resolver))
             ->process($this->request('GET', '/items/123'), $this->handlerReturning(200));
 
         self::assertSame(200, $response->getStatusCode());

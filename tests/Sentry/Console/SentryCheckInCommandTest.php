@@ -12,8 +12,7 @@ use Sentry\CheckIn;
 use Sentry\ClientBuilder;
 use Sentry\MonitorConfig;
 use Sentry\MonitorSchedule;
-use Sentry\State\Hub;
-use Sentry\State\HubInterface;
+use Sentry\SentrySdk;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
 
@@ -34,24 +33,23 @@ class SentryCheckInCommandTest extends TestCase
     protected function tearDown(): void
     {
         putenv('COLUMNS');
+        // Back to the uninitialised SDK, so no other test reports through this client.
+        SentrySdk::init();
     }
 
-    private function hub(): HubInterface
+    /** @param bool $initialised false leaves the SDK as an unconfigured host has it */
+    private function tester(?SentryConfig $config = null, bool $initialised = true): CommandTester
     {
         $transport = $this->transport;
 
-        return new Hub(
-            ClientBuilder::create(['dsn' => self::DSN, 'default_integrations' => false])
+        SentrySdk::init($initialised
+            ? ClientBuilder::create(['dsn' => self::DSN, 'default_integrations' => false])
                 ->setTransport($transport)
                 ->getClient()
-        );
-    }
+            : null);
 
-    private function tester(?SentryConfig $config = null, ?HubInterface $hub = null): CommandTester
-    {
         return new CommandTester(new SentryCheckInCommand(
             $config ?? new SentryConfig(dsn: self::DSN),
-            $hub ?? $this->hub(),
             [self::MONITOR => new MonitorConfig(
                 schedule: MonitorSchedule::crontab('15 3 * * *'),
                 maxRuntime: 20,
@@ -140,7 +138,7 @@ class SentryCheckInCommandTest extends TestCase
 
     public function testAnUnconfiguredHostSucceedsSilently(): void
     {
-        $tester = $this->tester(new SentryConfig(), new Hub());
+        $tester = $this->tester(new SentryConfig(), initialised: false);
 
         self::assertSame(Command::SUCCESS, $tester->execute(
             ['slug' => self::MONITOR, '--status' => 'in_progress'],
