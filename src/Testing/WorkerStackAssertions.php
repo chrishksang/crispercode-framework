@@ -16,13 +16,9 @@ use Throwable;
 /**
  * Checks that an app's real middleware stack keeps CSRF tokens and forms right
  * when one app instance serves many sessions, as under a long-running worker,
- * and that RequestResetMiddleware is where it has to be. A failed check throws
- * WorkerStackAssertionFailed, saying what was sent, what came back and what is
- * probably mis-wired.
- *
- * It does not depend on PHPUnit, so a test whose only content is a check
- * declares `$this->expectNotToPerformAssertions()`. How to use it is in the
- * README, under "Checking the app's own stack".
+ * and that RequestResetMiddleware is where it has to be. Every check throws
+ * WorkerStackAssertionFailed when it fails. See "Checking the app's own stack"
+ * in the README.
  */
 final class WorkerStackAssertions
 {
@@ -59,7 +55,7 @@ final class WorkerStackAssertions
 
     private readonly Closure $isCsrfRejection;
 
-    /** @var App<covariant ContainerInterface|null> The app of the check that is running. */
+    /** @var App<covariant ContainerInterface|null> */
     private App $app;
 
     private MultiRequestHarness $harness;
@@ -74,9 +70,8 @@ final class WorkerStackAssertions
 
     /**
      * @param Closure(): App<covariant ContainerInterface|null> $appFactory Builds the app as production
-     *        does: container, middleware, routes, and no session. Called at least once per check, because a
-     *        check only means something on an app that has served nothing yet. Its container must define
-     *        `Slim\Csrf\Guard`.
+     *        does: container, middleware, routes, and no session. Called at least once per check, as each
+     *        needs an app that has served nothing yet. Its container must define `Slim\Csrf\Guard`.
      * @param string $formUri A page a logged-out visitor can GET that renders a form with the CSRF fields.
      * @param string $postUri Where that form is POSTed to.
      * @param (Closure(ResponseInterface): bool)|null $isCsrfRejection Whether a response is the guard's
@@ -84,7 +79,8 @@ final class WorkerStackAssertions
      *        is a 404, a 405 or a 5xx.
      * @param (Closure(App<covariant ContainerInterface|null>, ServerRequestInterface): void)|null $beforeRequest
      *        What the app's worker loop does per request besides starting and closing the session.
-     * @param array<string, string> $headers Sent with every request.
+     * @param array<string, string> $headers Sent with every request, for an app whose answer to a rejected
+     *        form depends on them (a redirect unless the request comes from HTMX, say).
      */
     public function __construct(
         private readonly Closure $appFactory,
@@ -98,9 +94,6 @@ final class WorkerStackAssertions
             ?? static fn (ResponseInterface $response): bool => $response->getStatusCode() === 400;
     }
 
-    /**
-     * @throws WorkerStackAssertionFailed
-     */
     public function assertAll(): void
     {
         $this->assertFormsWorkAfterFailurePageFirst();
@@ -113,8 +106,6 @@ final class WorkerStackAssertions
     /**
      * The first thing the app renders is the guard's failure page; a form rendered afterwards still has its
      * CSRF fields and can be submitted.
-     *
-     * @throws WorkerStackAssertionFailed
      */
     public function assertFormsWorkAfterFailurePageFirst(): void
     {
@@ -138,8 +129,6 @@ final class WorkerStackAssertions
 
     /**
      * A token is accepted in the session it was issued to, and neither in another nor without one.
-     *
-     * @throws WorkerStackAssertionFailed
      */
     public function assertTokensAreBoundToTheirSession(): void
     {
@@ -166,8 +155,6 @@ final class WorkerStackAssertions
 
     /**
      * The failure page shown to one session does not carry a token issued to another.
-     *
-     * @throws WorkerStackAssertionFailed
      */
     public function assertFailurePageDoesNotLeakTokens(): void
     {
@@ -204,8 +191,6 @@ final class WorkerStackAssertions
     /**
      * A request that arrives with no session open gets the app's error response: RequestResetMiddleware ran
      * before the guard and failed inside the error middleware. Needs an app that is not built for development.
-     *
-     * @throws WorkerStackAssertionFailed
      */
     public function assertResetRunsInsideErrorMiddleware(): void
     {

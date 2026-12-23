@@ -230,7 +230,7 @@ $app->add(RequestResetMiddleware::class);  // runs before Guard
 $app->add(ErrorMiddleware::class);         // outermost
 ```
 
-Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks both, and that tokens stay with their session, in one call.
+Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both.
 
 Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions, rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`); otherwise the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
 
@@ -298,68 +298,29 @@ Limits to know about:
 
 ### Checking the app's own stack
 
-The wiring described under "Running under a long-running worker" is easy to get subtly wrong, and the app keeps working for a single visitor when it is. `CrisperCode\Testing\WorkerStackAssertions` sends the request sequences that show it through the app's real middleware stack. One test is enough:
+`CrisperCode\Testing\WorkerStackAssertions` sends the app's real middleware stack the request sequences that show up mistakes in the wiring described under "Running under a long-running worker". One test is enough:
 
 ```php
-use CrisperCode\Testing\WorkerStackAssertions;
-use PHPUnit\Framework\TestCase;
-use Slim\App;
-
-final class WorkerStackTest extends TestCase
+public function testStackKeepsSessionsApartUnderAWorker(): void
 {
-    public function testStackKeepsSessionsApartUnderAWorker(): void
-    {
-        // The checks throw instead of asserting, so PHPUnit would call this test risky.
-        $this->expectNotToPerformAssertions();
+    // The checks throw instead of asserting, so PHPUnit would call this test risky.
+    $this->expectNotToPerformAssertions();
 
-        $checks = new WorkerStackAssertions(
-            // The container, middleware and routes exactly as index.php builds them.
-            static fn (): App => buildApp(),
-            formUri: '/login',   // a page any visitor can open, with a CSRF-protected form
-            postUri: '/login',   // where that form posts to
-        );
+    $checks = new WorkerStackAssertions(
+        static fn (): App => buildApp(),   // container, middleware and routes exactly as index.php builds them
+        formUri: '/login',                 // a page any visitor can open, with a CSRF-protected form
+        postUri: '/login',                 // where that form posts to
+    );
 
-        $checks->assertAll();
-    }
+    $checks->assertAll();
 }
 ```
 
-`assertAll()` runs four checks, which can also be called one at a time:
+The first argument is a factory for the app's real stack, called afresh for each check; a copy of the `add()` calls kept in the test says nothing about `index.php`. For most apps that means first moving the container, the middleware and the routes out of the front controller into a function that both call, leaving behind the session configuration, `session_start()` and the worker loop.
 
-- `assertFormsWorkAfterFailurePageFirst()`: a POST with no token is the first request the app serves, so the first template rendered is the guard's failure page. A form fetched afterwards still has its CSRF fields and can be submitted.
-- `assertTokensAreBoundToTheirSession()`: a token is rejected in another session and without a session cookie, and accepted in the session it was issued to.
-- `assertFailurePageDoesNotLeakTokens()`: the failure page shown to one session does not contain a token issued to another.
-- `assertResetRunsInsideErrorMiddleware()`: a request whose session has been closed before the app handles it gets the app's error page (a 5xx). The reset middleware cannot bind the guard to a closed session and throws; outside the error middleware that exception escapes the app, and with no reset middleware the request succeeds.
+`assertAll()` checks that forms still work when the first page the app renders is the guard's failure page, that a token is accepted only in the session it was issued to, that the failure page shows no other session's token, and that the reset middleware runs inside the error middleware. A failed check throws `WorkerStackAssertionFailed`, whose message gives the request, the answer and the likely mistake. The constructor's other arguments, documented on it, are for an app that does not answer a rejected form with a 400, or whose worker loop does more per request.
 
-A failed check throws `WorkerStackAssertionFailed`. Its message gives the request, the status that came back and the likely mistake in the wiring. When the status is a 5xx the cause is the exception in the app's log, so give the app a logger the test can read.
-
-They cover the CSRF guard, the `csrf` global and where the reset middleware sits. They do not cover the app's own Twig globals or the logged-in user, which need a login the helper cannot perform generically, or more than one worker thread; test the first two with the harness directly.
-
-#### The factory
-
-The first argument is a factory, not an app. It is called for every check, and once more by the first: that check only means something on an app that has served nothing yet, and no check should see what another left behind.
-
-It has to return the app's real stack; a copy of the `add()` calls kept in the test says nothing about `index.php`. For most apps that means first moving the container, the middleware and the routes out of the front controller into a function that both call. Leave behind what belongs to the process and not to the app: the session configuration, `session_start()` and the worker loop.
-
-The container must create the guard and `AuthService` itself, during a request, so route files must not resolve session-bound services while they register routes. Build the app for an environment other than development, where `ErrorMiddleware` rethrows instead of answering.
-
-#### Forms and rejections
-
-The CSRF field names are read from the app's `Slim\Csrf\Guard`, taken from the container after the first request, so the form's markup does not matter beyond its two hidden inputs. Whether a POST was rejected is decided by status: 400 is a rejection, a 404, 405 or 5xx is a failure, and anything else (a redirect, a re-rendered form with validation errors) means the guard let it through. If the app's failure handler answers differently, pass `isCsrfRejection`. Each check that submits the form also sends one with no token, and says so if the answer is not recognised.
-
-`headers` are sent with every request. They are for an app that answers a rejection differently for some clients, such as a redirect unless the request comes from HTMX:
-
-```php
-new WorkerStackAssertions(
-    static fn (): App => buildApp(),
-    '/login',
-    '/login',
-    isCsrfRejection: static fn (ResponseInterface $response): bool => $response->getStatusCode() === 403,
-    headers: ['HX-Request' => 'true'],
-);
-```
-
-`beforeRequest` takes what the worker loop does per request besides starting and closing the session, as `function (App $app, ServerRequestInterface $request): void`.
+Not covered: the app's own Twig globals and the logged-in user (test those with the harness directly), and more than one worker thread.
 
 ## Testing (contributors)
 

@@ -64,8 +64,6 @@ class WorkerStackAssertionsTest extends TestCase
     }
 
     /**
-     * The checks that submit the form, and so depend on $postUri and $isCsrfRejection.
-     *
      * @return array<string, array{string}>
      */
     public static function checksThatPost(): array
@@ -665,8 +663,6 @@ class WorkerStackAssertionsTest extends TestCase
     }
 
     /**
-     * Gives the app a guard whose failure handler answers with this status instead of the fixture's 400 page.
-     *
      * @return Closure(App<Container>): void
      */
     private static function guardAnswering(int $status, ?string $location = null): Closure
