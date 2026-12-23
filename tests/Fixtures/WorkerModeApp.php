@@ -26,6 +26,7 @@ use Slim\Psr7\Factory\ResponseFactory;
 use Slim\Views\Twig;
 use Slim\Views\TwigMiddleware;
 use TestDataFactory;
+use Throwable;
 
 /**
  * A minimal app wired the way the apps on this framework are: one container
@@ -43,6 +44,8 @@ use TestDataFactory;
  */
 final class WorkerModeApp
 {
+    private const string LAST_THROWABLE = 'workerModeApp.lastThrowable';
+
     /**
      * @return App<Container>
      */
@@ -54,8 +57,6 @@ final class WorkerModeApp
                 environment: 'production',
                 appName: 'WorkerModeApp',
                 templatesPath: __DIR__ . '/templates/worker-mode',
-                // Production would compile templates to disk; keep the fixture free of side effects.
-                cachePath: '',
             )),
             ResponseFactoryInterface::class => \DI\create(ResponseFactory::class),
             LoggerInterface::class => \DI\create(NullLogger::class),
@@ -65,7 +66,13 @@ final class WorkerModeApp
 
                 return $db;
             }),
-            Twig::class => \DI\factory(fn (FrameworkConfig $config): Twig => TwigFactory::create($config)),
+            Twig::class => \DI\factory(function (FrameworkConfig $config): Twig {
+                $twig = TwigFactory::create($config);
+                // Production compiles templates to disk; the fixture must not touch the filesystem.
+                $twig->getEnvironment()->setCache(false);
+
+                return $twig;
+            }),
             Guard::class => \DI\factory(function (ResponseFactoryInterface $responseFactory, Twig $twig): Guard {
                 $guard = new Guard($responseFactory);
                 $guard->setPersistentTokenMode(true);
@@ -83,11 +90,27 @@ final class WorkerModeApp
 
         $app = Bridge::create($container);
 
-        // Last added runs first: Error -> RequestReset -> Guard -> Csrf -> Twig -> route.
+        // Last added runs first: Error -> (recorder) -> RequestReset -> Guard -> Csrf -> Twig -> route.
         $app->add(TwigMiddleware::create($app, $container->get(Twig::class)));
         $app->add(CsrfMiddleware::class);
         $app->add(Guard::class);
         $app->add(RequestResetMiddleware::class);
+        // ErrorMiddleware turns any exception into a 500 page; keep the exception for lastError().
+        $app->add(
+            function (
+                ServerRequestInterface $request,
+                RequestHandlerInterface $handler
+            ) use ($container): ResponseInterface {
+                $container->set(self::LAST_THROWABLE, null);
+                try {
+                    return $handler->handle($request);
+                } catch (Throwable $e) {
+                    $container->set(self::LAST_THROWABLE, $e);
+
+                    throw $e;
+                }
+            }
+        );
         $app->add(ErrorMiddleware::class);
 
         $app->get('/form', fn (ResponseInterface $response, Twig $twig): ResponseInterface =>
@@ -115,6 +138,29 @@ final class WorkerModeApp
         });
 
         return $app;
+    }
+
+    /**
+     * Describes the exception behind the app's latest response, for use as an assertion message:
+     * the error page itself says nothing about what went wrong.
+     *
+     * @param App<Container> $app
+     */
+    public static function lastError(App $app): string
+    {
+        $container = $app->getContainer();
+        $e = $container?->has(self::LAST_THROWABLE) === true ? $container->get(self::LAST_THROWABLE) : null;
+        if (!$e instanceof Throwable) {
+            return 'The fixture app handled its latest request without an exception.';
+        }
+
+        return sprintf(
+            'The fixture app threw %s: %s (%s:%d)',
+            $e::class,
+            $e->getMessage(),
+            $e->getFile(),
+            $e->getLine()
+        );
     }
 
     /**
