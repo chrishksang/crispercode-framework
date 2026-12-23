@@ -230,7 +230,7 @@ $app->add(RequestResetMiddleware::class);  // runs before Guard
 $app->add(ErrorMiddleware::class);         // outermost
 ```
 
-Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Its place inside the error middleware is not checked, so keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\MultiRequestHarness` (below) is made for that.
+Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Its place inside the error middleware is not checked, so keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\WorkerStackAssertions` (below) does that in one call.
 
 Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions, rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`); otherwise the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
 
@@ -295,6 +295,60 @@ Limits to know about:
 - `$_FILES` is empty. PHP accepts only files it received itself (`is_uploaded_file()`, `move_uploaded_file()`), so an upload can be simulated only as PSR-7 uploaded files on a request given to `request()`.
 - `$_SERVER` describes the request (method, URI, server params, and its headers as `HTTP_*`, `CONTENT_TYPE` and `CONTENT_LENGTH`) on top of what the test process already had there, such as the environment and `REQUEST_TIME`. There is no `HTTP_COOKIE`; cookies are in `$_COOKIE`. `$_REQUEST` is `$_GET` overlaid with `$_POST`.
 - A `session.save_handler` other than `files`, or a handler installed with `session_set_save_handler()`, is used as it is, and what it stores is not cleaned up.
+
+### Checking the app's own stack
+
+The wiring described under "Running under a long-running worker" is easy to get subtly wrong, and the app keeps working for a single visitor when it is. `CrisperCode\Testing\WorkerStackAssertions` sends the request sequences that show it through the app's real middleware stack. One test is enough:
+
+```php
+use CrisperCode\Testing\WorkerStackAssertions;
+use PHPUnit\Framework\TestCase;
+use Slim\App;
+
+final class WorkerStackTest extends TestCase
+{
+    public function testStackKeepsSessionsApartUnderAWorker(): void
+    {
+        // The checks throw instead of asserting, so PHPUnit would call this test risky.
+        $this->expectNotToPerformAssertions();
+
+        $checks = new WorkerStackAssertions(
+            // The container, middleware and routes exactly as index.php builds them.
+            static fn (): App => buildApp(),
+            formUri: '/login',   // a page any visitor can open, with a CSRF-protected form
+            postUri: '/login',   // where that form posts to
+        );
+
+        $checks->assertAll();
+    }
+}
+```
+
+`assertAll()` runs three checks, which can also be called one at a time:
+
+- `assertFormsWorkAfterFailurePageFirst()`: a POST with no token is the first request the app serves, so the first template rendered is the guard's failure page. A form fetched afterwards still has its CSRF fields and can be submitted.
+- `assertTokensAreBoundToTheirSession()`: a token is rejected in another session and without a session cookie, and accepted in the session it was issued to.
+- `assertFailurePageDoesNotLeakTokens()`: the failure page shown to one session does not contain a token issued to another.
+
+A failed check throws `WorkerStackAssertionFailed`. Its message gives the request, the status that came back and the likely mistake in the wiring.
+
+The first argument is a factory, not an app, and is called once per check: the first check only means something on an app that has served nothing yet, and no check should see what another left behind. Build the app in it the way production does, from the same code if possible; a copy of the `add()` calls kept in the test says nothing about `index.php`. As with the harness, the container must create the guard itself, during a request.
+
+The CSRF field names are read from the app's `Slim\Csrf\Guard`, taken from the container after the first request, so the form's markup does not matter beyond its two hidden inputs. Whether a POST was rejected is decided by status: 400 is a rejection, and anything else below 500 (a redirect, a re-rendered form with validation errors) means the guard let it through. If the app's failure handler answers differently, pass `isCsrfRejection`, and `headers` if that answer depends on them:
+
+```php
+new WorkerStackAssertions(
+    static fn (): App => buildApp(),
+    '/login',
+    '/login',
+    isCsrfRejection: static fn (ResponseInterface $response): bool => $response->getStatusCode() === 403,
+    headers: ['HX-Request' => 'true'],
+);
+```
+
+`beforeRequest` takes what the worker loop does per request besides starting and closing the session, as `function (App $app, ServerRequestInterface $request): void`.
+
+The checks cover the CSRF guard and the `csrf` global. They do not cover the app's own Twig globals or the logged-in user, which need a login the helper cannot perform generically, and they cannot tell whether the reset middleware sits inside the error middleware unless it throws; test those with the harness directly.
 
 ## Testing (contributors)
 
