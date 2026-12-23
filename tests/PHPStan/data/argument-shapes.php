@@ -61,6 +61,7 @@ function closureBetween(App $app): void
     $app->add(ErrorMiddleware::class);
 }
 
+// The one after the guard does not stop the one before it from running after the guard.
 function resetOnBothSides(App $app): void
 {
     $app->add(RequestResetMiddleware::class);

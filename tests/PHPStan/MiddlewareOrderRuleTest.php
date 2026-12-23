@@ -157,10 +157,11 @@ class MiddlewareOrderRuleTest extends RuleTestCase
             $this->resetAfterGuard(32),
             $this->resetAfterGuard(39),
             $this->resetAfterGuard(46),
-            $this->resetAfterGuard(75),
-            $this->resetAfterGuard(94, '$this->app'),
-            $this->resetAfterGuard(100, '$this->app'),
-            $this->resetAfterGuard(107),
+            $this->resetAfterGuard(67),
+            $this->resetAfterGuard(76),
+            $this->resetAfterGuard(95, '$this->app'),
+            $this->resetAfterGuard(101, '$this->app'),
+            $this->resetAfterGuard(108),
         ]);
     }
 

@@ -126,28 +126,29 @@ final class MiddlewareOrderRule implements Rule
         ['app' => $app, 'adds' => $adds] = $run;
         $guard = null;
         $resets = [];
-        $resetAfterGuard = false;
         $errorMiddlewareAfterGuard = false;
 
         foreach ($adds as $position => $add) {
             if ($add['kind'] === MiddlewareAddCollector::GUARD) {
                 $guard = $position;
-                $resetAfterGuard = false;
                 $errorMiddlewareAfterGuard = false;
             } elseif ($add['kind'] === MiddlewareAddCollector::RESET) {
                 $resets[] = $position;
-                $resetAfterGuard = true;
             } elseif ($add['kind'] === MiddlewareAddCollector::ERROR) {
                 $errorMiddlewareAfterGuard = true;
             }
         }
 
-        if ($guard === null || $resetAfterGuard) {
+        if ($guard === null) {
             return [];
         }
 
+        // Another reset after the guard does not keep one before it from running after the guard.
         $errors = [];
         foreach ($resets as $reset) {
+            if ($reset > $guard) {
+                continue;
+            }
             $errors[] = $this->error(
                 'crispercode.middlewareOrder.resetAfterGuard',
                 'CrisperCode\Middleware\RequestResetMiddleware is added before Slim\Csrf\Guard, so it runs'
