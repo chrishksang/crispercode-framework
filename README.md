@@ -230,7 +230,7 @@ $app->add(RequestResetMiddleware::class);  // runs before Guard
 $app->add(ErrorMiddleware::class);         // outermost
 ```
 
-Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both. The PHPStan rule below reports all three without running anything, where the `add()` calls are plain enough to read.
+Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both. The PHPStan rule below reports the reset added before the guard, or missing, where the `add()` calls are plain enough to read; the reset outside the error middleware is caught only by `WorkerStackAssertions`.
 
 Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions, rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`); otherwise the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
 
@@ -266,7 +266,7 @@ In an app without the middleware, that code removes the `csrf` global again, and
 
 ### Checking the order with PHPStan
 
-The framework ships a PHPStan rule that reports a `Slim\App` whose `add()` calls put `RequestResetMiddleware` before the guard, after the error middleware, or leave it out. With `phpstan/extension-installer` it is already enabled; otherwise include it. Either way, analyse the file that holds the `add()` calls:
+The framework ships a PHPStan rule that reports a `Slim\App` whose `add()` calls put `RequestResetMiddleware` before the guard or leave it out. With `phpstan/extension-installer` it is already enabled; otherwise include it. Either way, analyse the file that holds the `add()` calls:
 
 ```neon
 includes:
@@ -276,7 +276,7 @@ parameters:
         - src/public/index.php
 ```
 
-It judges an unbroken run of plain `add()` calls on one app variable, each naming a class, and says nothing about wiring it cannot follow (another statement between the calls, conditions, loops, variables, closures). The errors are `crispercode.middlewareOrder.resetAfterGuard`, `.resetOutsideErrorMiddleware` (only where the calls end the file or function) and `.resetMissing`; an app that resets the guard some other way ignores the last on the guard's line, `$app->add(Guard::class); // @phpstan-ignore crispercode.middlewareOrder.resetMissing`, as an `ignoreErrors` entry is reported as unmatched wherever the rule does not fire.
+It judges an unbroken run of `add()` calls on one app variable, each naming a class or passing a typed variable, and says nothing about wiring it cannot follow (another statement between the calls, conditions, loops, arguments that run code, calls in a trait). The errors are `crispercode.middlewareOrder.resetAfterGuard` and `.resetMissing`, the latter when the framework's or Slim's error middleware follows the guard in the same run. An app that resets the guard some other way puts `// @phpstan-ignore crispercode.middlewareOrder.resetMissing` on the guard's line, since an `ignoreErrors` entry is reported as unmatched wherever the rule does not fire.
 
 ## Testing an app across requests
 
