@@ -355,6 +355,40 @@ class LoginAttemptManagerTest extends TestCase
         $this->assertSame(0, $this->manager->cleanupOldAttempts());
     }
 
+    public function testSchemaSyncAddsTheIpLedIndexToAnExistingTableAndKeepsItsRows(): void
+    {
+        // The table as created before the index existed, with rows in it.
+        $db = createTestDatabase();
+        $db->query(
+            'CREATE TABLE `login_attempts` (`email` VARCHAR(255) NOT NULL, `ip_address` VARCHAR(45) NOT NULL, '
+            . '`successful` TINYINT NOT NULL DEFAULT 0, `attempted_at` DATETIME NOT NULL, '
+            . '`id` INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT)'
+        );
+        $db->query('CREATE INDEX `idx_login_attempt_email_ip` ON `login_attempts` (`email`, `ip_address`)');
+        $db->query('CREATE INDEX `idx_login_attempt_time` ON `login_attempts` (`attempted_at`)');
+        for ($i = 0; $i < 5; $i++) {
+            $db->insert('login_attempts', [
+                'email' => "target{$i}@example.com",
+                'ip_address' => self::IP_A,
+                'successful' => 0,
+                'attempted_at' => date('Y-m-d H:i:s', time() - 5),
+            ]);
+        }
+
+        $schemaManager = new SchemaManager($db);
+        $schemaManager->setQuiet(true);
+        $schemaManager->syncTable(LoginAttempt::class);
+
+        $this->assertSame(
+            ['ip_address', 'attempted_at'],
+            $db->queryFirstColumn('SELECT name FROM pragma_index_info(%s)', 'idx_login_attempt_ip_time')
+        );
+        $this->assertSame(5, (int) $db->queryFirstField('SELECT COUNT(*) FROM login_attempts'));
+
+        $manager = new LoginAttemptManager($db, new EntityFactory($db));
+        $this->assertFalse($manager->isLoginAllowed('untried@example.com', self::IP_A));
+    }
+
     public function testCleanupOldAttemptsRemovesOnlyOldRowsAndReturnsTheirCount(): void
     {
         $this->insertAttempts(self::EMAIL_A, self::IP_A, 3, 25 * 3600);
