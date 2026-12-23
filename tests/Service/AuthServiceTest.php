@@ -53,6 +53,8 @@ class AuthServiceTest extends TestCase
             session_destroy();
         }
 
+        unset($_COOKIE[RememberTokenManager::COOKIE_NAME]);
+
         parent::tearDown();
     }
 
@@ -401,5 +403,118 @@ class AuthServiceTest extends TestCase
         // Verify encryption key is not set in session
         $restoredKey = $this->authService->getEncryptionKey();
         $this->assertNull($restoredKey);
+    }
+
+    public function testLogoutClearsEncryptionKeyAndAllSessionDataExceptPreservedKeys(): void
+    {
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+
+        $this->authService->login($userMock);
+        $_SESSION['auth_encryption_key'] = 'test-encryption-key-123456789012';
+        $_SESSION['auth_remember_series'] = 'test-series';
+        $_SESSION['intended_url'] = '/somewhere';
+        $_SESSION['app_specific'] = ['anything'];
+        $_SESSION['csrf'] = ['csrf_name' => 'csrf_value'];
+
+        $this->authService->logout();
+
+        $this->assertNull($this->authService->getEncryptionKey());
+        $this->assertNull($this->authService->getCurrentSessionSeries());
+        $this->assertFalse($this->authService->isLoggedIn());
+        $this->assertSame(['csrf' => ['csrf_name' => 'csrf_value']], $_SESSION);
+    }
+
+    public function testLogoutKeepsCsrfStorageReferenceAttached(): void
+    {
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+
+        $this->authService->login($userMock);
+        $_SESSION['auth_encryption_key'] = 'test-encryption-key-123456789012';
+
+        // slim/csrf's Guard binds its storage to $_SESSION['csrf'] by reference in the same way.
+        $_SESSION['csrf'] = ['before' => 'logout'];
+        $storage = &$_SESSION['csrf'];
+
+        $this->authService->logout();
+
+        $storage['after'] = 'logout';
+
+        $this->assertSame(['before' => 'logout', 'after' => 'logout'], $_SESSION['csrf']);
+        $this->assertArrayNotHasKey('auth_encryption_key', $_SESSION);
+    }
+
+    public function testLogoutRegeneratesSessionId(): void
+    {
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+
+        $this->authService->login($userMock);
+        $sessionId = session_id();
+
+        $this->authService->logout();
+
+        $this->assertSame(PHP_SESSION_ACTIVE, session_status());
+        $this->assertNotSame($sessionId, session_id());
+    }
+
+    public function testSessionTimeoutClearsEncryptionKeyAndSeries(): void
+    {
+        $_SESSION['auth_user_id'] = 42;
+        $_SESSION['auth_session_created_at'] = time() - 86401;
+        $_SESSION['auth_remember_series'] = 'test-series';
+        $_SESSION['auth_encryption_key'] = 'test-encryption-key-123456789012';
+        $_SESSION['intended_url'] = '/somewhere';
+        $_SESSION['csrf'] = ['csrf_name' => 'csrf_value'];
+
+        $this->entityFactoryMock->expects($this->never())->method('findById');
+
+        $this->assertNull($this->authService->getUser());
+
+        $this->assertNull($this->authService->getEncryptionKey());
+        $this->assertNull($this->authService->getCurrentSessionSeries());
+        $this->assertSame(['csrf' => ['csrf_name' => 'csrf_value']], $_SESSION);
+    }
+
+    public function testSessionTimeoutRegeneratesSessionId(): void
+    {
+        $_SESSION['auth_user_id'] = 42;
+        $_SESSION['auth_session_created_at'] = time() - 86401;
+        $sessionId = session_id();
+
+        $this->assertNull($this->authService->getUser());
+
+        $this->assertSame(PHP_SESSION_ACTIVE, session_status());
+        $this->assertNotSame($sessionId, session_id());
+    }
+
+    public function testAttemptRememberMeLoginWithoutStoredKeyDropsStaleSessionKey(): void
+    {
+        $cookieValue = base64_encode('test-series:test-token');
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = $cookieValue;
+
+        // A key left behind in this session by a previous login.
+        $_SESSION['auth_encryption_key'] = 'stale-encryption-key-12345678901';
+
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+
+        $this->rememberTokenManagerMock->expects($this->once())
+            ->method('validateAndRotateToken')
+            ->willReturn([
+                'userId' => 42,
+                'newToken' => 'new-token',
+                'encryptionKey' => null,
+            ]);
+
+        $this->entityFactoryMock->expects($this->once())
+            ->method('findById')
+            ->with(User::class, 42)
+            ->willReturn($userMock);
+
+        $this->assertTrue($this->authService->attemptRememberMeLogin());
+        $this->assertTrue($this->authService->isLoggedIn());
+        $this->assertNull($this->authService->getEncryptionKey());
     }
 }
