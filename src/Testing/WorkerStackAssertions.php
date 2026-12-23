@@ -14,10 +14,11 @@ use Slim\Csrf\Guard;
 use Throwable;
 
 /**
- * Checks that an app's real middleware stack keeps CSRF tokens and forms
- * right when one app instance serves many sessions, as under a long-running
- * worker, and that RequestResetMiddleware is where it has to be. A failed check throws WorkerStackAssertionFailed, saying what was
- * sent, what came back and what is probably mis-wired.
+ * Checks that an app's real middleware stack keeps CSRF tokens and forms right
+ * when one app instance serves many sessions, as under a long-running worker,
+ * and that RequestResetMiddleware is where it has to be. A failed check throws
+ * WorkerStackAssertionFailed, saying what was sent, what came back and what is
+ * probably mis-wired.
  *
  * It does not depend on PHPUnit, so a test whose only content is a check
  * declares `$this->expectNotToPerformAssertions()`. How to use it is in the
