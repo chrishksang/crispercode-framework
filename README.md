@@ -212,6 +212,29 @@ Everything here reads the SDK's global client and current isolation scope, so no
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 
+## Testing an app across requests
+
+Under FrankenPHP worker mode the container and the Slim app are built once and then serve many requests, each with its own session. State that a singleton keeps from one request is still there for the next visitor, and a test that builds a fresh app per request cannot see it. `CrisperCode\Testing\MultiRequestHarness` runs several simulated requests through one app instance from plain PHPUnit, starting and closing the session around each as the worker loop does:
+
+```php
+use CrisperCode\Testing\MultiRequestHarness;
+
+$harness = new MultiRequestHarness($app);   // $app: the Slim app, built once
+
+$alice = $harness->newSessionId();
+$bob = $harness->newSessionId();
+
+$form = $harness->get('/login', $alice);
+$response = $harness->post('/login', $fieldsFromAlicesForm, $bob);
+self::assertSame(400, $response->getStatusCode());
+
+$harness->close();
+```
+
+A request with no session ID is a first-time visitor and gets a fresh session; `lastSessionId()` returns it. `sessionData($id)` reads what a session stored, and `request()` takes any PSR-7 request. Sessions are kept in a private temporary directory, nothing is sent or printed, and session settings and superglobals are put back after each request.
+
+Let the container create services that need an open session (`Slim\Csrf\Guard`, `AuthService`) during a request, as in production. If the app's worker loop does more per request than start and close the session, pass that as the second constructor argument. The harness simulates one worker thread; it does not replace a smoke test against the real server.
+
 ## Testing (contributors)
 
 ```bash
