@@ -91,6 +91,12 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
      *  - any email from this IP, at LOCKOUT_THRESHOLDS;
      *  - this email from any IP, at LOCKOUT_THRESHOLDS x EMAIL_SCOPE_MULTIPLIER.
      *
+     * As configured, the first scope never decides the result: its failures are a subset of the
+     * second scope's and both use the same thresholds, so whenever it locks, the IP scope locks for
+     * at least as long. It is kept because it is the rule that has to survive if the IP thresholds
+     * are ever raised above the per-email ones (for example to be gentler on shared addresses); it
+     * starts to matter at that point without further changes here.
+     *
      * Returns the number of seconds until the lockout expires, or 0 if not locked out.
      *
      * @param string $email The email address to check.
@@ -103,6 +109,8 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
         $now = time();
 
         // The WHERE fragments are fixed strings; values only ever travel as query parameters.
+        // Each entry is [condition, values, threshold multiplier]. The first is redundant while it
+        // shares the second's multiplier (see the docblock).
         $scopes = [
             ['email = %s AND ip_address = %s', [$email, $ipAddress], 1],
             ['ip_address = %s', [$ipAddress], 1],

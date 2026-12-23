@@ -20,10 +20,10 @@ use TestDataFactory;
  */
 class AuthServiceLoginRateLimitTest extends TestCase
 {
-    private const VICTIM = 'victim@example.com';
-    private const ATTACKER = 'attacker@example.com';
-    private const ATTACKER_PASSWORD = 'attacker-password';
-    private const VICTIM_PASSWORD = 'victim-password';
+    private const EMAIL_A = 'first@example.com';
+    private const EMAIL_B = 'second@example.com';
+    private const PASSWORD_A = 'first-password';
+    private const PASSWORD_B = 'second-password';
     private const IP_A = '203.0.113.10';
     private const IP_B = '198.51.100.20';
 
@@ -52,8 +52,8 @@ class AuthServiceLoginRateLimitTest extends TestCase
             new NullLogger()
         );
 
-        $this->createUser(self::VICTIM, self::VICTIM_PASSWORD);
-        $this->createUser(self::ATTACKER, self::ATTACKER_PASSWORD);
+        $this->createUser(self::EMAIL_A, self::PASSWORD_A);
+        $this->createUser(self::EMAIL_B, self::PASSWORD_B);
     }
 
     protected function tearDown(): void
@@ -63,57 +63,57 @@ class AuthServiceLoginRateLimitTest extends TestCase
         }
     }
 
-    public function testOwnSuccessfulLoginsBetweenGuessesDoNotResetTheVictimsLockout(): void
+    public function testSuccessfulLoginsToAnotherAccountFromTheSameIpDoNotResetAnAccountsLockout(): void
     {
-        $guessesAccepted = 0;
-        $guessesBlocked = 0;
+        $failuresAccepted = 0;
+        $attemptsBlocked = 0;
 
         for ($round = 0; $round < 3; $round++) {
             for ($i = 0; $i < 4; $i++) {
-                $result = $this->authService->attemptLogin(self::VICTIM, 'wrong-guess', self::IP_A);
+                $result = $this->authService->attemptLogin(self::EMAIL_A, 'wrong-password', self::IP_A);
                 $this->assertFalse($result['success']);
-                isset($result['lockoutSeconds']) ? $guessesBlocked++ : $guessesAccepted++;
+                isset($result['lockoutSeconds']) ? $attemptsBlocked++ : $failuresAccepted++;
             }
 
-            // The attacker's own correct login from the same IP. It may itself be refused once the
-            // IP is locked out; either way it must not buy further guesses.
-            $this->authService->attemptLogin(self::ATTACKER, self::ATTACKER_PASSWORD, self::IP_A);
+            // Another account's correct login from the same IP. It may itself be refused once the
+            // IP is locked out; either way it must not reset the first account's failure count.
+            $this->authService->attemptLogin(self::EMAIL_B, self::PASSWORD_B, self::IP_A);
             $this->authService->logout();
         }
 
-        $this->assertSame(5, $guessesAccepted);
-        $this->assertSame(7, $guessesBlocked);
-        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds(self::VICTIM, self::IP_A));
+        $this->assertSame(5, $failuresAccepted);
+        $this->assertSame(7, $attemptsBlocked);
+        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds(self::EMAIL_A, self::IP_A));
     }
 
     public function testSuccessfulLoginForOneEmailLeavesAnotherEmailsFailuresFromTheSameIp(): void
     {
         for ($i = 0; $i < 4; $i++) {
-            $this->authService->attemptLogin(self::VICTIM, 'wrong-guess', self::IP_A);
+            $this->authService->attemptLogin(self::EMAIL_A, 'wrong-password', self::IP_A);
         }
 
-        $result = $this->authService->attemptLogin(self::ATTACKER, self::ATTACKER_PASSWORD, self::IP_A);
+        $result = $this->authService->attemptLogin(self::EMAIL_B, self::PASSWORD_B, self::IP_A);
         $this->assertTrue($result['success']);
 
-        $this->assertSame(4, $this->failureCount(self::VICTIM));
+        $this->assertSame(4, $this->failureCount(self::EMAIL_A));
     }
 
     public function testMistypingThenSucceedingThenMistypingAgainDoesNotLockTheUser(): void
     {
         for ($i = 0; $i < 3; $i++) {
-            $this->authService->attemptLogin(self::VICTIM, 'typo', self::IP_A);
+            $this->authService->attemptLogin(self::EMAIL_A, 'typo', self::IP_A);
         }
         $this->assertTrue(
-            $this->authService->attemptLogin(self::VICTIM, self::VICTIM_PASSWORD, self::IP_A)['success']
+            $this->authService->attemptLogin(self::EMAIL_A, self::PASSWORD_A, self::IP_A)['success']
         );
         $this->authService->logout();
         for ($i = 0; $i < 3; $i++) {
-            $this->authService->attemptLogin(self::VICTIM, 'typo', self::IP_A);
+            $this->authService->attemptLogin(self::EMAIL_A, 'typo', self::IP_A);
         }
 
-        $this->assertSame(0, $this->authService->getLockoutSeconds(self::VICTIM, self::IP_A));
+        $this->assertSame(0, $this->authService->getLockoutSeconds(self::EMAIL_A, self::IP_A));
         $this->assertTrue(
-            $this->authService->attemptLogin(self::VICTIM, self::VICTIM_PASSWORD, self::IP_A)['success']
+            $this->authService->attemptLogin(self::EMAIL_A, self::PASSWORD_A, self::IP_A)['success']
         );
     }
 
@@ -122,13 +122,13 @@ class AuthServiceLoginRateLimitTest extends TestCase
         $unknown = 'nobody@example.com';
 
         for ($i = 0; $i < 5; $i++) {
-            $result = $this->authService->attemptLogin($unknown, 'wrong-guess', self::IP_A);
+            $result = $this->authService->attemptLogin($unknown, 'wrong-password', self::IP_A);
             $this->assertSame('Invalid email or password.', $result['error'] ?? null);
         }
 
         $this->assertSame(5, $this->failureCount($unknown));
 
-        $blocked = $this->authService->attemptLogin($unknown, 'wrong-guess', self::IP_A);
+        $blocked = $this->authService->attemptLogin($unknown, 'wrong-password', self::IP_A);
         $this->assertGreaterThan(0, $blocked['lockoutSeconds'] ?? 0);
         // The response to a blocked attempt is the same whether or not the account exists.
         $this->assertSame(5, $this->failureCount($unknown));
@@ -141,12 +141,12 @@ class AuthServiceLoginRateLimitTest extends TestCase
     public function testLockedOutIpDoesNotLockTheAccountOwnerOutElsewhere(): void
     {
         for ($i = 0; $i < 5; $i++) {
-            $this->authService->attemptLogin(self::VICTIM, 'wrong-guess', self::IP_A);
+            $this->authService->attemptLogin(self::EMAIL_A, 'wrong-password', self::IP_A);
         }
 
-        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds(self::VICTIM, self::IP_A));
+        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds(self::EMAIL_A, self::IP_A));
 
-        $result = $this->authService->attemptLogin(self::VICTIM, self::VICTIM_PASSWORD, self::IP_B);
+        $result = $this->authService->attemptLogin(self::EMAIL_A, self::PASSWORD_A, self::IP_B);
         $this->assertTrue($result['success']);
     }
 

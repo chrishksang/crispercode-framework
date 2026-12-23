@@ -24,8 +24,8 @@ use PHPUnit\Framework\TestCase;
  */
 class LoginAttemptManagerTest extends TestCase
 {
-    private const VICTIM = 'victim@example.com';
-    private const OTHER = 'other@example.com';
+    private const EMAIL_A = 'first@example.com';
+    private const EMAIL_B = 'second@example.com';
     private const IP_A = '203.0.113.10';
     private const IP_B = '198.51.100.20';
 
@@ -53,13 +53,13 @@ class LoginAttemptManagerTest extends TestCase
 
     public function testRecordAttemptStoresTheAttempt(): void
     {
-        $attempt = $this->manager->recordAttempt(self::VICTIM, self::IP_A, false);
+        $attempt = $this->manager->recordAttempt(self::EMAIL_A, self::IP_A, false);
 
         $this->assertGreaterThan(0, $attempt->id);
 
         $rows = $this->db->query('SELECT * FROM login_attempts');
         $this->assertCount(1, $rows);
-        $this->assertSame(self::VICTIM, $rows[0]['email']);
+        $this->assertSame(self::EMAIL_A, $rows[0]['email']);
         $this->assertSame(self::IP_A, $rows[0]['ip_address']);
         $this->assertSame(0, (int) $rows[0]['successful']);
         $this->assertEqualsWithDelta(time(), strtotime((string) $rows[0]['attempted_at']), 5);
@@ -79,42 +79,42 @@ class LoginAttemptManagerTest extends TestCase
 
     public function testGetRecentFailedCountCountsFailuresForTheEmailOrTheIp(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 2);
-        $this->insertAttempts(self::VICTIM, self::IP_B, 1);
-        $this->insertAttempts(self::OTHER, self::IP_A, 1);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 2);
+        $this->insertAttempts(self::EMAIL_A, self::IP_B, 1);
+        $this->insertAttempts(self::EMAIL_B, self::IP_A, 1);
         // Not counted: a success, a failure outside the window, an unrelated email and IP.
-        $this->insertAttempts(self::VICTIM, self::IP_A, 1, 5, true);
-        $this->insertAttempts(self::VICTIM, self::IP_A, 1, 2 * 3600);
-        $this->insertAttempts(self::OTHER, self::IP_B, 1);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 1, 5, true);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 1, 2 * 3600);
+        $this->insertAttempts(self::EMAIL_B, self::IP_B, 1);
 
-        $this->assertSame(4, $this->manager->getRecentFailedCount(strtoupper(self::VICTIM), self::IP_A, 60));
+        $this->assertSame(4, $this->manager->getRecentFailedCount(strtoupper(self::EMAIL_A), self::IP_A, 60));
     }
 
     public function testGetLockoutSecondsReturnsZeroWhenNotLocked(): void
     {
-        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::VICTIM, self::IP_A));
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A));
 
-        $this->insertAttempts(self::VICTIM, self::IP_A, 4);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 4);
 
-        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::VICTIM, self::IP_A));
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A));
     }
 
     public function testIsLoginAllowedReturnsTrueWhenNoLockout(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 4);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 4);
         // Successful logins never count towards a lockout.
-        $this->insertAttempts(self::VICTIM, self::IP_A, 30, 5, true);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 30, 5, true);
 
-        $this->assertTrue($this->manager->isLoginAllowed(self::VICTIM, self::IP_A));
+        $this->assertTrue($this->manager->isLoginAllowed(self::EMAIL_A, self::IP_A));
     }
 
     public function testIsLoginAllowedReturnsFalseWhenLockedOut(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 5);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 5);
 
-        $this->assertFalse($this->manager->isLoginAllowed(self::VICTIM, self::IP_A));
+        $this->assertFalse($this->manager->isLoginAllowed(self::EMAIL_A, self::IP_A));
         // The stored email is lower case; the lookup has to normalise the same way.
-        $this->assertFalse($this->manager->isLoginAllowed(' ' . strtoupper(self::VICTIM), self::IP_A));
+        $this->assertFalse($this->manager->isLoginAllowed(' ' . strtoupper(self::EMAIL_A), self::IP_A));
     }
 
     /**
@@ -137,9 +137,9 @@ class LoginAttemptManagerTest extends TestCase
         int $moreThan,
         int $atMost
     ): void {
-        $this->insertAttempts(self::VICTIM, self::IP_A, $failures);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, $failures);
 
-        $this->assertLockoutBetween($moreThan, $atMost, self::VICTIM, self::IP_A);
+        $this->assertLockoutBetween($moreThan, $atMost, self::EMAIL_A, self::IP_A);
     }
 
     #[DataProvider('tierProvider')]
@@ -158,40 +158,75 @@ class LoginAttemptManagerTest extends TestCase
     public function testFailuresOutsideATiersWindowDoNotCountTowardsIt(): void
     {
         // Five failures two minutes ago: the 1 minute tier has expired and no other tier is reached.
-        $this->insertAttempts(self::VICTIM, self::IP_A, 5, 120);
-        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::VICTIM, self::IP_A));
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 5, 120);
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A));
 
         // Ten failures two minutes ago: about three of the five minutes are left.
-        $this->insertAttempts(self::VICTIM, self::IP_A, 5, 120);
-        $remaining = $this->manager->getLockoutSecondsRemaining(self::VICTIM, self::IP_A);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 5, 120);
+        $remaining = $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A);
         $this->assertEqualsWithDelta(self::TIER_2_SECONDS - 120, $remaining, 5);
+    }
+
+    public function testOlderFailuresDoNotCombineWithRecentOnesToReachTheFirstTier(): void
+    {
+        // The first tier is five failures within one minute. Four of these are ten minutes old.
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 4, 600);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 1, 5);
+
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A));
+    }
+
+    public function testOlderFailuresDoNotCombineWithRecentOnesToReachTheSecondTier(): void
+    {
+        // The second tier is ten failures within five minutes. Nine of these are twenty minutes old.
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 9, 1200);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 1, 0);
+
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A));
+    }
+
+    public function testFailuresOfDifferentAgesInsideATiersWindowCountTogether(): void
+    {
+        // Five within the last minute, of different ages: the first tier, running from the newest.
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 4, 40);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 1, 5);
+
+        $remaining = $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A);
+        $this->assertEqualsWithDelta(self::TIER_1_SECONDS - 5, $remaining, 5);
+
+        // Five more, four minutes old: ten within five minutes, but still only five within one. The
+        // second tier applies, and the failures older than the first tier's window do not hide it.
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 5, 240);
+
+        $remaining = $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A);
+        $this->assertEqualsWithDelta(self::TIER_2_SECONDS - 5, $remaining, 5);
     }
 
     public function testLockoutEndsOnceTheWindowHasPassed(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 10, self::TIER_2_SECONDS + 30);
-        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::VICTIM, self::IP_A));
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 10, self::TIER_2_SECONDS + 30);
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A));
 
-        $this->insertAttempts(self::OTHER, self::IP_B, 20, self::TIER_3_SECONDS + 30);
-        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::OTHER, self::IP_B));
+        $this->insertAttempts(self::EMAIL_B, self::IP_B, 20, self::TIER_3_SECONDS + 30);
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_B, self::IP_B));
     }
 
     public function testLockoutRunsFromTheMostRecentFailure(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 19, 600);
-        $this->insertAttempts(self::VICTIM, self::IP_A, 1, 100);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 19, 600);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 1, 100);
 
-        $remaining = $this->manager->getLockoutSecondsRemaining(self::VICTIM, self::IP_A);
+        $remaining = $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A);
 
         $this->assertEqualsWithDelta(self::TIER_3_SECONDS - 100, $remaining, 5);
     }
 
     public function testFailuresFromAnotherIpBelowTheEmailThresholdDoNotLockTheEmailElsewhere(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 5 * LoginAttemptManager::EMAIL_SCOPE_MULTIPLIER - 1);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 5 * LoginAttemptManager::EMAIL_SCOPE_MULTIPLIER - 1);
 
         // One short of the email-scope threshold: the account's owner, elsewhere, is not locked out.
-        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::VICTIM, self::IP_B));
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_B));
     }
 
     #[DataProvider('tierProvider')]
@@ -201,12 +236,12 @@ class LoginAttemptManagerTest extends TestCase
         int $atMost
     ): void {
         $this->insertAttempts(
-            self::VICTIM,
+            self::EMAIL_A,
             self::IP_A,
             $failures * LoginAttemptManager::EMAIL_SCOPE_MULTIPLIER
         );
 
-        $this->assertLockoutBetween($moreThan, $atMost, self::VICTIM, self::IP_B);
+        $this->assertLockoutBetween($moreThan, $atMost, self::EMAIL_A, self::IP_B);
     }
 
     public function testEmailScopeCountsFailuresFromEveryIp(): void
@@ -215,77 +250,77 @@ class LoginAttemptManagerTest extends TestCase
         $needed = 5 * LoginAttemptManager::EMAIL_SCOPE_MULTIPLIER;
         for ($i = 0; $i * $perIp < $needed; $i++) {
             // Four per IP: no single IP reaches its own threshold.
-            $this->insertAttempts(self::VICTIM, "192.0.2.{$i}", $perIp);
+            $this->insertAttempts(self::EMAIL_A, "192.0.2.{$i}", $perIp);
         }
 
-        $this->assertLockoutBetween(0, self::TIER_1_SECONDS, self::VICTIM, self::IP_B);
-        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::OTHER, self::IP_B));
+        $this->assertLockoutBetween(0, self::TIER_1_SECONDS, self::EMAIL_A, self::IP_B);
+        $this->assertSame(0, $this->manager->getLockoutSecondsRemaining(self::EMAIL_B, self::IP_B));
     }
 
     public function testTheLongestLockoutAcrossScopesWins(): void
     {
-        // Pair scope for victim@IP_A: 5 failures 30 seconds ago, about 30 seconds left.
-        $this->insertAttempts(self::VICTIM, self::IP_A, 5, 30);
+        // Pair scope for EMAIL_A from IP_A: 5 failures 30 seconds ago, about 30 seconds left.
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 5, 30);
         // IP scope for IP_A: 10 failures in all, the latest 10 seconds ago, about 290 seconds left.
-        $this->insertAttempts(self::OTHER, self::IP_A, 5, 10);
+        $this->insertAttempts(self::EMAIL_B, self::IP_A, 5, 10);
 
-        $remaining = $this->manager->getLockoutSecondsRemaining(self::VICTIM, self::IP_A);
+        $remaining = $this->manager->getLockoutSecondsRemaining(self::EMAIL_A, self::IP_A);
 
         $this->assertEqualsWithDelta(self::TIER_2_SECONDS - 10, $remaining, 5);
     }
 
     public function testClearFailedAttemptsRemovesOnlyRowsMatchingBothEmailAndIp(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 3);
-        $this->insertAttempts(self::VICTIM, self::IP_B, 2);
-        $this->insertAttempts(self::OTHER, self::IP_A, 4);
-        $this->insertAttempts(self::OTHER, self::IP_B, 1);
-        $this->insertAttempts(self::VICTIM, self::IP_A, 1, 5, true);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 3);
+        $this->insertAttempts(self::EMAIL_A, self::IP_B, 2);
+        $this->insertAttempts(self::EMAIL_B, self::IP_A, 4);
+        $this->insertAttempts(self::EMAIL_B, self::IP_B, 1);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 1, 5, true);
 
-        $this->manager->clearFailedAttempts(' ' . strtoupper(self::VICTIM), self::IP_A);
+        $this->manager->clearFailedAttempts(' ' . strtoupper(self::EMAIL_A), self::IP_A);
 
-        $this->assertSame(0, $this->countRows(self::VICTIM, self::IP_A, false));
-        $this->assertSame(1, $this->countRows(self::VICTIM, self::IP_A, true));
-        $this->assertSame(2, $this->countRows(self::VICTIM, self::IP_B, false));
-        $this->assertSame(4, $this->countRows(self::OTHER, self::IP_A, false));
-        $this->assertSame(1, $this->countRows(self::OTHER, self::IP_B, false));
+        $this->assertSame(0, $this->countRows(self::EMAIL_A, self::IP_A, false));
+        $this->assertSame(1, $this->countRows(self::EMAIL_A, self::IP_A, true));
+        $this->assertSame(2, $this->countRows(self::EMAIL_A, self::IP_B, false));
+        $this->assertSame(4, $this->countRows(self::EMAIL_B, self::IP_A, false));
+        $this->assertSame(1, $this->countRows(self::EMAIL_B, self::IP_B, false));
     }
 
     public function testSuccessfulLoginForOneEmailDoesNotClearAnotherEmailsFailuresFromTheSameIp(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 4);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 4);
 
         // What AuthService::attemptLogin does when someone else logs in correctly from that IP.
-        $this->manager->recordAttempt(self::OTHER, self::IP_A, true);
-        $this->manager->clearFailedAttempts(self::OTHER, self::IP_A);
+        $this->manager->recordAttempt(self::EMAIL_B, self::IP_A, true);
+        $this->manager->clearFailedAttempts(self::EMAIL_B, self::IP_A);
 
-        $this->assertSame(4, $this->countRows(self::VICTIM, self::IP_A, false));
+        $this->assertSame(4, $this->countRows(self::EMAIL_A, self::IP_A, false));
 
-        $this->manager->recordAttempt(self::VICTIM, self::IP_A, false);
+        $this->manager->recordAttempt(self::EMAIL_A, self::IP_A, false);
 
-        $this->assertFalse($this->manager->isLoginAllowed(self::VICTIM, self::IP_A));
+        $this->assertFalse($this->manager->isLoginAllowed(self::EMAIL_A, self::IP_A));
     }
 
     public function testMistypingThenSucceedingThenMistypingAgainDoesNotLockTheUser(): void
     {
         for ($i = 0; $i < 3; $i++) {
-            $this->manager->recordAttempt(self::VICTIM, self::IP_A, false);
+            $this->manager->recordAttempt(self::EMAIL_A, self::IP_A, false);
         }
-        $this->manager->recordAttempt(self::VICTIM, self::IP_A, true);
-        $this->manager->clearFailedAttempts(self::VICTIM, self::IP_A);
+        $this->manager->recordAttempt(self::EMAIL_A, self::IP_A, true);
+        $this->manager->clearFailedAttempts(self::EMAIL_A, self::IP_A);
         for ($i = 0; $i < 3; $i++) {
-            $this->manager->recordAttempt(self::VICTIM, self::IP_A, false);
+            $this->manager->recordAttempt(self::EMAIL_A, self::IP_A, false);
         }
 
-        $this->assertTrue($this->manager->isLoginAllowed(self::VICTIM, self::IP_A));
+        $this->assertTrue($this->manager->isLoginAllowed(self::EMAIL_A, self::IP_A));
     }
 
     public function testRegistrationIsBlockedAfterFiveAttemptsFromAnIp(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 4);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 4);
         $this->assertTrue($this->manager->isRegistrationAllowed(self::IP_A));
 
-        $this->insertAttempts(self::OTHER, self::IP_A, 1);
+        $this->insertAttempts(self::EMAIL_B, self::IP_A, 1);
 
         $this->assertSame(5, $this->manager->getRecentRegistrationCount(self::IP_A));
         $this->assertFalse($this->manager->isRegistrationAllowed(self::IP_A));
@@ -294,9 +329,9 @@ class LoginAttemptManagerTest extends TestCase
 
     public function testCleanupOldAttemptsRemovesOnlyOldRowsAndReturnsTheirCount(): void
     {
-        $this->insertAttempts(self::VICTIM, self::IP_A, 3, 25 * 3600);
-        $this->insertAttempts(self::VICTIM, self::IP_A, 1, 25 * 3600, true);
-        $this->insertAttempts(self::VICTIM, self::IP_A, 2, 3600);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 3, 25 * 3600);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 1, 25 * 3600, true);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 2, 3600);
 
         $deleted = $this->manager->cleanupOldAttempts(24);
 
