@@ -6,6 +6,10 @@ namespace Tests\CrisperCode\Twig;
 
 use CrisperCode\Testing\MultiRequestHarness;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LogLevel;
+use Slim\Psr7\Response;
+use Slim\Views\Twig;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
 
 /**
@@ -81,5 +85,75 @@ class TwigGlobalDefaultsTest extends TestCase
 
         self::assertSame(200, $admin->getStatusCode());
         self::assertStringContainsString('admin: yes', (string) $admin->getBody());
+    }
+
+    public function testFailurePageShownToOneSessionDoesNotCarryTheTokenIssuedToAnother(): void
+    {
+        $alice = $this->harness->newSessionId();
+        $bob = $this->harness->newSessionId();
+        $token = WorkerModeApp::csrfFields($this->harness->get('/form', $alice));
+        self::assertNotSame('', $token['csrf_name'] ?? '');
+        self::assertNotSame('', $token['csrf_value'] ?? '');
+
+        // Rejected by the guard, so nothing sets the csrf global for this request before the page renders.
+        $rejected = $this->harness->post('/submit', ['csrf_name' => 'unknown', 'csrf_value' => 'wrong'], $bob);
+
+        self::assertSame(400, $rejected->getStatusCode());
+        $page = (string) $rejected->getBody();
+        self::assertStringNotContainsString($token['csrf_name'], $page);
+        self::assertStringNotContainsString($token['csrf_value'], $page);
+        self::assertSame(['csrf_name' => '', 'csrf_value' => ''], WorkerModeApp::csrfFields($rejected));
+    }
+
+    public function testRenderingBeforeTheFirstRequestFailsEveryRequestAndSaysWhy(): void
+    {
+        // The reset middleware registers the app's globals when it first runs. A template rendered before
+        // that leaves Twig unable to take them, which is a mistake in the app's wiring and is reported as one.
+        $logger = new RecordingLogger();
+        $app = WorkerModeApp::create(logger: $logger);
+        $container = $app->getContainer();
+        self::assertNotNull($container);
+        $container->get(Twig::class)->render(new Response(), 'form.twig');
+        $harness = new MultiRequestHarness($app);
+
+        try {
+            self::assertSame(500, $harness->get('/health')->getStatusCode());
+            self::assertSame(500, $harness->get('/form')->getStatusCode());
+        } finally {
+            $harness->close();
+        }
+
+        $failures = array_column(array_column($logger->records, 'context'), 'message');
+        self::assertCount(2, $failures);
+        self::assertSame(['Unhandled exception', 'Unhandled exception'], $logger->messages(LogLevel::ERROR));
+        self::assertStringContainsString('"is_admin"', $failures[0]);
+        self::assertStringContainsString('before RequestResetMiddleware first ran', $failures[0]);
+        self::assertStringContainsString('where the view is built', $failures[0]);
+        self::assertSame($failures[0], $failures[1]);
+    }
+
+    public function testGlobalsAlsoRegisteredWhereTheViewIsBuiltSurviveAnEarlyRender(): void
+    {
+        $app = WorkerModeApp::create();
+        $container = $app->getContainer();
+        self::assertNotNull($container);
+        $twig = $container->get(Twig::class);
+        // What an app does right after TwigFactory::create() to rule the failure above out.
+        $twig->getEnvironment()->addGlobal('is_admin', false);
+        $twig->render(new Response(), 'form.twig');
+        $harness = new MultiRequestHarness($app);
+
+        try {
+            $admin = $harness->get('/admin');
+            self::assertSame(200, $admin->getStatusCode());
+            self::assertStringContainsString('admin: yes', (string) $admin->getBody());
+
+            $form = $harness->get('/form');
+            self::assertSame(200, $form->getStatusCode());
+            self::assertStringContainsString('admin: no', (string) $form->getBody());
+            self::assertNotSame('', WorkerModeApp::csrfFields($form)['csrf_value'] ?? '');
+        } finally {
+            $harness->close();
+        }
     }
 }

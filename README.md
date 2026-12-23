@@ -230,7 +230,7 @@ $app->add(RequestResetMiddleware::class);  // runs before Guard
 $app->add(ErrorMiddleware::class);         // outermost
 ```
 
-The order matters and is not checked: added before the guard instead, the middleware runs after the guard has already checked the request, so it has no effect, and nothing reports that. Keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\MultiRequestHarness` (below) is made for that.
+The order matters and is not checked: added before the guard instead, the middleware runs after the guard has already checked the request, so the guard is not reset, and nothing reports that. Keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\MultiRequestHarness` (below) is made for that.
 
 PHP-DI autowires it from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions; let the container build it rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`): if it is not, the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
 
@@ -250,9 +250,19 @@ RequestResetMiddleware::class => \DI\autowire()
     ]),
 ```
 
-Values can be of any type. Pick defaults that are right for a page rendered before the app's code has run, such as an error page: logged out, not an admin. `csrf` is the framework's and is rejected there. With the defaults declared, `addGlobal()` calls for these globals need no `try`/`catch` for `LogicException`; `CsrfMiddleware` no longer hides that exception either.
+Values can be of any type. Pick defaults that are right for a page rendered before the app's code has run, such as an error page: logged out, not an admin. `csrf` is the framework's and is rejected there. With the defaults declared, `addGlobal()` calls for these globals need no `try`/`catch` for `LogicException`.
 
-`TwigFactory::create()` also registers `csrf` (with the default guard's field names and no token) when it builds the view, so the global exists even in an app that has not added the middleware.
+Nothing may render a template before the middleware has run once: not while the app boots, and not a middleware added outside it whose failure reaches the error page on the first request. Twig would then refuse the declared globals, and the middleware fails every request with a `LogicException` that names the global. An app rules that out by also registering its globals where the view is built:
+
+```php
+$twig = TwigFactory::create($config);
+$twig->getEnvironment()->addGlobal('is_logged_in', false);
+$twig->getEnvironment()->addGlobal('is_admin', false);
+```
+
+`TwigFactory::create()` does this for `csrf` itself (with the default guard's field names and no token), so the global exists in an app that has not added the middleware, unless that app empties Twig's globals itself between requests (for instance by resetting the environment's private `globals` property), which removes it again until the view has rendered once.
+
+If `CsrfMiddleware` finds that Twig will not take the `csrf` global, it reports an error on every request, to its logger or to PHP's error log when it was built without one, and lets the request continue: pages are served, and forms are rendered without their CSRF fields until the app registers `RequestResetMiddleware` or stops resetting Twig's globals.
 
 ## Testing an app across requests
 

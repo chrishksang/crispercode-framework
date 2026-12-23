@@ -9,6 +9,7 @@ use CrisperCode\Middleware\RequestResetMiddleware;
 use CrisperCode\Sentry\TracedTwig;
 use CrisperCode\Service\AuthService;
 use InvalidArgumentException;
+use LogicException;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseFactoryInterface;
@@ -192,6 +193,26 @@ class RequestResetMiddlewareTest extends TestCase
 
         self::assertTrue($environment->getGlobals()['is_admin']);
         self::assertSame('csrf123', $environment->getGlobals()['csrf']['name']);
+    }
+
+    public function testGlobalThatTwigRefusesIsReportedByNameWithTheCause(): void
+    {
+        // Rendered before the middleware ever ran: Twig takes no new globals from here on.
+        $this->twig->render(new Response(), 'page.twig');
+        $this->handler->expects($this->never())->method('handle');
+        $this->guard->expects($this->never())->method('setStorage');
+        $middleware = new RequestResetMiddleware($this->authService, $this->guard, $this->twig, ['is_admin' => false]);
+
+        try {
+            $middleware($this->request, $this->handler);
+            self::fail('No exception was thrown.');
+        } catch (LogicException $caught) {
+            // csrf comes first; this view was not built by TwigFactory, so it has none either.
+            self::assertStringContainsString('"csrf"', $caught->getMessage());
+            self::assertStringContainsString('before RequestResetMiddleware first ran', $caught->getMessage());
+            self::assertInstanceOf(LogicException::class, $caught->getPrevious());
+            self::assertStringContainsString('Unable to add global "csrf"', $caught->getPrevious()->getMessage());
+        }
     }
 
     public function testRejectsAnAppDefaultForTheCsrfGlobal(): void

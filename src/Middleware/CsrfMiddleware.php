@@ -19,13 +19,20 @@ use Slim\Views\Twig;
  *
  * Twig refuses to add a global once it has rendered anything, so `csrf` must
  * already exist by then: TwigFactory registers it when the view is created and
- * RequestResetMiddleware at the start of every request. If neither is in use
- * and something renders before this middleware first runs, Twig's
- * LogicException is logged and left to propagate, because carrying on would
- * render every form without its token.
+ * RequestResetMiddleware at the start of every request. The factory's
+ * registration is lost in an app that empties Twig's globals itself before a
+ * request; if the view then renders before this middleware first runs, the
+ * global can no longer be set. That is reported as an error on every request
+ * (to the logger, or to PHP's error log when none was injected) and the
+ * request carries on, with forms rendered without their CSRF fields.
  */
 class CsrfMiddleware
 {
+    private const string GLOBAL_NOT_SET = 'The csrf Twig global could not be set, so forms are rendered without their'
+        . ' CSRF fields and will be rejected. Twig rendered a template before the global was registered and cannot'
+        . ' add one afterwards. Register CrisperCode\\Middleware\\RequestResetMiddleware, or create the view'
+        . ' with TwigFactory and stop resetting Twig\'s globals between requests.';
+
     public function __construct(
         private Twig $twig,
         private Guard $guard,
@@ -58,13 +65,15 @@ class CsrfMiddleware
                 'value' => $value
             ]);
         } catch (\LogicException $e) {
-            $this->logger?->error(
-                'The csrf Twig global could not be set: the view rendered before the global was registered. '
-                . 'Create the view with TwigFactory or add RequestResetMiddleware.',
-                ['exception' => $e]
-            );
-
-            throw $e;
+            // Reported, not rethrown: an app that has not yet adopted
+            // RequestResetMiddleware would otherwise fail every request the
+            // worker serves from here on, pages without a form included.
+            if ($this->logger instanceof LoggerInterface) {
+                $this->logger->error(self::GLOBAL_NOT_SET, ['exception' => $e]);
+            } else {
+                // PHP-DI autowiring leaves the optional logger out, and this must not go unreported.
+                error_log(self::GLOBAL_NOT_SET . ' ' . $e->getMessage());
+            }
         }
 
         return $handler->handle($request);

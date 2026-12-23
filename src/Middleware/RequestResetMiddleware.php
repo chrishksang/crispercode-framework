@@ -6,6 +6,7 @@ namespace CrisperCode\Middleware;
 
 use CrisperCode\Service\AuthService;
 use InvalidArgumentException;
+use LogicException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
@@ -45,7 +46,7 @@ use Slim\Views\Twig;
  *     $app->add(ErrorMiddleware::class);         // outermost
  *
  * Added before the guard instead, it runs after the guard has already checked
- * the request, so it has no effect, and nothing reports that. Keep a test in
+ * the request, so the guard is not reset, and nothing reports that. Keep a test in
  * the app that sends requests from more than one session through its real
  * middleware stack (`CrisperCode\Testing\MultiRequestHarness`).
  *
@@ -64,6 +65,17 @@ use Slim\Views\Twig;
  * code has run, such as an error page: logged out, not an admin. A global
  * the app adds per request without declaring it here keeps the problems
  * described above.
+ *
+ * Nothing may render a template before this middleware has run once: not
+ * while the app boots, and not a middleware added outside it whose failure
+ * reaches the error page on the first request. Twig would then refuse the
+ * declared globals, and every request fails here with a LogicException that
+ * names the global. An app rules that out by also registering its globals
+ * where the view is built, straight after `TwigFactory::create()`:
+ *
+ *     $twig->getEnvironment()->addGlobal('is_admin', false);
+ *
+ * `csrf` needs no such step when the view comes from TwigFactory.
  *
  * The session must already be started when a request reaches this middleware.
  * If it is not, the guard throws a RuntimeException, which is deliberately
@@ -108,11 +120,14 @@ class RequestResetMiddleware
         }
     }
 
+    /**
+     * @throws LogicException If Twig rendered a template before a global was registered.
+     * @throws \RuntimeException If no session is active for the guard to bind to.
+     */
     public function __invoke(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
         // First: everything below can throw into the error middleware, whose page must not show the last request.
-        $environment = $this->twig->getEnvironment();
-        $environment->addGlobal('csrf', [
+        $this->setGlobal('csrf', [
             'keys' => [
                 'name' => $this->guard->getTokenNameKey(),
                 'value' => $this->guard->getTokenValueKey(),
@@ -121,7 +136,7 @@ class RequestResetMiddleware
             'value' => null,
         ]);
         foreach ($this->globalDefaults as $name => $value) {
-            $environment->addGlobal($name, $value);
+            $this->setGlobal($name, $value);
         }
 
         $this->authService->resetState();
@@ -130,5 +145,21 @@ class RequestResetMiddleware
         $this->guard->setStorage();
 
         return $handler->handle($request);
+    }
+
+    private function setGlobal(string $name, mixed $value): void
+    {
+        try {
+            $this->twig->getEnvironment()->addGlobal($name, $value);
+        } catch (LogicException $e) {
+            // Twig's own message names neither the cause nor the way out.
+            throw new LogicException(sprintf(
+                'The Twig global "%s" could not be given its default: a template was rendered before'
+                . ' RequestResetMiddleware first ran, and Twig cannot add a global after that. Render nothing'
+                . ' before the first request reaches this middleware, or also register the global where the'
+                . ' view is built, with $twig->getEnvironment()->addGlobal().',
+                $name
+            ), 0, $e);
+        }
     }
 }
