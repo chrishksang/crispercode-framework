@@ -27,6 +27,13 @@ class AuthService
     private const SESSION_ENCRYPTION_KEY = 'auth_encryption_key';
 
     /**
+     * Session keys that survive logout and session timeout.
+     *
+     * slim/csrf's Guard holds a reference to $_SESSION['csrf'], so that entry must stay in place.
+     */
+    private const SESSION_PRESERVED_KEYS = ['csrf'];
+
+    /**
      * Session timeout in seconds (24 hours).
      */
     private const SESSION_TIMEOUT_SECONDS = 86400;
@@ -227,10 +234,8 @@ class AuthService
             }
         }
 
-        // Clear session
-        unset($_SESSION[self::SESSION_USER_ID_KEY]);
-        unset($_SESSION[self::SESSION_CREATED_AT_KEY]);
-        unset($_SESSION[self::SESSION_SERIES_KEY]);
+        // Clear session, including the password-derived encryption key
+        $this->clearSessionData();
 
         $this->currentUser = null;
         $this->userLoaded = true;
@@ -305,9 +310,11 @@ class AuthService
         $_SESSION[self::SESSION_CREATED_AT_KEY] = time();
         $_SESSION[self::SESSION_SERIES_KEY] = $parsed['series'];
 
-        // Restore encryption key if available
+        // Restore encryption key if available; never keep a key left behind by an earlier login
         if ($result['encryptionKey'] !== null) {
             $_SESSION[self::SESSION_ENCRYPTION_KEY] = $result['encryptionKey'];
+        } else {
+            unset($_SESSION[self::SESSION_ENCRYPTION_KEY]);
         }
 
         $this->currentUser = $user;
@@ -368,13 +375,26 @@ class AuthService
             ]);
 
             // Don't call logout() as it would log to the user - just clear session
-            unset($_SESSION[self::SESSION_USER_ID_KEY]);
-            unset($_SESSION[self::SESSION_CREATED_AT_KEY]);
+            $this->discardSession();
+
             return null;
         }
 
         $userId = (int) $_SESSION[self::SESSION_USER_ID_KEY];
-        $this->currentUser = $this->entityFactory->findById(User::class, $userId);
+        $user = $this->entityFactory->findById(User::class, $userId);
+
+        if (!$user instanceof User) {
+            // The account is gone; its session must not keep the encryption key or anything else
+            $this->logger->info('Session refers to a user that no longer exists', [
+                'user_id' => $userId,
+            ]);
+
+            $this->discardSession();
+
+            return null;
+        }
+
+        $this->currentUser = $user;
 
         return $this->currentUser;
     }
@@ -507,6 +527,35 @@ class AuthService
     private function deriveEncryptionKey(string $password, int $userId): string
     {
         return hash_pbkdf2('sha256', $password, (string) $userId, 100000, 32, true);
+    }
+
+    /**
+     * Removes everything from the session except the preserved keys.
+     *
+     * Unsets key by key rather than reassigning $_SESSION, which would detach
+     * references held on preserved entries.
+     */
+    private function clearSessionData(): void
+    {
+        foreach (array_keys($_SESSION ?? []) as $key) {
+            if (!in_array($key, self::SESSION_PRESERVED_KEYS, true)) {
+                unset($_SESSION[$key]);
+            }
+        }
+    }
+
+    /**
+     * Clears the session and issues a new session ID where one can be issued.
+     *
+     * Used from getUser(), which can run with no active session or after output has started.
+     */
+    private function discardSession(): void
+    {
+        $this->clearSessionData();
+
+        if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+            session_regenerate_id(true);
+        }
     }
 
     /**
