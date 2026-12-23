@@ -5,69 +5,110 @@ declare(strict_types=1);
 namespace CrisperCode\Middleware;
 
 use CrisperCode\Service\AuthService;
+use InvalidArgumentException;
+use LogicException;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use Slim\Csrf\Guard;
+use Slim\Views\Twig;
 
 /**
- * Resets state that container singletons would otherwise carry from one
- * request into the next.
+ * Resets what container singletons would otherwise carry from one request
+ * into the next under a long-running worker: the CSRF guard's token storage
+ * (bound by reference to the `$_SESSION` of the request that constructed the
+ * guard), the user AuthService memoises, and Twig's globals.
  *
- * Under a long-running worker (FrankenPHP worker mode) the container is built
- * once and serves many requests, each with its own session. Two services hold
- * on to the request they first saw:
- *
- * - `Slim\Csrf\Guard` binds its token storage to `$_SESSION['csrf']` by
- *   reference when it is constructed. `session_start()` replaces `$_SESSION`
- *   on the next request, so the guard keeps reading and writing the old array:
- *   every visitor served by the worker shares one set of tokens, and nothing
- *   is stored in their sessions. Calling `setStorage()` again binds the guard
- *   to the session of the current request.
- * - `AuthService` memoises the logged-in user.
- *
- * Register it so that it runs before the guard and inside the error
- * middleware. Slim runs the middleware added last first, so add it straight
- * after the guard:
- *
- *     $app->add(CsrfMiddleware::class);
- *     $app->add(Guard::class);
- *     $app->add(RequestResetMiddleware::class);  // runs before Guard
- *     $app->add(ErrorMiddleware::class);         // outermost
- *
- * Added before the guard instead, it runs after the guard has already checked
- * the request, so it has no effect, and nothing reports that. Keep a test in
- * the app that sends requests from more than one session through its real
- * middleware stack (`CrisperCode\Testing\MultiRequestHarness`).
- *
- * The session must already be started when a request reaches this middleware.
- * If it is not, the guard throws a RuntimeException, which is deliberately
- * left to the error middleware: a request must not go on with a guard still
- * bound to somebody else's tokens.
+ * Twig refuses to add a global once it has rendered anything, so setting the
+ * defaults on the first request is also what registers them.
  *
  * It is for guards that keep their tokens in the session; one constructed
  * with its own storage would be switched to the session.
  *
- * Let the container autowire this class rather than constructing it by hand;
- * it may be given further services to reset. `AuthService` is resolved from
- * the container, so an app that binds it to a subclass has that instance
- * reset.
+ * How an app registers it and declares its globals is in the README, under
+ * "Running under a long-running worker".
  */
 class RequestResetMiddleware
 {
+    /**
+     * Meant to be autowired: further services to reset may be added to the signature.
+     *
+     * @param array<string, mixed> $globalDefaults The app's own Twig globals and the value each
+     *        starts every request with.
+     *
+     * @throws InvalidArgumentException If a default is not keyed by a global's name, or is for `csrf`.
+     */
     public function __construct(
         private readonly AuthService $authService,
         private readonly Guard $guard,
+        private readonly Twig $twig,
+        private readonly array $globalDefaults = [],
     ) {
+        foreach (array_keys($globalDefaults) as $name) {
+            if (!is_string($name) || $name === '') {
+                throw new InvalidArgumentException(
+                    'Global defaults must be keyed by the name of the Twig global, e.g. ["is_admin" => false].'
+                );
+            }
+        }
+
+        if (array_key_exists('csrf', $globalDefaults)) {
+            throw new InvalidArgumentException(
+                'The "csrf" Twig global is reset by the framework and cannot be given an app default.'
+            );
+        }
     }
 
+    /**
+     * @throws LogicException If Twig rendered a template before a global was registered, or the guard ran first.
+     * @throws \RuntimeException If no session is active for the guard to bind to.
+     */
     public function __invoke(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
+        // First: everything below can throw into the error middleware, whose page must not show the last request.
+        $this->setGlobal('csrf', [
+            'keys' => [
+                'name' => $this->guard->getTokenNameKey(),
+                'value' => $this->guard->getTokenValueKey(),
+            ],
+            'name' => null,
+            'value' => null,
+        ]);
+        foreach ($this->globalDefaults as $name => $value) {
+            $this->setGlobal($name, $value);
+        }
+
+        // The guard puts its token on the request it hands on, so a request that already has one has passed it.
+        if ($request->getAttribute($this->guard->getTokenNameKey()) !== null) {
+            throw new LogicException(
+                'RequestResetMiddleware ran after Slim\\Csrf\\Guard, which is too late to reset it. Slim runs the'
+                . ' middleware added last first: call $app->add(RequestResetMiddleware::class) straight after'
+                . ' $app->add(Guard::class).'
+            );
+        }
+
         $this->authService->resetState();
 
-        // No argument: the guard rebinds to the live $_SESSION, creating its key if absent.
+        // No argument: the guard rebinds to the live $_SESSION. It throws when no session is active, which
+        // is not caught: the request must not go on with a guard bound to the previous session's tokens.
         $this->guard->setStorage();
 
         return $handler->handle($request);
+    }
+
+    private function setGlobal(string $name, mixed $value): void
+    {
+        try {
+            $this->twig->getEnvironment()->addGlobal($name, $value);
+        } catch (LogicException $e) {
+            // Twig's own message names neither the cause nor the way out.
+            throw new LogicException(sprintf(
+                'The Twig global "%s" could not be given its default: a template was rendered before'
+                . ' RequestResetMiddleware first ran, and Twig cannot add a global after that. Render nothing'
+                . ' before the first request reaches this middleware, or also register the global where the'
+                . ' view is built, with $twig->getEnvironment()->addGlobal().',
+                $name
+            ), 0, $e);
+        }
     }
 }

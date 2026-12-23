@@ -1,3 +1,4 @@
+<p>admin: {{ is_admin ? 'yes' : 'no' }}</p>
 <form method="post" action="/submit">
     <input type="hidden" name="{{ csrf.keys.name }}" value="{{ csrf.name }}">
     <input type="hidden" name="{{ csrf.keys.value }}" value="{{ csrf.value }}">

@@ -27,6 +27,17 @@ class TwigFactory
 
         $twig->getEnvironment()->addGlobal('app_environment', $config->getEnvironment());
 
+        // Twig refuses a new global once it has rendered, so csrf is registered before anything can.
+        // The field names are the default guard's; CsrfMiddleware and RequestResetMiddleware set the guard's own.
+        $twig->getEnvironment()->addGlobal('csrf', [
+            'keys' => [
+                'name' => 'csrf_name',
+                'value' => 'csrf_value',
+            ],
+            'name' => null,
+            'value' => null,
+        ]);
+
         return $twig;
     }
 }

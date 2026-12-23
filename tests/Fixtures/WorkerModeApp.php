@@ -36,21 +36,23 @@ use Throwable;
  * Build it once and drive it with MultiRequestHarness to see how those
  * singletons behave across requests, as under a long-running worker.
  *
- * Routes:
- * - GET /form renders a form with the CSRF fields.
- * - POST /submit answers "saved" when the guard lets it through.
- * - POST /login creates a user, logs the session in as them and answers their ID.
- * - GET /whoami answers the logged-in user's ID, or "anonymous".
+ * Both templates print the CSRF fields and the app's own `is_admin` Twig
+ * global: the failure page does so the way an error page that extends a base
+ * layout with a form in it would.
  */
 final class WorkerModeApp
 {
     private const string LAST_THROWABLE = 'workerModeApp.lastThrowable';
 
     /**
+     * @param bool $requestReset False leaves RequestResetMiddleware out, as in an app that has not adopted it.
+     *
      * @return App<Container>
      */
-    public static function create(): App
+    public static function create(bool $requestReset = true, ?LoggerInterface $logger = null): App
     {
+        $logger ??= new NullLogger();
+
         $container = new Container([
             FrameworkConfig::class => \DI\factory(fn (): FrameworkConfig => new FrameworkConfig(
                 rootPath: __DIR__,
@@ -59,7 +61,7 @@ final class WorkerModeApp
                 templatesPath: __DIR__ . '/templates/worker-mode',
             )),
             ResponseFactoryInterface::class => \DI\create(ResponseFactory::class),
-            LoggerInterface::class => \DI\create(NullLogger::class),
+            LoggerInterface::class => $logger,
             MeekroDB::class => \DI\factory(function (): MeekroDB {
                 $db = \createTestDatabase();
                 \seedTestDatabase($db);
@@ -86,6 +88,8 @@ final class WorkerModeApp
 
                 return $guard;
             }),
+            RequestResetMiddleware::class => \DI\autowire()
+                ->constructorParameter('globalDefaults', ['is_admin' => false]),
         ]);
 
         $app = Bridge::create($container);
@@ -94,7 +98,9 @@ final class WorkerModeApp
         $app->add(TwigMiddleware::create($app, $container->get(Twig::class)));
         $app->add(CsrfMiddleware::class);
         $app->add(Guard::class);
-        $app->add(RequestResetMiddleware::class);
+        if ($requestReset) {
+            $app->add(RequestResetMiddleware::class);
+        }
         // ErrorMiddleware turns any exception into a 500 page; keep the exception for lastError().
         $app->add(
             function (
@@ -113,8 +119,18 @@ final class WorkerModeApp
         );
         $app->add(ErrorMiddleware::class);
 
+        $app->get('/health', function (ResponseInterface $response): ResponseInterface {
+            $response->getBody()->write('ok');
+
+            return $response;
+        });
         $app->get('/form', fn (ResponseInterface $response, Twig $twig): ResponseInterface =>
             $twig->render($response, 'form.twig'));
+        $app->get('/admin', function (ResponseInterface $response, Twig $twig): ResponseInterface {
+            $twig->getEnvironment()->addGlobal('is_admin', true);
+
+            return $twig->render($response, 'form.twig');
+        });
         $app->post('/submit', function (ResponseInterface $response): ResponseInterface {
             $response->getBody()->write('saved');
 
