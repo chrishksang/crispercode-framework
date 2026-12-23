@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\Middleware;
 
 use CrisperCode\Testing\MultiRequestHarness;
+use DI\Container;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
+use Slim\App;
 use stdClass;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
 
@@ -16,11 +18,15 @@ use Tests\CrisperCode\Fixtures\WorkerModeApp;
  */
 class RequestResetAcrossRequestsTest extends TestCase
 {
+    /** @var App<Container> */
+    private App $app;
+
     private MultiRequestHarness $harness;
 
     protected function setUp(): void
     {
-        $this->harness = new MultiRequestHarness(WorkerModeApp::create());
+        $this->app = WorkerModeApp::create();
+        $this->harness = new MultiRequestHarness($this->app);
     }
 
     protected function tearDown(): void
@@ -35,7 +41,7 @@ class RequestResetAcrossRequestsTest extends TestCase
 
         $response = $this->harness->post('/submit', $token, $alice);
 
-        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(200, $response->getStatusCode(), WorkerModeApp::lastError($this->app));
         self::assertSame('saved', (string) $response->getBody());
     }
 
@@ -73,7 +79,11 @@ class RequestResetAcrossRequestsTest extends TestCase
 
         $response = $this->harness->post('/submit', $token, $bob);
 
-        self::assertSame(200, $response->getStatusCode(), "Another session's failed posts invalidated this token.");
+        self::assertSame(
+            200,
+            $response->getStatusCode(),
+            "Another session's failed posts invalidated this token. " . WorkerModeApp::lastError($this->app)
+        );
     }
 
     public function testTokensAreStoredInTheSessionTheyWereIssuedTo(): void
@@ -100,7 +110,7 @@ class RequestResetAcrossRequestsTest extends TestCase
         $bob = $this->harness->newSessionId();
 
         $login = $this->harness->post('/login', $this->issueToken($alice), $alice);
-        self::assertSame(200, $login->getStatusCode());
+        self::assertSame(200, $login->getStatusCode(), WorkerModeApp::lastError($this->app));
         $aliceUserId = (string) $login->getBody();
         // Logging in regenerates the session ID.
         $alice = (string) $this->harness->lastSessionId();
@@ -115,8 +125,9 @@ class RequestResetAcrossRequestsTest extends TestCase
         // What a worker loop that failed to start the session would hand the app.
         $worker = new stdClass();
         $worker->closeSession = false;
+        $app = WorkerModeApp::create();
         $harness = new MultiRequestHarness(
-            WorkerModeApp::create(),
+            $app,
             function (ServerRequestInterface $request) use ($worker): void {
                 if ($worker->closeSession) {
                     session_write_close();
@@ -126,7 +137,7 @@ class RequestResetAcrossRequestsTest extends TestCase
 
         try {
             // The guard itself needs a session to be constructed, so serve one request normally first.
-            self::assertSame(200, $harness->get('/form')->getStatusCode());
+            self::assertSame(200, $harness->get('/form')->getStatusCode(), WorkerModeApp::lastError($app));
 
             $worker->closeSession = true;
             $response = $harness->get('/form');
@@ -144,7 +155,7 @@ class RequestResetAcrossRequestsTest extends TestCase
     private function issueToken(string $sessionId): array
     {
         $response = $this->harness->get('/form', $sessionId);
-        self::assertSame(200, $response->getStatusCode());
+        self::assertSame(200, $response->getStatusCode(), WorkerModeApp::lastError($this->app));
 
         $fields = WorkerModeApp::csrfFields($response);
         self::assertNotSame('', $fields['csrf_name'] ?? '');
