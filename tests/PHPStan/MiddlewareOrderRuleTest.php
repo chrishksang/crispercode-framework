@@ -80,27 +80,57 @@ class MiddlewareOrderRuleTest extends RuleTestCase
             $this->resetAfterGuard(46, '$slim'),
             $this->resetAfterGuard(53, '$this->app'),
             $this->resetAfterGuard(67),
+            $this->resetAfterGuard(74),
         ]);
     }
 
-    public function testResetOutsideTheErrorMiddleware(): void
+    public function testResetOutsideTheErrorMiddlewareIsReportedOnlyWhereNothingFollowsTheAdds(): void
     {
         $this->analyse([__DIR__ . '/data/error-middleware.php'], [
-            $this->resetOutsideErrorMiddleware(24, 'CrisperCode\Middleware\ErrorMiddleware'),
-            $this->resetOutsideErrorMiddleware(31, 'Slim\Middleware\ErrorMiddleware'),
-            $this->resetOutsideErrorMiddleware(76, 'CrisperCode\Middleware\ErrorMiddleware'),
-            $this->resetAfterGuard(76),
+            $this->resetOutsideErrorMiddleware(28, 'CrisperCode\Middleware\ErrorMiddleware'),
+            $this->resetOutsideErrorMiddleware(35, 'Slim\Middleware\ErrorMiddleware'),
+            $this->resetOutsideErrorMiddleware(42, 'CrisperCode\Middleware\ErrorMiddleware'),
+            $this->resetAfterGuard(42),
+            $this->resetOutsideErrorMiddleware(52, 'CrisperCode\Middleware\ErrorMiddleware'),
+            $this->resetOutsideErrorMiddleware(61, 'CrisperCode\Middleware\ErrorMiddleware'),
         ]);
     }
 
-    public function testGuardWithoutResetIsReportedOnlyWhereTheStackIsFinished(): void
+    public function testGuardWithoutResetIsReportedOnlyWhereNothingButPlainAddsStandsBeforeTheErrorMiddleware(): void
     {
         $this->analyse([__DIR__ . '/data/guard-without-reset.php'], [
-            $this->resetMissing(23),
-            $this->resetMissing(30),
-            $this->resetMissing(57),
-            $this->resetMissing(64),
+            $this->resetMissing(27),
+            $this->resetMissing(34),
+            $this->resetMissing(42),
+            $this->resetMissing(49),
         ]);
+    }
+
+    public function testAnAppVariableAssignedAgainIsAnotherApp(): void
+    {
+        $this->analyse([__DIR__ . '/data/reassigned.php'], [
+            $this->resetAfterGuard(17),
+        ]);
+    }
+
+    /**
+     * PHPStan analyses a trait's code as part of each class using it, and hands a collector that class's
+     * file with positions in the trait's file, which the class's own calls may share.
+     */
+    public function testCallsInATraitAreNotTakenForCallsOfTheClassUsingIt(): void
+    {
+        $trait = __DIR__ . '/Fixture/WiresTheStack.php';
+        $class = __DIR__ . '/data/trait-consumer.php';
+
+        foreach (['add(RequestResetMiddleware::class)', 'add(Guard::class)'] as $call) {
+            $this->assertSame(
+                strpos((string) file_get_contents($trait), $call),
+                strpos((string) file_get_contents($class), $call),
+                'The fixtures no longer have their calls at the same positions, so this test proves nothing.'
+            );
+        }
+
+        $this->analyse([$trait, $class], []);
     }
 
     public function testReceiversThatAreNotCertainlyASlimAppAreIgnored(): void
@@ -116,7 +146,7 @@ class MiddlewareOrderRuleTest extends RuleTestCase
     public function testTwoAppsInOneScopeAreJudgedSeparately(): void
     {
         $this->analyse([__DIR__ . '/data/two-apps.php'], [
-            $this->resetAfterGuard(14, '$api'),
+            $this->resetAfterGuard(27, '$api'),
         ]);
     }
 
@@ -128,6 +158,10 @@ class MiddlewareOrderRuleTest extends RuleTestCase
             $this->resetAfterGuard(32),
             $this->resetAfterGuard(39),
             $this->resetAfterGuard(46),
+            $this->resetAfterGuard(75),
+            $this->resetAfterGuard(94, '$this->app'),
+            $this->resetAfterGuard(100, '$this->app'),
+            $this->resetAfterGuard(107),
         ]);
     }
 

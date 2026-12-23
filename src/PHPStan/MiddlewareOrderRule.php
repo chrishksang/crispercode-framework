@@ -15,12 +15,15 @@ use PHPStan\Rules\RuleErrorBuilder;
  * Reports a Slim app whose add() calls put RequestResetMiddleware where it cannot do its work: after the
  * CSRF guard, outside the error middleware, or nowhere.
  *
- * Only calls that are whole statements of one statement list, on one variable or property of `$this`, with
- * an argument that names its class, are judged. An app with any other call that adds to it in the same list
- * (in a condition or loop, with a variable or a container id) is left alone.
+ * Only a run of calls is judged: statements that follow one another in one statement list, each nothing but
+ * calls adding to the same variable or property of `$this`, with arguments that name a class and run no
+ * code. Any other statement ends the run, since it may add to the app, hand it on or replace it, and what
+ * is added before or after the run is not known. An app with a call that cannot be read anywhere in the
+ * list (in a condition or loop, or adding a closure, a container id or a value of no one class) is left alone.
  *
- * @phpstan-import-type Statement from MiddlewareStatementCollector
- * @phpstan-type Add array{statement: int, line: int, kind: string, class: string}
+ * @phpstan-import-type StatementList from MiddlewareStatementCollector
+ * @phpstan-type Add array{line: int, kind: string, class: string}
+ * @phpstan-type Run array{app: string, adds: list<Add>, endsList: bool, reset: bool}
  * @implements Rule<CollectedDataNode>
  */
 final class MiddlewareOrderRule implements Rule
@@ -39,13 +42,12 @@ final class MiddlewareOrderRule implements Rule
 
         foreach ($node->get(MiddlewareStatementCollector::class) as $file => $collected) {
             $callsAt = array_column($calls[$file] ?? [], null, 0);
-            if ($callsAt === []) {
-                continue;
-            }
 
             foreach ($collected as $lists) {
-                foreach ($lists as $statements) {
-                    array_push($errors, ...$this->judgeList($file, $statements, $callsAt));
+                foreach ($lists as $list) {
+                    foreach ($this->runs($list, $callsAt) as $run) {
+                        array_push($errors, ...$this->judge($file, $run));
+                    }
                 }
             }
         }
@@ -54,35 +56,28 @@ final class MiddlewareOrderRule implements Rule
     }
 
     /**
-     * @param list<Statement> $statements
+     * @param StatementList $list
      * @param array<int, array{int, int, string|null, string, string}> $callsAt
-     * @return list<IdentifierRuleError>
+     * @return list<Run> The runs of the apps that can be judged.
      */
-    private function judgeList(string $file, array $statements, array $callsAt): array
+    private function runs(array $list, array $callsAt): array
     {
-        /** @var array<string, list<Add>> $adds */
-        $adds = [];
+        [$statements, $listEndsThere] = $list;
+        /** @var list<array{app: string, adds: list<Add>, endsList: bool}> $runs */
+        $runs = [];
         $notJudged = [];
-        // Per app, the statements that are nothing but calls adding to it.
-        $ownStatements = [];
+        // The apps given a reset anywhere in the list, in a run or not.
+        $reset = [];
+        // The app the statement before added to, when it was a plain one.
+        $current = null;
 
-        foreach ($statements as $index => [$direct, $nested]) {
-            foreach ($nested as $position) {
-                if (!isset($callsAt[$position])) {
-                    continue;
-                }
-                $app = $callsAt[$position][2];
-                if ($app === null) {
-                    return [];
-                }
-                $notJudged[$app] = true;
-            }
-
-            $apps = [];
-            foreach ($direct as $position) {
+        foreach ($statements as $index => [$direct, $nested, $plain]) {
+            $app = null;
+            $adds = [];
+            foreach ([...$direct, ...$nested] as $position) {
                 if (!isset($callsAt[$position])) {
                     // Not a call on a Slim app, so the statement is not one app's alone.
-                    $apps[''] = true;
+                    $plain = false;
                     continue;
                 }
                 [, $line, $app, $kind, $class] = $callsAt[$position];
@@ -90,49 +85,63 @@ final class MiddlewareOrderRule implements Rule
                 if ($app === null) {
                     return [];
                 }
-                if ($kind === MiddlewareAddCollector::UNKNOWN) {
+                if ($kind === MiddlewareAddCollector::UNKNOWN || in_array($position, $nested, true)) {
                     $notJudged[$app] = true;
                 }
-                $apps[$app] = true;
-                $adds[$app][] = ['statement' => $index, 'line' => $line, 'kind' => $kind, 'class' => $class];
+                if ($kind === MiddlewareAddCollector::RESET) {
+                    $reset[$app] = true;
+                }
+                $adds[] = ['line' => $line, 'kind' => $kind, 'class' => $class];
             }
-            if (count($apps) === 1 && !isset($apps[''])) {
-                $ownStatements[array_key_first($apps)][$index] = true;
-            }
-        }
 
-        $errors = [];
-        foreach ($adds as $app => $appAdds) {
-            if (isset($notJudged[$app])) {
+            // Plain, so every call in it is one of a chain on the same app.
+            if (!$plain || $app === null) {
+                $current = null;
                 continue;
             }
-            array_push($errors, ...$this->judgeApp($file, $app, $appAdds, $statements, $ownStatements[$app] ?? []));
+
+            if ($app !== $current) {
+                $runs[] = ['app' => $app, 'adds' => [], 'endsList' => false];
+                $current = $app;
+            }
+            $run = array_key_last($runs);
+            array_push($runs[$run]['adds'], ...$adds);
+            $runs[$run]['endsList'] = $listEndsThere && $index === array_key_last($statements);
         }
 
-        return $errors;
+        $judged = [];
+        foreach ($runs as $run) {
+            if (!isset($notJudged[$run['app']])) {
+                $judged[] = ['reset' => isset($reset[$run['app']])] + $run;
+            }
+        }
+
+        return $judged;
     }
 
     /**
-     * @param list<Add> $adds In the order they are added, which is the reverse of the order they run in.
-     * @param list<Statement> $statements
-     * @param array<int, true> $ownStatements
+     * @param Run $run Its adds are in the order they are added, which is the reverse of the order they run in.
      * @return list<IdentifierRuleError>
      */
-    private function judgeApp(string $file, string $app, array $adds, array $statements, array $ownStatements): array
+    private function judge(string $file, array $run): array
     {
+        ['app' => $app, 'adds' => $adds] = $run;
         $errors = [];
         $guard = null;
         $resets = [];
         $resetAfterGuard = false;
-        // What stands outside each add: the error middleware added after it, if any.
-        $errorMiddleware = [];
-        $errorMiddlewareAfter = null;
+        // What stands outside each add: the error middleware added after it, if any. For the guard, only
+        // one the rule knows for certain says that the stack is finished here.
+        $errorMiddlewareAfter = [];
+        $knownErrorMiddlewareAfter = [];
+        $anyAfter = false;
+        $knownAfter = false;
 
         foreach (array_reverse($adds, true) as $position => $add) {
-            $errorMiddleware[$position] = $errorMiddlewareAfter;
-            if (in_array($add['kind'], [MiddlewareAddCollector::ERROR, MiddlewareAddCollector::ERROR_BY_NAME], true)) {
-                $errorMiddlewareAfter = $position;
-            }
+            $errorMiddlewareAfter[$position] = $anyAfter;
+            $knownErrorMiddlewareAfter[$position] = $knownAfter;
+            $knownAfter = $knownAfter || $add['kind'] === MiddlewareAddCollector::ERROR;
+            $anyAfter = $knownAfter || $anyAfter || $add['kind'] === MiddlewareAddCollector::ERROR_BY_NAME;
         }
         foreach ($adds as $position => $add) {
             if ($add['kind'] === MiddlewareAddCollector::GUARD) {
@@ -155,20 +164,10 @@ final class MiddlewareOrderRule implements Rule
                 );
             }
 
-            $outside = $errorMiddleware[$guard];
             // An error middleware after the guard says the stack is finished here, so a reset would be here
-            // too, unless something in between was handed the app and may have added it.
-            if (
-                $resets === []
-                && $outside !== null
-                && !$this->appIsUsedBetween(
-                    $app,
-                    $statements,
-                    $ownStatements,
-                    $adds[$guard]['statement'],
-                    $adds[$outside]['statement']
-                )
-            ) {
+            // too: everything from the guard to it is in this run. One added to the same variable elsewhere
+            // in the list is in the wrong place only if that is still the same app.
+            if (!$run['reset'] && $knownErrorMiddlewareAfter[$guard]) {
                 $errors[] = $this->error(
                     'crispercode.middlewareOrder.resetMissing',
                     'Slim\Csrf\Guard is added without CrisperCode\Middleware\RequestResetMiddleware, so a'
@@ -180,12 +179,17 @@ final class MiddlewareOrderRule implements Rule
             }
         }
 
+        // Whatever follows the run in its list may add the error middleware that goes around the reset.
+        if (!$run['endsList']) {
+            return $errors;
+        }
+
         foreach ($resets as $reset) {
-            if ($errorMiddleware[$reset] !== null) {
+            // A class merely named like an error middleware is reason enough to say nothing when it is
+            // added after the reset, and no reason to report when it is added before.
+            if ($errorMiddlewareAfter[$reset]) {
                 continue;
             }
-            // Only one the rule knows for certain: a class merely named like an error middleware may be
-            // something else, with the real one added where the rule cannot see it.
             $inside = null;
             foreach (array_slice($adds, 0, $reset) as $add) {
                 if ($add['kind'] === MiddlewareAddCollector::ERROR) {
@@ -204,23 +208,6 @@ final class MiddlewareOrderRule implements Rule
         }
 
         return $errors;
-    }
-
-    /**
-     * @param list<Statement> $statements
-     * @param array<int, true> $ownStatements
-     */
-    private function appIsUsedBetween(string $app, array $statements, array $ownStatements, int $from, int $to): bool
-    {
-        $variable = explode('->', substr($app, 1))[0];
-
-        for ($index = $from + 1; $index < $to; $index++) {
-            if (!isset($ownStatements[$index]) && in_array($variable, $statements[$index][2], true)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     private function error(string $identifier, string $message, string $file, int $line): IdentifierRuleError

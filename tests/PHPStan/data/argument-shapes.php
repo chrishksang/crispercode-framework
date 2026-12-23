@@ -68,3 +68,41 @@ function resetOnBothSides(App $app): void
     $app->add(RequestResetMiddleware::class);
     $app->add(ErrorMiddleware::class);
 }
+
+// Not a call that adds anything: it only makes a closure of the method.
+function firstClassCallable(App $app): void
+{
+    $app->add(RequestResetMiddleware::class);
+    $app->add(Guard::class);
+    $later = $app->add(...);
+}
+
+final class Wiring
+{
+    /**
+     * @param App<null> $app
+     */
+    public function __construct(
+        private readonly App $app,
+        private readonly Guard $guard,
+        private readonly RequestResetMiddleware $reset,
+    ) {
+    }
+
+    public function properties(): void
+    {
+        $this->app->add($this->reset);
+        $this->app->add($this->guard);
+    }
+
+    public function namedArgument(): void
+    {
+        $this->app->add(middleware: $this->reset);
+        $this->app->add(middleware: Guard::class);
+    }
+}
+
+function chainedThroughAddMiddleware(App $app, RequestResetMiddleware $reset): void
+{
+    $app->addMiddleware($reset)->add(Guard::class);
+}

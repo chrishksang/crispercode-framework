@@ -52,3 +52,11 @@ function groupOnAnApp(App $app): void
     })->add(Guard::class);
     $app->add(ErrorMiddleware::class);
 }
+
+// The second call is not on the app, so the statement is not one that only adds to it.
+function chainThatLeavesTheApp(App $app): void
+{
+    $app->add(Guard::class);
+    $app->addRoutingMiddleware()->add(RequestResetMiddleware::class);
+    $app->add(ErrorMiddleware::class);
+}

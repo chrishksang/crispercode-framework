@@ -63,6 +63,13 @@ final class Kernel
     }
 }
 
+(static function (App $app): App {
+    $app->add(RequestResetMiddleware::class);
+    $app->add(Guard::class);
+
+    return $app;
+})(AppFactory::create())->add(ErrorMiddleware::class);
+
 return static function (App $app): void {
     $app->add(RequestResetMiddleware::class);
     $app->add(Guard::class);

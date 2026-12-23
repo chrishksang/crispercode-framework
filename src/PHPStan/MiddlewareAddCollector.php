@@ -22,7 +22,7 @@ final class MiddlewareAddCollector implements Collector
     public const string GUARD = 'guard';
     public const string RESET = 'reset';
     public const string ERROR = 'error';
-    /** An error middleware going by its name alone, e.g. an app's own. */
+    /** An error middleware going by its name alone, e.g. an app's own: never enough to report anything. */
     public const string ERROR_BY_NAME = 'errorByName';
     public const string OTHER = 'other';
     /** Could be any of the above at runtime. */
@@ -52,7 +52,9 @@ final class MiddlewareAddCollector implements Collector
      */
     public function processNode(Node $node, Scope $scope): ?array
     {
-        if (!self::isCandidate($node) || !$this->isApp($node->var, $scope)) {
+        // A trait's code is analysed as part of each class using it: the scope names that class's file, the
+        // node a position in the trait's file, and the two cannot be put together.
+        if ($scope->isInTrait() || !self::isCandidate($node) || !$this->isApp($node->var, $scope)) {
             return null;
         }
 
@@ -61,7 +63,7 @@ final class MiddlewareAddCollector implements Collector
         return [
             $node->name->getStartFilePos(),
             $node->name->getStartLine(),
-            $this->receiver($node->var, $scope),
+            self::receiver($node->var),
             $kind,
             $class,
         ];
@@ -75,7 +77,6 @@ final class MiddlewareAddCollector implements Collector
     public static function isCandidate(MethodCall $call): bool
     {
         return $call->name instanceof Node\Identifier
-            && !$call->isFirstClassCallable()
             && in_array($call->name->toLowerString(), [
                 'add',
                 'addmiddleware',
@@ -90,14 +91,14 @@ final class MiddlewareAddCollector implements Collector
         return (new ObjectType(self::APP))->isSuperTypeOf($scope->getType($expr))->yes();
     }
 
-    private function receiver(Expr $expr, Scope $scope): ?string
+    private static function receiver(Expr $expr): ?string
     {
-        // add() returns the app, so a chained call is on the app the chain starts from.
+        // add() returns the app, so a chained call is on the app the chain starts from. Where the chain
+        // goes through something else, the rule finds a call in it that is not on an app.
         while (
             $expr instanceof MethodCall
             && $expr->name instanceof Node\Identifier
             && in_array($expr->name->toLowerString(), ['add', 'addmiddleware'], true)
-            && $this->isApp($expr->var, $scope)
         ) {
             $expr = $expr->var;
         }
@@ -131,33 +132,23 @@ final class MiddlewareAddCollector implements Collector
             return [self::OTHER, ''];
         }
 
-        $argument = $call->getArgs()[0] ?? null;
-        if ($argument === null || $argument->unpack) {
+        // Anything but one plain argument: none, an unpacked one, or the placeholder of add(...).
+        $argument = $call->args[0] ?? null;
+        if (!$argument instanceof Node\Arg || $argument->unpack) {
             return [self::UNKNOWN, ''];
         }
 
-        $value = $argument->value;
-        if (
-            $value instanceof Expr\ClassConstFetch
-            && $value->class instanceof Node\Name
-            && $value->name instanceof Node\Identifier
-            && $value->name->toLowerString() === 'class'
-        ) {
-            return $this->classify($scope->resolveName($value->class));
-        }
-
-        $type = $scope->getType($value);
+        // Foo::class is a constant string too. A union gives its strings, or its classes, only when every
+        // type in it has some, so one that may also be null or anything else is unknown.
+        $type = $scope->getType($argument->value);
 
         $strings = $type->getConstantStrings();
-        if (count($strings) === 1 && $type->isConstantScalarValue()->yes()) {
-            $class = ltrim($strings[0]->getValue(), '\\');
-
-            // Slim asks the container for a string, so one that names no class may be the id of anything.
-            return $this->reflectionProvider->hasClass($class) ? $this->classify($class) : [self::UNKNOWN, ''];
+        if (count($strings) === 1) {
+            return $this->classify($strings[0]->getValue());
         }
 
         $classes = $type->getObjectClassNames();
-        if (count($classes) === 1 && $type->isObject()->yes()) {
+        if (count($classes) === 1) {
             return $this->classify($classes[0]);
         }
 
@@ -169,34 +160,24 @@ final class MiddlewareAddCollector implements Collector
      */
     private function classify(string $class): array
     {
+        // Slim asks the container for a string, so one that names no class may be the id of anything.
+        if (!$this->reflectionProvider->hasClass($class)) {
+            return [self::UNKNOWN, ''];
+        }
+
+        $reflection = $this->reflectionProvider->getClass($class);
         foreach (self::KNOWN as $known => $kind) {
-            if ($this->is($class, $known)) {
+            if ($reflection->is($known)) {
                 return [$kind, $known];
             }
         }
 
         // What the container gives for an interface, or what a variable typed as one holds, can be anything.
-        if ($this->reflectionProvider->hasClass($class) && $this->reflectionProvider->getClass($class)->isInterface()) {
+        // So can what a middleware written in place does, resetting the guard included.
+        if ($reflection->isInterface() || $reflection->isAnonymous() || $reflection->is(\Closure::class)) {
             return [self::UNKNOWN, ''];
-        }
-        foreach (array_keys(self::KNOWN) as $known) {
-            if ($this->is($known, $class)) {
-                return [self::UNKNOWN, ''];
-            }
         }
 
         return [str_ends_with($class, 'ErrorMiddleware') ? self::ERROR_BY_NAME : self::OTHER, $class];
-    }
-
-    /**
-     * Whether the class is the other or extends it; by name alone when either cannot be found.
-     */
-    private function is(string $class, string $other): bool
-    {
-        if ($this->reflectionProvider->hasClass($class) && $this->reflectionProvider->hasClass($other)) {
-            return $this->reflectionProvider->getClass($class)->is($other);
-        }
-
-        return strcasecmp($class, $other) === 0;
     }
 }

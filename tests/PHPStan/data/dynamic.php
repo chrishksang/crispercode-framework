@@ -11,6 +11,8 @@ use Psr\Http\Server\MiddlewareInterface;
 use Slim\App;
 use Slim\Csrf\Guard;
 use Slim\Factory\AppFactory;
+use Tests\CrisperCode\PHPStan\Fixture\AppBuilder;
+use Tests\CrisperCode\PHPStan\Fixture\Kernel;
 
 function variableArgument(App $app, string $middleware): void
 {
@@ -144,9 +146,83 @@ function resetThere(App $app): void
     $app->add(ErrorMiddleware::class);
 }
 
-final class Kernel
+function noArgument(App $app): void
 {
-    public function process(): void
-    {
-    }
+    $app->add(RequestResetMiddleware::class);
+    $app->add(Guard::class);
+    $app->add();
+}
+
+// Unpacking an object gives what it iterates over, not the object.
+function unpackedArgument(App $app, \ArrayIterator $more): void
+{
+    $app->add(Guard::class);
+    $app->add(...$more);
+    $app->add(ErrorMiddleware::class);
+}
+
+/**
+ * @param 'Slim\Csrf\Guard'|'CrisperCode\Middleware\ErrorMiddleware' $either
+ */
+function oneOfTwoStrings(App $app, string $either): void
+{
+    $app->add(RequestResetMiddleware::class);
+    $app->add($either);
+}
+
+/**
+ * @param 'Slim\Csrf\Guard'|null $guard
+ */
+function stringOrNull(App $app, ?string $guard): void
+{
+    $app->add(RequestResetMiddleware::class);
+    $app->add($guard);
+}
+
+function oneOfTwoObjects(App $app, Guard|RequestResetMiddleware $either): void
+{
+    $app->add(RequestResetMiddleware::class);
+    $app->add($either);
+    $app->add(ErrorMiddleware::class);
+}
+
+function oneOfTwoObjectsAfterTheGuard(App $app, Guard|RequestResetMiddleware $either): void
+{
+    $app->add(Guard::class);
+    $app->add($either);
+    $app->add(ErrorMiddleware::class);
+}
+
+function objectOrNull(App $app, ?Guard $guard): void
+{
+    $app->add(RequestResetMiddleware::class);
+    $app->add($guard);
+}
+
+function addedInAnArrowFunction(App $app): void
+{
+    $app->add(RequestResetMiddleware::class);
+    $app->add(Guard::class);
+    $more = static fn () => $app->add(RequestResetMiddleware::class);
+}
+
+// The app of another object may be any of the apps in the list.
+function propertyOfAnotherObject(Kernel $kernel): void
+{
+    $kernel->app->add(RequestResetMiddleware::class);
+    $kernel->app->add(Guard::class);
+}
+
+function propertyOfAnotherObjectInTheSameList(App $app, Kernel $kernel): void
+{
+    $app->add(RequestResetMiddleware::class);
+    $app->add(Guard::class);
+    $kernel->app->add(ErrorMiddleware::class);
+}
+
+// Each call makes another app.
+function chainThatDoesNotStartFromAnApp(AppBuilder $builder): void
+{
+    $builder->add()->add(RequestResetMiddleware::class);
+    $builder->add()->add(Guard::class);
 }

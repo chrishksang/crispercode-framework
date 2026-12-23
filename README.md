@@ -276,7 +276,7 @@ parameters:
         - src/public/index.php
 ```
 
-It judges `add()` calls that are statements of one file or function body and name a class, and says nothing about wiring it cannot follow (conditions, loops, variables). The errors are `crispercode.middlewareOrder.resetAfterGuard`, `.resetOutsideErrorMiddleware` and `.resetMissing`; an app that resets the guard some other way can ignore the last by its identifier.
+It judges an unbroken run of plain `add()` calls on one app variable, each naming a class, and says nothing about wiring it cannot follow (another statement between the calls, conditions, loops, variables, closures). The errors are `crispercode.middlewareOrder.resetAfterGuard`, `.resetOutsideErrorMiddleware` (only where the calls end the file or function) and `.resetMissing`; an app that resets the guard some other way ignores the last on the guard's line, `$app->add(Guard::class); // @phpstan-ignore crispercode.middlewareOrder.resetMissing`, as an `ignoreErrors` entry is reported as unmatched wherever the rule does not fire.
 
 ## Testing an app across requests
 
