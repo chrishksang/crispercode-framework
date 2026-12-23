@@ -230,7 +230,7 @@ $app->add(RequestResetMiddleware::class);  // runs before Guard
 $app->add(ErrorMiddleware::class);         // outermost
 ```
 
-Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Its place inside the error middleware is not checked, so keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\MultiRequestHarness` (below) is made for that.
+Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both.
 
 Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions, rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`); otherwise the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
 
@@ -295,6 +295,32 @@ Limits to know about:
 - `$_FILES` is empty. PHP accepts only files it received itself (`is_uploaded_file()`, `move_uploaded_file()`), so an upload can be simulated only as PSR-7 uploaded files on a request given to `request()`.
 - `$_SERVER` describes the request (method, URI, server params, and its headers as `HTTP_*`, `CONTENT_TYPE` and `CONTENT_LENGTH`) on top of what the test process already had there, such as the environment and `REQUEST_TIME`. There is no `HTTP_COOKIE`; cookies are in `$_COOKIE`. `$_REQUEST` is `$_GET` overlaid with `$_POST`.
 - A `session.save_handler` other than `files`, or a handler installed with `session_set_save_handler()`, is used as it is, and what it stores is not cleaned up.
+
+### Checking the app's own stack
+
+`CrisperCode\Testing\WorkerStackAssertions` sends the app's real middleware stack the request sequences that show up mistakes in the wiring described under "Running under a long-running worker". One test is enough:
+
+```php
+public function testStackKeepsSessionsApartUnderAWorker(): void
+{
+    // The checks throw instead of asserting, so PHPUnit would call this test risky.
+    $this->expectNotToPerformAssertions();
+
+    $checks = new WorkerStackAssertions(
+        static fn (): App => buildApp(),   // container, middleware and routes exactly as index.php builds them
+        formUri: '/login',                 // a page any visitor can open, with a CSRF-protected form
+        postUri: '/login',                 // where that form posts to
+    );
+
+    $checks->assertAll();
+}
+```
+
+The first argument is a factory for the app's real stack, called afresh for each check; a copy of the `add()` calls kept in the test says nothing about `index.php`. For most apps that means first moving the container, the middleware and the routes out of the front controller into a function that both call, leaving behind the session configuration, `session_start()` and the worker loop.
+
+`assertAll()` checks that forms still work when the first page the app renders is the guard's failure page, that a token is accepted only in the session it was issued to, that the failure page shows no other session's token, and that the reset middleware runs inside the error middleware. A failed check throws `WorkerStackAssertionFailed`, whose message gives the request, the answer and the likely mistake. The constructor's other arguments, documented on it, are for an app that does not answer a rejected form with a 400, or whose worker loop does more per request.
+
+Not covered: the app's own Twig globals and the logged-in user (test those with the harness directly), and more than one worker thread.
 
 ## Testing (contributors)
 
