@@ -30,8 +30,7 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
 
     protected function setUp(): void
     {
-        // The fixture autowires CsrfMiddleware, as the apps do, which gives it
-        // no logger: its report goes to PHP's error log.
+        // Autowired, as in the apps, CsrfMiddleware has no logger: its report goes to PHP's error log.
         $this->errorLog = (string) tempnam(sys_get_temp_dir(), 'csrf-middleware-test-');
         $this->previousErrorLog = (string) ini_set('error_log', $this->errorLog);
 

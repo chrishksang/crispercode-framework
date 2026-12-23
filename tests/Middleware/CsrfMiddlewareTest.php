@@ -98,7 +98,7 @@ class CsrfMiddlewareTest extends TestCase
 
     public function testFailureToSetTheGlobalIsLoggedAsAnErrorAndTheRequestContinues(): void
     {
-        // A view that has rendered without ever being given a csrf global: Twig refuses to add one now.
+        // Rendered without ever being given a csrf global: Twig refuses to add one now.
         $twig = new Twig(new ArrayLoader(['page.twig' => 'page']));
         $twig->render(new Response(), 'page.twig');
 

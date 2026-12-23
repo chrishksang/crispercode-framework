@@ -12,19 +12,8 @@ use Slim\Csrf\Guard;
 use Slim\Views\Twig;
 
 /**
- * Middleware that injects CSRF token data into Twig templates as global variables.
- *
- * This makes CSRF token keys and values available to all templates for form protection,
- * allowing forms to include the necessary hidden fields for CSRF validation.
- *
- * Twig refuses to add a global once it has rendered anything, so `csrf` must
- * already exist by then: TwigFactory registers it when the view is created and
- * RequestResetMiddleware at the start of every request. The factory's
- * registration is lost in an app that empties Twig's globals itself before a
- * request; if the view then renders before this middleware first runs, the
- * global can no longer be set. That is reported as an error on every request
- * (to the logger, or to PHP's error log when none was injected) and the
- * request carries on, with forms rendered without their CSRF fields.
+ * Sets the `csrf` Twig global from the token the CSRF guard put on the
+ * request, for templates to print as hidden form fields.
  */
 class CsrfMiddleware
 {
@@ -40,14 +29,6 @@ class CsrfMiddleware
     ) {
     }
 
-    /**
-     * Retrieves CSRF token keys and values from the request (set by the Slim CSRF Guard middleware)
-     * and injects them into the Twig environment as global variables for use in templates.
-     *
-     * @param ServerRequestInterface $request The incoming HTTP request.
-     * @param RequestHandlerInterface $handler The next request handler.
-     * @return ResponseInterface The response from the next handler.
-     */
     public function __invoke(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
         $nameKey = $this->guard->getTokenNameKey();
@@ -65,9 +46,9 @@ class CsrfMiddleware
                 'value' => $value
             ]);
         } catch (\LogicException $e) {
-            // Reported, not rethrown: an app that has not yet adopted
-            // RequestResetMiddleware would otherwise fail every request the
-            // worker serves from here on, pages without a form included.
+            // Twig takes no new global once it has rendered. That happens in an app that empties Twig's
+            // globals itself and has not adopted RequestResetMiddleware. Reported, not rethrown: such an app
+            // would otherwise fail every request the worker serves from here on.
             if ($this->logger instanceof LoggerInterface) {
                 $this->logger->error(self::GLOBAL_NOT_SET, ['exception' => $e]);
             } else {

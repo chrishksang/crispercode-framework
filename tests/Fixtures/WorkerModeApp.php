@@ -39,14 +39,6 @@ use Throwable;
  * Both templates print the CSRF fields and the app's own `is_admin` Twig
  * global: the failure page does so the way an error page that extends a base
  * layout with a form in it would.
- *
- * Routes:
- * - GET /health answers "ok" without rendering a template.
- * - GET /form renders a form with the CSRF fields.
- * - GET /admin renders the same form after setting `is_admin` to true.
- * - POST /submit answers "saved" when the guard lets it through.
- * - POST /login creates a user, logs the session in as them and answers their ID.
- * - GET /whoami answers the logged-in user's ID, or "anonymous".
  */
 final class WorkerModeApp
 {
@@ -54,7 +46,6 @@ final class WorkerModeApp
 
     /**
      * @param bool $requestReset False leaves RequestResetMiddleware out, as in an app that has not adopted it.
-     * @param LoggerInterface|null $logger Receives what the app logs; nothing is kept by default.
      *
      * @return App<Container>
      */

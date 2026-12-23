@@ -41,8 +41,7 @@ class TwigGlobalDefaultsTest extends TestCase
 
     public function testFormsKeepCsrfFieldsWhenFirstRenderIsTheGuardFailurePage(): void
     {
-        // The very first request this app serves is rejected by the guard,
-        // so the first template rendered is the failure page.
+        // Rejected by the guard, so the first template this app renders is the failure page.
         $rejected = $this->harness->post('/submit');
         self::assertSame(400, $rejected->getStatusCode(), WorkerModeApp::lastError($this->app));
         self::assertStringContainsString('That form has expired', (string) $rejected->getBody());
@@ -73,8 +72,7 @@ class TwigGlobalDefaultsTest extends TestCase
         self::assertSame(200, $admin->getStatusCode(), WorkerModeApp::lastError($this->app));
         self::assertStringContainsString('admin: yes', (string) $admin->getBody());
 
-        // Neither path reaches the code that sets is_admin: the guard
-        // rejects the first before any route runs, the second never sets it.
+        // Neither request reaches the code that sets is_admin.
         $rejected = $this->harness->post('/submit');
         self::assertSame(400, $rejected->getStatusCode(), WorkerModeApp::lastError($this->app));
         self::assertStringContainsString('admin: no', (string) $rejected->getBody());
@@ -115,8 +113,6 @@ class TwigGlobalDefaultsTest extends TestCase
 
     public function testRenderingBeforeTheFirstRequestFailsEveryRequestAndSaysWhy(): void
     {
-        // The reset middleware registers the app's globals when it first runs. A template rendered before
-        // that leaves Twig unable to take them, which is a mistake in the app's wiring and is reported as one.
         $logger = new RecordingLogger();
         $app = WorkerModeApp::create(logger: $logger);
         $container = $app->getContainer();
