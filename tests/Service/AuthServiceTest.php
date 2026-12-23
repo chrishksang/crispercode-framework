@@ -641,7 +641,8 @@ class AuthServiceTest extends TestCase
 
         $userMock = $this->createMock(User::class);
         $userMock->id = 42;
-        $userMock->passwordHash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
+        $oldHash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
+        $userMock->passwordHash = $oldHash;
         $userMock->expects($this->once())
             ->method('save')
             ->willThrowException(new \RuntimeException('database unavailable'));
@@ -656,6 +657,8 @@ class AuthServiceTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertTrue($this->authService->isLoggedIn());
+        // The entity must not keep a hash that the database does not hold
+        $this->assertSame($oldHash, $userMock->passwordHash);
     }
 
     /**
