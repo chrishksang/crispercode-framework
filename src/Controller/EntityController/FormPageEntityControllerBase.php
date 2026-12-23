@@ -28,6 +28,9 @@ abstract class FormPageEntityControllerBase extends PageEntityControllerBase
      */
     public function form(Request $request, Response $response): Response
     {
+        // Controllers outlive the request under a long-running worker: drop the previous request's entity.
+        $this->entity = null;
+
         $entity_id = $request->getAttribute('id');
         $entity = $entity_id ? $this->getEntityManager()->load($entity_id) : null;
 
