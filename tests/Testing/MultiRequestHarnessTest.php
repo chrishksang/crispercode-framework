@@ -265,6 +265,87 @@ class MultiRequestHarnessTest extends TestCase
         self::assertSame($before, $_SERVER);
     }
 
+    public function testRequestHeadersAppearInServer(): void
+    {
+        $seen = [];
+        $harness = new MultiRequestHarness($this->app(function () use (&$seen): ResponseInterface {
+            $seen[] = array_intersect_key($_SERVER, array_flip([
+                'HTTP_HOST', 'HTTP_ACCEPT', 'HTTP_X_REQUESTED_WITH', 'HTTP_CONTENT_TYPE', 'CONTENT_TYPE',
+            ]));
+
+            return new Response();
+        }));
+        $before = $_SERVER;
+
+        $harness->get('/', null, ['Accept' => 'application/json', 'X-Requested-With' => 'XMLHttpRequest']);
+        $harness->post('https://example.test/save', ['title' => 'Hello']);
+        $harness->request(
+            (new ServerRequestFactory())->createServerRequest('GET', '/')->withAddedHeader('Accept', 'text/html')
+                ->withAddedHeader('Accept', 'text/plain')
+        );
+
+        self::assertEquals([
+            'HTTP_HOST' => 'localhost',
+            'HTTP_ACCEPT' => 'application/json',
+            'HTTP_X_REQUESTED_WITH' => 'XMLHttpRequest',
+        ], $seen[0]);
+        self::assertEquals([
+            'HTTP_HOST' => 'example.test',
+            'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+        ], $seen[1]);
+        self::assertEquals(['HTTP_ACCEPT' => 'text/html,text/plain'], $seen[2]);
+        self::assertSame($before, $_SERVER);
+    }
+
+    public function testRequestAndFilesSuperglobalsDescribeTheRequest(): void
+    {
+        $seen = [];
+        $harness = new MultiRequestHarness($this->app(function () use (&$seen): ResponseInterface {
+            $seen = ['request' => $_REQUEST, 'files' => $_FILES];
+
+            return new Response();
+        }));
+        $_REQUEST = ['stale' => '1'];
+        $_FILES = ['stale' => ['name' => 'left-over.txt']];
+        $before = [$_REQUEST, $_FILES];
+
+        try {
+            $harness->post('/save?draft=1&title=from-query', ['title' => 'Hello']);
+
+            self::assertSame(['request' => ['title' => 'Hello', 'draft' => '1'], 'files' => []], $seen);
+            self::assertSame($before, [$_REQUEST, $_FILES]);
+        } finally {
+            $_REQUEST = [];
+            $_FILES = [];
+        }
+    }
+
+    /**
+     * get() and post() describe the simulated request only; headers the
+     * process's own $_SERVER happens to hold are not part of it.
+     */
+    public function testRequestHeadersAreNotReadFromTheProcessGlobals(): void
+    {
+        $seen = [];
+        $harness = new MultiRequestHarness($this->app(
+            function (ServerRequestInterface $request) use (&$seen): ResponseInterface {
+                $seen = [$request->getHeaderLine('Authorization'), $_SERVER['HTTP_AUTHORIZATION'] ?? null];
+
+                return new Response();
+            }
+        ));
+        $before = $_SERVER;
+        $_SERVER['HTTP_AUTHORIZATION'] = 'Bearer left-over';
+
+        try {
+            $harness->get('/');
+        } finally {
+            $_SERVER = $before;
+        }
+
+        self::assertSame(['', null], $seen);
+    }
+
     /**
      * Session settings cannot be changed once output has been sent, so the
      * harness has to refuse up front and say where the output came from.
@@ -701,6 +782,8 @@ class MultiRequestHarnessTest extends TestCase
             'post' => $_POST,
             'cookie' => $_COOKIE,
             'server' => $_SERVER,
+            'request' => $_REQUEST,
+            'files' => $_FILES,
         ];
     }
 }

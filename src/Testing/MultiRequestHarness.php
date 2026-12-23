@@ -10,7 +10,10 @@ use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use RuntimeException;
-use Slim\Psr7\Factory\ServerRequestFactory;
+use Slim\Psr7\Factory\StreamFactory;
+use Slim\Psr7\Factory\UriFactory;
+use Slim\Psr7\Headers;
+use Slim\Psr7\Request;
 
 /**
  * Runs several simulated requests through one application instance, the way a
@@ -41,11 +44,11 @@ use Slim\Psr7\Factory\ServerRequestFactory;
  *
  * Around each request the harness selects the session (the ID given, else the
  * request's own session cookie, else a fresh ID as for a first-time visitor),
- * points the `$_GET`, `$_POST`, `$_COOKIE` and `$_SERVER` superglobals at the
- * request, starts the session, calls the app's `handle()` and closes the
- * session. Session data is kept in a private temporary directory, so coming
- * back to an earlier ID sees what that session stored. No cookies or headers
- * are sent and nothing is printed.
+ * points the `$_GET`, `$_POST`, `$_REQUEST`, `$_COOKIE`, `$_FILES` and
+ * `$_SERVER` superglobals at the request, starts the session, calls the app's
+ * `handle()` and closes the session. Session data is kept in a private
+ * temporary directory, so coming back to an earlier ID sees what that session
+ * stored. No cookies or headers are sent and nothing is printed.
  *
  * Where this differs from a real request:
  *
@@ -54,10 +57,14 @@ use Slim\Psr7\Factory\ServerRequestFactory;
  *   unknown ID is replaced by a new one; here it is accepted.
  * - After `session_destroy()`, a `session_start()` in the same request gets a
  *   new ID here, where PHP would read the ID from the cookie again.
- * - `$_SERVER` gets the request's server params, with `REQUEST_METHOD` and
- *   `REQUEST_URI` filled in from the request when it has none. `get()` and
- *   `post()` set no `HTTP_*` entries other than `HTTP_HOST`, and `$_REQUEST`
- *   and `$_FILES` are not touched.
+ * - `$_FILES` is empty. PHP accepts only files it received itself
+ *   (`is_uploaded_file()`, `move_uploaded_file()`), so an upload can be
+ *   simulated only as PSR-7 uploaded files on a request given to `request()`.
+ * - `$_SERVER` describes the request (method, URI, server params, and its
+ *   headers as `HTTP_*`, `CONTENT_TYPE` and `CONTENT_LENGTH`) on top of what
+ *   the test process already had there, such as the environment and
+ *   `REQUEST_TIME`. There is no `HTTP_COOKIE`; cookies are in `$_COOKIE`.
+ *   `$_REQUEST` is `$_GET` overlaid with `$_POST`.
  * - A `session.save_handler` other than `files` is used as configured, and
  *   what it stores is not removed by `close()`.
  * - Output has to be buffered, as PHPUnit does for a test. PHP refuses to
@@ -88,7 +95,9 @@ use Slim\Psr7\Factory\ServerRequestFactory;
  *     get: array<array-key, mixed>,
  *     post: array<array-key, mixed>,
  *     cookie: array<array-key, mixed>,
- *     server: array<array-key, mixed>
+ *     server: array<array-key, mixed>,
+ *     request: array<array-key, mixed>,
+ *     files: array<array-key, mixed>
  * }
  */
 final class MultiRequestHarness
@@ -190,9 +199,10 @@ final class MultiRequestHarness
             $parsedBody = $request->getParsedBody();
             $_POST = is_array($parsedBody) ? $parsedBody : [];
             $_COOKIE = $request->getCookieParams();
-            // A request built by hand may carry no server params; code that reads $_SERVER still needs these two.
-            $described = ['REQUEST_METHOD' => $request->getMethod(), 'REQUEST_URI' => $request->getRequestTarget()];
-            $_SERVER = array_merge($_SERVER, $described, $request->getServerParams());
+            $_REQUEST = $_POST + $_GET;
+            // Nothing was uploaded the way PHP requires; see the class description.
+            $_FILES = [];
+            $_SERVER = self::serverFor($request);
 
             if ($this->beforeRequest instanceof Closure) {
                 ($this->beforeRequest)($request);
@@ -293,12 +303,47 @@ final class MultiRequestHarness
             'REMOTE_ADDR' => '127.0.0.1',
         ];
 
-        $request = (new ServerRequestFactory())->createServerRequest($method, $uri, $serverParams);
-        foreach ($headers as $name => $value) {
-            $request = $request->withHeader($name, $value);
+        // Built directly: the factory, given server params, takes the
+        // request's headers from the process's own globals.
+        return new Request(
+            $method,
+            (new UriFactory())->createUri($uri),
+            new Headers(['Host' => $host] + $headers, []),
+            [],
+            $serverParams,
+            (new StreamFactory())->createStream()
+        );
+    }
+
+    /**
+     * What `$_SERVER` holds for the request: the process's own entries less
+     * its `HTTP_*` ones, then the request's server params, then its headers.
+     *
+     * @return array<array-key, mixed>
+     */
+    private static function serverFor(ServerRequestInterface $request): array
+    {
+        $server = array_filter(
+            $_SERVER,
+            static fn (int|string $key): bool => !str_starts_with((string) $key, 'HTTP_'),
+            ARRAY_FILTER_USE_KEY
+        );
+        // A request built by hand may carry no server params; code that reads $_SERVER still needs these two.
+        $server['REQUEST_METHOD'] = $request->getMethod();
+        $server['REQUEST_URI'] = $request->getRequestTarget();
+        $server = array_merge($server, $request->getServerParams());
+
+        foreach (array_keys($request->getHeaders()) as $name) {
+            $line = $request->getHeaderLine((string) $name);
+            if ($line === '') {
+                continue;
+            }
+            $key = strtoupper(str_replace('-', '_', (string) $name));
+            // PHP gives these two no prefix.
+            $server[in_array($key, ['CONTENT_TYPE', 'CONTENT_LENGTH'], true) ? $key : 'HTTP_' . $key] = $line;
         }
 
-        return $request;
+        return $server;
     }
 
     /**
@@ -328,6 +373,8 @@ final class MultiRequestHarness
             'post' => $_POST,
             'cookie' => $_COOKIE,
             'server' => $_SERVER,
+            'request' => $_REQUEST,
+            'files' => $_FILES,
         ];
 
         if ($state['sessionActive']) {
@@ -374,6 +421,8 @@ final class MultiRequestHarness
         $_POST = $state['post'];
         $_COOKIE = $state['cookie'];
         $_SERVER = $state['server'];
+        $_REQUEST = $state['request'];
+        $_FILES = $state['files'];
 
         // The rest is refused by PHP once the app has sent output. This runs
         // while the app's exception may be on its way out, and a warning
