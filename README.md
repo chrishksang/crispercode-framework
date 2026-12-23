@@ -230,7 +230,7 @@ $app->add(RequestResetMiddleware::class);  // runs before Guard
 $app->add(ErrorMiddleware::class);         // outermost
 ```
 
-The order matters and is not checked: added before the guard instead, the middleware runs after the guard has already checked the request, so the guard is not reset, and nothing reports that. Keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\MultiRequestHarness` (below) is made for that.
+The order is checked: added before the guard instead, the middleware runs too late to reset it, and throws a `LogicException` on the first request the guard lets through. Whether it sits inside the error middleware is not checked. Keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\MultiRequestHarness` (below) is made for that.
 
 PHP-DI autowires it from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions; let the container build it rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`): if it is not, the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
 

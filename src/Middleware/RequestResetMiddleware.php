@@ -45,10 +45,8 @@ use Slim\Views\Twig;
  *     $app->add(RequestResetMiddleware::class);  // runs before Guard
  *     $app->add(ErrorMiddleware::class);         // outermost
  *
- * Added before the guard instead, it runs after the guard has already checked
- * the request, so the guard is not reset, and nothing reports that. Keep a test in
- * the app that sends requests from more than one session through its real
- * middleware stack (`CrisperCode\Testing\MultiRequestHarness`).
+ * Added before the guard instead, it runs too late to reset it, and throws a
+ * LogicException on the first request the guard lets through.
  *
  * The `csrf` global is always reset (field names from the guard, no token).
  * An app that sets Twig globals of its own per request declares a default
@@ -121,7 +119,7 @@ class RequestResetMiddleware
     }
 
     /**
-     * @throws LogicException If Twig rendered a template before a global was registered.
+     * @throws LogicException If Twig rendered a template before a global was registered, or the guard ran first.
      * @throws \RuntimeException If no session is active for the guard to bind to.
      */
     public function __invoke(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
@@ -137,6 +135,16 @@ class RequestResetMiddleware
         ]);
         foreach ($this->globalDefaults as $name => $value) {
             $this->setGlobal($name, $value);
+        }
+
+        // The guard puts its token on the request it hands on, so a request that already has one has
+        // passed the guard: resetting it now would be too late, and would go unnoticed.
+        if ($request->getAttribute($this->guard->getTokenNameKey()) !== null) {
+            throw new LogicException(
+                'RequestResetMiddleware ran after Slim\\Csrf\\Guard, which is too late to reset it. Slim runs the'
+                . ' middleware added last first: call $app->add(RequestResetMiddleware::class) straight after'
+                . ' $app->add(Guard::class).'
+            );
         }
 
         $this->authService->resetState();

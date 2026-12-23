@@ -18,6 +18,8 @@ use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use RuntimeException;
 use Slim\Csrf\Guard;
+use Slim\Psr7\Factory\ResponseFactory;
+use Slim\Psr7\Factory\ServerRequestFactory;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
 use Twig\Loader\ArrayLoader;
@@ -212,6 +214,39 @@ class RequestResetMiddlewareTest extends TestCase
             self::assertStringContainsString('before RequestResetMiddleware first ran', $caught->getMessage());
             self::assertInstanceOf(LogicException::class, $caught->getPrevious());
             self::assertStringContainsString('Unable to add global "csrf"', $caught->getPrevious()->getMessage());
+        }
+    }
+
+    public function testRunningAfterTheGuardIsRefused(): void
+    {
+        // A real guard that runs first and hands the request on, as when the two are added the wrong way round.
+        $storage = [];
+        $guard = new Guard(new ResponseFactory(), 'csrf', $storage);
+        $middleware = new RequestResetMiddleware($this->authService, $guard, $this->twig, ['is_admin' => false]);
+        $this->twig->getEnvironment()->addGlobal('is_admin', true);
+        $this->authService->expects($this->never())->method('resetState');
+        $this->handler->expects($this->never())->method('handle');
+        $afterGuard = new class ($middleware, $this->handler) implements RequestHandlerInterface {
+            public function __construct(
+                private readonly RequestResetMiddleware $middleware,
+                private readonly RequestHandlerInterface $next,
+            ) {
+            }
+
+            public function handle(ServerRequestInterface $request): ResponseInterface
+            {
+                return ($this->middleware)($request, $this->next);
+            }
+        };
+
+        try {
+            $guard->process((new ServerRequestFactory())->createServerRequest('GET', '/form'), $afterGuard);
+            self::fail('No exception was thrown.');
+        } catch (LogicException $caught) {
+            self::assertStringContainsString('after Slim\\Csrf\\Guard', $caught->getMessage());
+            self::assertStringContainsString('$app->add(RequestResetMiddleware::class)', $caught->getMessage());
+            // The error page is rendered next and must not show the previous request.
+            self::assertFalse($this->twig->getEnvironment()->getGlobals()['is_admin']);
         }
     }
 
