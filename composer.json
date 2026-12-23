@@ -29,7 +29,15 @@
         "sentry/sentry": "^5.0"
     },
     "suggest": {
-        "sentry/sentry": "Required by CrisperCode\\Sentry (error reporting and tracing), ^5.0"
+        "sentry/sentry": "Required by CrisperCode\\Sentry (error reporting and tracing), ^5.0",
+        "phpstan/phpstan": "Runs the rule in extension.neon that checks where RequestResetMiddleware is added, ^2.1"
+    },
+    "extra": {
+        "phpstan": {
+            "includes": [
+                "extension.neon"
+            ]
+        }
     },
     "conflict": {
         "sentry/sentry": "<5.0",

@@ -17,6 +17,11 @@
         </testsuite>
     </testsuites>
 
+    <php>
+        <!-- The PHPStan rule tests build PHPStan's container, which does not fit in PHP's default 128M -->
+        <ini name="memory_limit" value="512M"/>
+    </php>
+
     <source>
         <include>
             <directory suffix=".php">src</directory>
