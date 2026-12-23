@@ -6,6 +6,7 @@ namespace Tests\CrisperCode\Testing;
 
 use CrisperCode\Testing\MultiRequestHarness;
 use InvalidArgumentException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -25,8 +26,16 @@ class MultiRequestHarnessTest extends TestCase
         'session.save_path',
     ];
 
+    private bool $hadSession = false;
+
+    /** @var array<array-key, mixed> */
+    private array $priorSession = [];
+
     protected function setUp(): void
     {
+        $this->hadSession = isset($_SESSION);
+        $this->priorSession = $_SESSION ?? [];
+
         // Other tests may leave a session open; start from a known state.
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_destroy();
@@ -39,7 +48,13 @@ class MultiRequestHarnessTest extends TestCase
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_destroy();
         }
-        $_SESSION = [];
+
+        // Leave $_SESSION as it was found: a later test that expects it to be
+        // undefined must not find an empty array here.
+        unset($_SESSION);
+        if ($this->hadSession) {
+            $_SESSION = $this->priorSession;
+        }
     }
 
     public function testEachSessionIdSeesOnlyItsOwnData(): void
@@ -153,6 +168,227 @@ class MultiRequestHarnessTest extends TestCase
         self::assertSame([], $harness->sessionData($bob));
     }
 
+    /**
+     * The same detachment must hold whether or not the test defined $_SESSION
+     * before the harness ran.
+     */
+    public function testElementReferenceIsDetachedWhenSessionWasUndefinedBeforehand(): void
+    {
+        unset($_SESSION);
+        $app = new class implements RequestHandlerInterface {
+            /** @var array<int, string>|null */
+            private ?array $bag = null;
+
+            private bool $bound = false;
+
+            public function handle(ServerRequestInterface $request): ResponseInterface
+            {
+                if (!$this->bound) {
+                    $_SESSION['bag'] = [];
+                    $this->bag = &$_SESSION['bag'];
+                    $this->bound = true;
+                }
+                $this->bag[] = $request->getUri()->getPath();
+
+                return new Response();
+            }
+        };
+        $harness = new MultiRequestHarness($app);
+        $alice = $harness->newSessionId();
+        $bob = $harness->newSessionId();
+
+        $harness->get('/one', $alice);
+        $harness->get('/two', $bob);
+        $harness->get('/three', $alice);
+
+        self::assertSame(['bag' => ['/one']], $harness->sessionData($alice));
+        self::assertSame([], $harness->sessionData($bob));
+    }
+
+    /**
+     * Something built once that keeps a reference to the whole of $_SESSION
+     * goes on showing the first visitor's data to everyone after, as it does
+     * under a worker. What the test had in $_SESSION beforehand must not
+     * change that.
+     */
+    #[DataProvider('sessionBeforehandProvider')]
+    public function testReferenceToTheWholeSessionKeepsShowingTheFirstVisitor(bool $definedBeforehand): void
+    {
+        if ($definedBeforehand) {
+            $_SESSION = [];
+        } else {
+            unset($_SESSION);
+        }
+        $harness = new MultiRequestHarness($this->wholeSessionReferenceApp());
+        $alice = $harness->newSessionId();
+        $bob = $harness->newSessionId();
+
+        $harness->get('/store', $alice);
+        $seenByBob = (string) $harness->get('/read', $bob)->getBody();
+
+        self::assertSame('{"secret":"from-store"}', $seenByBob);
+        self::assertSame([], $harness->sessionData($bob));
+        self::assertSame($definedBeforehand ? [] : null, $_SESSION ?? null);
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function sessionBeforehandProvider(): array
+    {
+        return [
+            '$_SESSION undefined beforehand' => [false],
+            '$_SESSION defined beforehand' => [true],
+        ];
+    }
+
+    public function testReadingSessionDataDoesNotChangeTheLastSessionId(): void
+    {
+        $harness = new MultiRequestHarness($this->counterApp());
+        $harness->get('/', 'alice');
+        $harness->get('/');
+        $fresh = $harness->lastSessionId();
+
+        $harness->sessionData('alice');
+
+        self::assertNotSame('alice', $fresh);
+        self::assertSame($fresh, $harness->lastSessionId());
+    }
+
+    public function testRegeneratedSessionIdIsReportedWhenTheAppClosesTheSessionItself(): void
+    {
+        $harness = new MultiRequestHarness($this->app(function (): ResponseInterface {
+            $_SESSION['user'] = 7;
+            session_regenerate_id(true);
+            session_write_close();
+
+            return new Response();
+        }));
+
+        $harness->get('/', 'before-login');
+        $after = $harness->lastSessionId();
+
+        self::assertNotNull($after);
+        self::assertNotSame('before-login', $after);
+        self::assertSame(['user' => 7], $harness->sessionData($after));
+    }
+
+    public function testDestroyedSessionReportsTheIdOfItsOwnRequest(): void
+    {
+        $harness = new MultiRequestHarness($this->app(function (ServerRequestInterface $request): ResponseInterface {
+            if ($request->getUri()->getPath() === '/logout') {
+                session_destroy();
+            }
+
+            return new Response();
+        }));
+
+        $harness->get('/', 'earlier-visitor');
+        $harness->get('/logout', 'leaving-visitor');
+
+        self::assertSame('leaving-visitor', $harness->lastSessionId());
+    }
+
+    public function testRequestBuiltWithoutServerParamsStillDescribesItselfInServer(): void
+    {
+        $seen = [];
+        $harness = new MultiRequestHarness($this->app(function () use (&$seen): ResponseInterface {
+            $seen = [$_SERVER['REQUEST_METHOD'] ?? null, $_SERVER['REQUEST_URI'] ?? null];
+
+            return new Response();
+        }));
+        $before = $_SERVER;
+
+        $harness->request((new ServerRequestFactory())->createServerRequest('PUT', '/notes/5?full=1'));
+
+        self::assertSame(['PUT', '/notes/5?full=1'], $seen);
+        self::assertSame($before, $_SERVER);
+    }
+
+    /**
+     * Session settings cannot be changed once output has been sent, so the
+     * harness has to refuse up front and say where the output came from.
+     */
+    public function testOutputBeforeARequestIsRefusedWithItsOrigin(): void
+    {
+        $result = $this->runInChildProcess(<<<'PHP'
+            $_SESSION = ['outer' => 1];
+            $snapshot = static fn (): array => [
+                session_id(), session_status(), $_SESSION ?? null, $_COOKIE, $_GET, $_POST, $_SERVER,
+                ini_get('session.use_cookies'), ini_get('session.cache_limiter'), ini_get('session.save_path'),
+            ];
+            $before = $snapshot();
+            $harness = new CrisperCode\Testing\MultiRequestHarness($app);
+
+            echo 'x';
+            flush();
+
+            $result = ['handled' => false];
+            $calls = [
+                'request' => fn () => $harness->get('/?a=1', 'visitor'),
+                'read' => fn () => $harness->sessionData('visitor'),
+            ];
+            foreach ($calls as $name => $call) {
+                try {
+                    $call();
+                    $result[$name] = null;
+                } catch (Throwable $e) {
+                    $result[$name] = [$e::class, $e->getMessage()];
+                }
+            }
+            $result['handled'] = $app->handled;
+            $result['unchanged'] = $before === $snapshot();
+            PHP);
+
+        foreach (['request', 'read'] as $call) {
+            self::assertIsArray($result[$call]);
+            self::assertSame(RuntimeException::class, $result[$call][0], $result[$call][1]);
+            self::assertMatchesRegularExpression('/output had already started at .+:\d+/', $result[$call][1]);
+        }
+        self::assertSame(0, $result['handled']);
+        self::assertTrue($result['unchanged']);
+    }
+
+    /**
+     * Settings cannot be put back once the app has sent output, but that must
+     * not hide the app's own exception or leave the superglobals describing
+     * the simulated request.
+     */
+    public function testOutputDuringARequestNeitherHidesTheAppExceptionNorLeaksRequestState(): void
+    {
+        $result = $this->runInChildProcess(<<<'PHP'
+            $_SESSION = ['outer' => 1];
+            $_COOKIE = ['theme' => 'dark'];
+            $snapshot = static fn (): array => [
+                session_id(), session_status(), $_SESSION ?? null, $_COOKIE, $_GET, $_POST, $_SERVER,
+            ];
+            $before = $snapshot();
+            $app->printAndFail = true;
+            $harness = new CrisperCode\Testing\MultiRequestHarness($app);
+
+            $result = [];
+            foreach (['first', 'second'] as $name) {
+                try {
+                    $harness->post('/save?a=1', ['title' => 'Hello'], 'visitor');
+                    $result[$name] = null;
+                } catch (Throwable $e) {
+                    $result[$name] = [$e::class, $e->getMessage()];
+                }
+                $result[$name . 'Restored'] = $before === $snapshot();
+            }
+            $result['handled'] = $app->handled;
+            PHP);
+
+        self::assertSame(['LogicException', 'app failure'], $result['first']);
+        self::assertTrue($result['firstRestored']);
+        // The next request cannot run; it says why instead of failing on a session setting.
+        self::assertIsArray($result['second']);
+        self::assertSame(RuntimeException::class, $result['second'][0], $result['second'][1]);
+        self::assertMatchesRegularExpression('/output had already started at .+:\d+/', $result['second'][1]);
+        self::assertTrue($result['secondRestored']);
+        self::assertSame(1, $result['handled']);
+    }
+
     public function testSessionIsOpenDuringTheRequestAndSuperglobalsDescribeIt(): void
     {
         $seen = [];
@@ -224,6 +460,18 @@ class MultiRequestHarnessTest extends TestCase
         self::assertSame($outer, session_id());
         self::assertSame(['outer' => 'value'], $_SESSION);
         self::assertSame(['count' => 1], $harness->sessionData('inner-session'));
+    }
+
+    public function testReferenceTheCallerHoldsIntoItsSessionStaysAttached(): void
+    {
+        $_SESSION = ['token' => 'a'];
+        $token = &$_SESSION['token'];
+
+        $harness = new MultiRequestHarness($this->counterApp());
+        $harness->get('/');
+        $token = 'b';
+
+        self::assertSame(['token' => 'b'], $_SESSION);
     }
 
     public function testSessionIsUnsetAgainWhenThereWasNone(): void
@@ -308,19 +556,33 @@ class MultiRequestHarnessTest extends TestCase
 
     public function testCloseRemovesStoredSessions(): void
     {
-        $leftovers = fn (): array => glob(sys_get_temp_dir() . '/crispercode-harness-*') ?: [];
-        $before = $leftovers();
-        $harness = new MultiRequestHarness($this->counterApp());
+        // The harness's own directory, as the app sees it during a request.
+        $directory = '';
+        $harness = new MultiRequestHarness($this->app(function () use (&$directory): ResponseInterface {
+            $directory = (string) session_save_path();
+            $_SESSION['count'] = ($_SESSION['count'] ?? 0) + 1;
+            $response = new Response();
+            $response->getBody()->write((string) $_SESSION['count']);
+
+            return $response;
+        }));
+
         $harness->get('/', 'short-lived');
-        self::assertCount(count($before) + 1, $leftovers());
+        $first = $directory;
+        self::assertStringContainsString('crispercode-harness-', $first);
+        self::assertFileExists($first . '/sess_short-lived');
 
         $harness->close();
 
-        self::assertSame($before, $leftovers());
+        self::assertDirectoryDoesNotExist($first);
         // Still usable; the earlier session is gone.
         self::assertSame('1', (string) $harness->get('/', 'short-lived')->getBody());
+        $second = $directory;
+        self::assertDirectoryExists($second);
+
         $harness->close();
-        self::assertSame($before, $leftovers());
+
+        self::assertDirectoryDoesNotExist($second);
     }
 
     /**
@@ -335,6 +597,96 @@ class MultiRequestHarnessTest extends TestCase
 
             return $response;
         });
+    }
+
+    /**
+     * An app that binds itself to the whole of $_SESSION on its first request,
+     * stores a value on /store and reports what its reference shows.
+     */
+    private function wholeSessionReferenceApp(): RequestHandlerInterface
+    {
+        return new class implements RequestHandlerInterface {
+            /** @var array<array-key, mixed>|null */
+            private ?array $session = null;
+
+            private bool $bound = false;
+
+            public function handle(ServerRequestInterface $request): ResponseInterface
+            {
+                if (!$this->bound) {
+                    $this->session = &$_SESSION;
+                    $this->bound = true;
+                }
+                if ($request->getUri()->getPath() === '/store') {
+                    $_SESSION['secret'] = 'from-store';
+                }
+                $response = new Response();
+                $response->getBody()->write((string) json_encode($this->session));
+
+                return $response;
+            }
+        };
+    }
+
+    /**
+     * Runs code in a separate PHP process, where output is really sent (this
+     * test run must print nothing), with every warning turned into an
+     * exception. The code gets `$app`, a handler that counts its calls and,
+     * with `printAndFail` set, prints and then throws; it leaves its findings
+     * in `$result`.
+     *
+     * @return array<string, mixed>
+     */
+    private function runInChildProcess(string $code): array
+    {
+        $prelude = <<<'PHP'
+            error_reporting(E_ALL);
+            set_error_handler(static function (int $level, string $message, string $file, int $line): never {
+                throw new ErrorException($message, 0, $level, $file, $line);
+            });
+            $app = new class implements Psr\Http\Server\RequestHandlerInterface {
+                public int $handled = 0;
+                public bool $printAndFail = false;
+
+                public function handle(
+                    Psr\Http\Message\ServerRequestInterface $request
+                ): Psr\Http\Message\ResponseInterface {
+                    $this->handled++;
+                    $_SESSION['seen'] = true;
+                    if ($this->printAndFail) {
+                        echo 'x';
+                        flush();
+                        throw new LogicException('app failure');
+                    }
+
+                    return new Slim\Psr7\Response();
+                }
+            };
+            PHP;
+        $script = "<?php\ndeclare(strict_types=1);\n"
+            . 'require ' . var_export(dirname(__DIR__, 2) . '/vendor/autoload.php', true) . ";\n"
+            . $prelude . "\n"
+            . $code . "\n"
+            . 'file_put_contents("php://stderr", json_encode($result));';
+
+        $process = proc_open(
+            [PHP_BINARY],
+            [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+            $pipes
+        );
+        self::assertIsResource($process);
+        fwrite($pipes[0], $script);
+        fclose($pipes[0]);
+        $standardOutput = (string) stream_get_contents($pipes[1]);
+        $errorOutput = (string) stream_get_contents($pipes[2]);
+        fclose($pipes[1]);
+        fclose($pipes[2]);
+        proc_close($process);
+
+        $result = json_decode($errorOutput, true);
+        self::assertIsArray($result, $errorOutput . $standardOutput);
+
+        return $result;
     }
 
     /**

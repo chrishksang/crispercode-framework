@@ -235,6 +235,14 @@ A request with no session ID is a first-time visitor and gets a fresh session; `
 
 Let the container create services that need an open session (`Slim\Csrf\Guard`, `AuthService`) during a request, as in production. If the app's worker loop does more per request than start and close the session, pass that as the second constructor argument. The harness simulates one worker thread; it does not replace a smoke test against the real server.
 
+Limits to know about:
+
+- Output must be buffered, as PHPUnit does during a test. PHP refuses to change session settings once output has been sent, so a request made after that throws a `RuntimeException` naming where the output started, and settings changed for a request that itself printed cannot be put back.
+- `session.use_strict_mode` is off during a request so that the IDs you choose work. In production, with strict mode on, a cookie naming an unknown ID is replaced by a new one; here it is accepted. An ID that is not a valid session ID, given or in the request's own cookie, throws `InvalidArgumentException`.
+- After `session_destroy()`, a `session_start()` in the same request gets a new ID, where PHP would read the cookie again.
+- `$_SERVER` gets the request's server params, plus `REQUEST_METHOD` and `REQUEST_URI` from the request when it has none. `get()` and `post()` set no `HTTP_*` entries other than `HTTP_HOST`; `$_REQUEST` and `$_FILES` are not touched.
+- A `session.save_handler` other than `files` is used as configured, and what it stores is not cleaned up.
+
 ## Testing (contributors)
 
 ```bash

@@ -47,6 +47,24 @@ use Slim\Psr7\Factory\ServerRequestFactory;
  * back to an earlier ID sees what that session stored. No cookies or headers
  * are sent and nothing is printed.
  *
+ * Where this differs from a real request:
+ *
+ * - `session.use_strict_mode` is off for the request so that IDs the caller
+ *   chooses work. With strict mode on, as in production, a cookie naming an
+ *   unknown ID is replaced by a new one; here it is accepted.
+ * - After `session_destroy()`, a `session_start()` in the same request gets a
+ *   new ID here, where PHP would read the ID from the cookie again.
+ * - `$_SERVER` gets the request's server params, with `REQUEST_METHOD` and
+ *   `REQUEST_URI` filled in from the request when it has none. `get()` and
+ *   `post()` set no `HTTP_*` entries other than `HTTP_HOST`, and `$_REQUEST`
+ *   and `$_FILES` are not touched.
+ * - A `session.save_handler` other than `files` is used as configured, and
+ *   what it stores is not removed by `close()`.
+ * - Output has to be buffered, as PHPUnit does for a test. PHP refuses to
+ *   change session settings once output has been sent, so a request made
+ *   after that throws, and settings changed for a request that printed
+ *   cannot be put back.
+ *
  * Everything the harness changes (session ini settings, session ID,
  * `$_SESSION`, the other superglobals) is put back when the request returns,
  * including a session that was already open, so it can share a test run with
@@ -134,6 +152,9 @@ final class MultiRequestHarness
      *
      * The session is `$sessionId` if given, else the one named by the
      * request's session cookie, else a fresh one.
+     *
+     * @throws InvalidArgumentException If the ID, given or from the cookie, is not a valid session ID.
+     * @throws RuntimeException If output has already been sent.
      */
     public function request(ServerRequestInterface $request, ?string $sessionId = null): ResponseInterface
     {
@@ -153,12 +174,15 @@ final class MultiRequestHarness
         }
 
         $state = $this->openSession($sessionId);
+        $this->lastSessionId = $sessionId;
         try {
             $_GET = $request->getQueryParams();
             $parsedBody = $request->getParsedBody();
             $_POST = is_array($parsedBody) ? $parsedBody : [];
             $_COOKIE = $request->getCookieParams();
-            $_SERVER = array_merge($_SERVER, $request->getServerParams());
+            // A request built by hand may carry no server params; code that reads $_SERVER still needs these two.
+            $described = ['REQUEST_METHOD' => $request->getMethod(), 'REQUEST_URI' => $request->getRequestTarget()];
+            $_SERVER = array_merge($_SERVER, $described, $request->getServerParams());
 
             if ($this->beforeRequest instanceof Closure) {
                 ($this->beforeRequest)($request);
@@ -166,9 +190,14 @@ final class MultiRequestHarness
 
             return $this->app->handle($request);
         } finally {
+            // The app may have regenerated the ID (login); report the one the
+            // visitor now holds. It is still known if the app closed the
+            // session itself, and empty only once the session was destroyed.
+            $currentId = (string) session_id();
+            if ($currentId !== '') {
+                $this->lastSessionId = $currentId;
+            }
             if (session_status() === PHP_SESSION_ACTIVE) {
-                // The app may have regenerated the ID (login); report the one the visitor now holds.
-                $this->lastSessionId = (string) session_id();
                 session_write_close();
             }
             $this->restore($state);
@@ -186,6 +215,7 @@ final class MultiRequestHarness
     /**
      * The session ID in effect at the end of the most recent request: the
      * fresh ID when none was given, or the new one if the app regenerated it.
+     * `sessionData()` does not change it.
      */
     public function lastSessionId(): ?string
     {
@@ -196,6 +226,8 @@ final class MultiRequestHarness
      * Reads what a session has stored, without running a request.
      *
      * @return array<array-key, mixed>
+     *
+     * @throws RuntimeException If output has already been sent.
      */
     public function sessionData(string $sessionId): array
     {
@@ -279,6 +311,16 @@ final class MultiRequestHarness
      */
     private function openSession(string $sessionId): array
     {
+        if (headers_sent($file, $line)) {
+            // PHP would refuse the settings below, and could not put them back either.
+            throw new RuntimeException(sprintf(
+                'Cannot simulate a request: output had already started at %s:%d. Session settings cannot be'
+                . ' changed once output has been sent, so anything printed around the harness must be buffered.',
+                $file,
+                $line
+            ));
+        }
+
         $state = [
             'ini' => [],
             'sessionId' => (string) session_id(),
@@ -306,10 +348,7 @@ final class MultiRequestHarness
             foreach ($settings as $name => $value) {
                 $previous = ini_set($name, $value);
                 if ($previous === false) {
-                    throw new RuntimeException(sprintf(
-                        'Could not set %s. Session settings cannot be changed once output has started.',
-                        $name
-                    ));
+                    throw new RuntimeException(sprintf('Could not set %s.', $name));
                 }
                 $state['ini'][$name] = $previous;
             }
@@ -322,8 +361,6 @@ final class MultiRequestHarness
             $this->restore($state);
             throw $e;
         }
-
-        $this->lastSessionId = $sessionId;
 
         return $state;
     }
@@ -345,30 +382,48 @@ final class MultiRequestHarness
      */
     private function restore(array $state): void
     {
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            session_abort();
-        }
-
-        foreach ($state['ini'] as $name => $value) {
-            ini_set($name, $value);
-        }
-
+        // These cannot fail, so they come first and always happen.
         $_GET = $state['get'];
         $_POST = $state['post'];
         $_COOKIE = $state['cookie'];
         $_SERVER = $state['server'];
 
-        session_id($state['sessionId']);
-        if ($state['sessionActive']) {
-            session_start();
+        // The rest is refused by PHP once the app has sent output. This runs
+        // while the app's exception may be on its way out, and a warning
+        // turned into an exception by the caller's error handler would
+        // replace it, so warnings are kept from that handler here.
+        set_error_handler(static fn (): bool => true);
+        try {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                session_abort();
+            }
+
+            foreach ($state['ini'] as $name => $value) {
+                ini_set($name, $value);
+            }
+
+            session_id($state['sessionId']);
+            if ($state['sessionActive']) {
+                session_start();
+            }
+        } catch (\Throwable) {
+            // Best effort: what could be put back has been.
+        } finally {
+            restore_error_handler();
+        }
+
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            // Drop the variable instead of assigning through it: something in
+            // the app that holds a reference to the whole of $_SESSION must
+            // keep seeing the last session's data, as under a worker, and not
+            // be overwritten with the caller's.
+            unset($_SESSION);
         }
 
         if ($state['hadSession']) {
-            // Reassigned even after reopening, so references the caller's
-            // code holds into its session data stay attached.
+            // Assigned even after reopening the caller's session, so
+            // references the caller's code holds into its data stay attached.
             $_SESSION = $state['session'];
-        } else {
-            unset($_SESSION);
         }
     }
 
