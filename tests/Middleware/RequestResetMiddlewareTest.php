@@ -83,7 +83,9 @@ class RequestResetMiddlewareTest extends TestCase
     public function testRebindsARealGuardToTheLiveSession(): void
     {
         $sessionWasActive = session_status() === PHP_SESSION_ACTIVE;
+        $hadSession = isset($_SESSION);
         $originalSession = $_SESSION ?? [];
+        $originalSessionId = (string) session_id();
         if (!$sessionWasActive) {
             session_start();
         }
@@ -101,9 +103,15 @@ class RequestResetMiddlewareTest extends TestCase
             self::assertSame([$token['csrf_name']], array_keys($_SESSION['csrf'] ?? []));
             self::assertFalse($guard->validateToken('csrf_stale', 'left over from an earlier request'));
         } finally {
-            $_SESSION = $originalSession;
             if (!$sessionWasActive) {
-                session_abort();
+                // Destroyed, not aborted: starting the session created its file in session.save_path.
+                session_destroy();
+                session_id($originalSessionId);
+            }
+            // Dropped first so the guard's reference into the test's data is not written through.
+            unset($_SESSION);
+            if ($hadSession) {
+                $_SESSION = $originalSession;
             }
         }
     }

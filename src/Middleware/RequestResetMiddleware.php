@@ -35,6 +35,11 @@ use Slim\Csrf\Guard;
  *     $app->add(RequestResetMiddleware::class);  // runs before Guard
  *     $app->add(ErrorMiddleware::class);         // outermost
  *
+ * Added before the guard instead, it runs after the guard has already checked
+ * the request, so it has no effect, and nothing reports that. Keep a test in
+ * the app that sends requests from more than one session through its real
+ * middleware stack (`CrisperCode\Testing\MultiRequestHarness`).
+ *
  * The session must already be started when a request reaches this middleware.
  * If it is not, the guard throws a RuntimeException, which is deliberately
  * left to the error middleware: a request must not go on with a guard still
