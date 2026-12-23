@@ -212,6 +212,28 @@ Everything here reads the SDK's global client and current isolation scope, so no
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 
+## Running under a long-running worker
+
+Under FrankenPHP worker mode the container is built once and its singletons outlive the request. Two of them hold on to the request they first saw: `Slim\Csrf\Guard` binds its token storage to `$_SESSION` when it is constructed, and `AuthService` memoises the logged-in user. Without a reset, every visitor a worker serves shares one set of CSRF tokens.
+
+`CrisperCode\Middleware\RequestResetMiddleware` resets both at the start of each request. It has to run before the guard and inside the error middleware; Slim runs the middleware added last first, so add it straight after the guard:
+
+```php
+use CrisperCode\Middleware\CsrfMiddleware;
+use CrisperCode\Middleware\ErrorMiddleware;
+use CrisperCode\Middleware\RequestResetMiddleware;
+use Slim\Csrf\Guard;
+
+$app->add(CsrfMiddleware::class);
+$app->add(Guard::class);
+$app->add(RequestResetMiddleware::class);  // runs before Guard
+$app->add(ErrorMiddleware::class);         // outermost
+```
+
+The order matters and is not checked: added before the guard instead, the middleware runs after the guard has already checked the request, so it has no effect, and nothing reports that. Keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\MultiRequestHarness` (below) is made for that.
+
+PHP-DI autowires it from the app's `AuthService` and `Guard` definitions, so it needs no definition of its own; let the container build it rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`): if it is not, the guard throws and the error middleware reports it. Add it outside worker mode too; there it is two cheap calls.
+
 ## Testing an app across requests
 
 Under FrankenPHP worker mode the container and the Slim app are built once and then serve many requests, each with its own session. State that a singleton keeps from one request is still there for the next visitor, and a test that builds a fresh app per request cannot see it. `CrisperCode\Testing\MultiRequestHarness` runs several simulated requests through one app instance from plain PHPUnit, starting and closing the session around each as the worker loop does:
