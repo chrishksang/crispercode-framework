@@ -16,14 +16,12 @@ use PHPStan\Node\FileNode;
  * Records where in a file's statement lists the calls that may add a middleware stand, which the calls
  * themselves cannot tell: MiddlewareOrderRule only trusts the order of calls that are statements of one list.
  *
- * A list is the top level of a file or namespace, or the body of a function, method or closure. Each is
- * given as its statements from the first to the last that holds such a call, and whether the list ends
- * there. Each statement is given as the calls it consists of, the calls buried deeper in it, and whether it
- * is plain: nothing but such calls, with arguments that run no code.
+ * A list is the top level of a file or namespace, or the body of a function, method or closure; only those
+ * with a statement that is such a call are given. Each statement is given as the calls it consists of, the
+ * calls buried deeper in it, and whether it is plain: nothing but such calls, with arguments that run no code.
  *
  * @phpstan-type Statement array{list<int>, list<int>, bool}
- * @phpstan-type StatementList array{list<Statement>, bool}
- * @implements Collector<FileNode, list<StatementList>>
+ * @implements Collector<FileNode, list<list<Statement>>>
  */
 final class MiddlewareStatementCollector implements Collector
 {
@@ -45,7 +43,7 @@ final class MiddlewareStatementCollector implements Collector
     }
 
     /**
-     * @return list<StatementList>|null
+     * @return list<list<Statement>>|null
      */
     public function processNode(Node $node, Scope $scope): ?array
     {
@@ -57,14 +55,12 @@ final class MiddlewareStatementCollector implements Collector
 
     /**
      * @param Node[] $nodes
-     * @param list<StatementList> $lists
+     * @param list<list<Statement>> $lists
      */
     private function statementList(array $nodes, array &$lists): void
     {
         $statements = [];
-        $first = null;
-        $last = null;
-        $endsThere = true;
+        $holdsCall = false;
 
         foreach ($nodes as $node) {
             if ($node instanceof Stmt\Namespace_) {
@@ -90,39 +86,20 @@ final class MiddlewareStatementCollector implements Collector
                 $this->scan([$node], $nested, $plain, $lists);
             }
 
-            if ($direct !== [] || $nested !== []) {
-                $first ??= count($statements);
-                $last = count($statements);
-                $endsThere = true;
-            } elseif (!self::leavesTheAppAlone($node)) {
-                $endsThere = false;
-            }
+            $holdsCall = $holdsCall || $direct !== [];
             $statements[] = [$direct, $nested, $plain];
         }
 
-        if ($first !== null) {
-            $lists[] = [array_slice($statements, $first, $last - $first + 1), $endsThere];
+        if ($holdsCall) {
+            $lists[] = $statements;
         }
-    }
-
-    /**
-     * Whether the statement does nothing, or only ends the list by returning a variable or nothing.
-     */
-    private static function leavesTheAppAlone(Node $statement): bool
-    {
-        if ($statement instanceof Stmt\Return_) {
-            return !$statement->expr instanceof Expr || $statement->expr instanceof Expr\Variable;
-        }
-
-        // A comment with no statement after it.
-        return $statement instanceof Stmt\Nop;
     }
 
     /**
      * @param array<mixed> $nodes
      * @param list<int> $nested
      * @param bool $inert Set to false when a node is found that may run code.
-     * @param list<StatementList> $lists
+     * @param list<list<Statement>> $lists
      */
     private function scan(array $nodes, array &$nested, bool &$inert, array &$lists): void
     {

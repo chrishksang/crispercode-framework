@@ -27,3 +27,13 @@ $site->add(ErrorMiddleware::class);
 $api->add(RequestResetMiddleware::class);
 $api->add(Guard::class);
 $api->add(ErrorMiddleware::class);
+
+// A reset given to one app says nothing about the other.
+function oneWithoutAReset(App $site, App $api): void
+{
+    $api->add(Guard::class);
+    $api->add(RequestResetMiddleware::class);
+    $api->add(ErrorMiddleware::class);
+    $site->add(Guard::class);
+    $site->add(ErrorMiddleware::class);
+}

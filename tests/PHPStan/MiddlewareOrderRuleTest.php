@@ -84,25 +84,23 @@ class MiddlewareOrderRuleTest extends RuleTestCase
         ]);
     }
 
-    public function testResetOutsideTheErrorMiddlewareIsReportedOnlyWhereNothingFollowsTheAdds(): void
+    public function testResetOutsideTheErrorMiddlewareIsNotReported(): void
     {
-        $this->analyse([__DIR__ . '/data/error-middleware.php'], [
-            $this->resetOutsideErrorMiddleware(28, 'CrisperCode\Middleware\ErrorMiddleware'),
-            $this->resetOutsideErrorMiddleware(35, 'Slim\Middleware\ErrorMiddleware'),
-            $this->resetOutsideErrorMiddleware(42, 'CrisperCode\Middleware\ErrorMiddleware'),
-            $this->resetAfterGuard(42),
-            $this->resetOutsideErrorMiddleware(52, 'CrisperCode\Middleware\ErrorMiddleware'),
-            $this->resetOutsideErrorMiddleware(61, 'CrisperCode\Middleware\ErrorMiddleware'),
+        $this->analyse([__DIR__ . '/data/reset-outside-error-middleware.php'], [
+            $this->resetAfterGuard(72),
         ]);
+        $this->analyse([__DIR__ . '/data/top-level-reset-outside-error-middleware.php'], []);
+        $this->analyse([__DIR__ . '/data/included-reset-outside-error-middleware.php'], []);
     }
 
     public function testGuardWithoutResetIsReportedOnlyWhereNothingButPlainAddsStandsBeforeTheErrorMiddleware(): void
     {
         $this->analyse([__DIR__ . '/data/guard-without-reset.php'], [
-            $this->resetMissing(27),
-            $this->resetMissing(34),
-            $this->resetMissing(42),
-            $this->resetMissing(49),
+            $this->resetMissing(32),
+            $this->resetMissing(39),
+            $this->resetMissing(47),
+            $this->resetMissing(53),
+            $this->resetMissing(60),
         ]);
     }
 
@@ -147,6 +145,7 @@ class MiddlewareOrderRuleTest extends RuleTestCase
     {
         $this->analyse([__DIR__ . '/data/two-apps.php'], [
             $this->resetAfterGuard(27, '$api'),
+            $this->resetMissing(37, '$site'),
         ]);
     }
 
@@ -183,19 +182,6 @@ class MiddlewareOrderRuleTest extends RuleTestCase
         return [
             'CrisperCode\Middleware\RequestResetMiddleware is added before Slim\Csrf\Guard, so it runs after the'
             . ' guard and throws. Move it straight after ' . $app . '->add(Guard::class).',
-            $line,
-            self::TIP,
-        ];
-    }
-
-    /**
-     * @return array{string, int, string}
-     */
-    private function resetOutsideErrorMiddleware(int $line, string $errorMiddleware): array
-    {
-        return [
-            'CrisperCode\Middleware\RequestResetMiddleware is added after ' . $errorMiddleware . ', so it runs'
-            . ' outside the error middleware. Add the error middleware after it.',
             $line,
             self::TIP,
         ];

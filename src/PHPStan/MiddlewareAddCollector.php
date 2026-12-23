@@ -13,17 +13,16 @@ use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Type\ObjectType;
 
 /**
- * Records every call that adds a middleware to what is certainly a `Slim\App`, with what is added.
+ * Records every call that adds a middleware to what is certainly a `Slim\App`, with the kind of thing added.
  *
- * @implements Collector<MethodCall, array{int, int, string|null, string, string}>
+ * @implements Collector<MethodCall, array{int, int, string|null, string}>
  */
 final class MiddlewareAddCollector implements Collector
 {
     public const string GUARD = 'guard';
     public const string RESET = 'reset';
+    /** The framework's or Slim's, or a subclass of either. An app's own is one of the others. */
     public const string ERROR = 'error';
-    /** An error middleware going by its name alone, e.g. an app's own: never enough to report anything. */
-    public const string ERROR_BY_NAME = 'errorByName';
     public const string OTHER = 'other';
     /** Could be any of the above at runtime. */
     public const string UNKNOWN = 'unknown';
@@ -47,8 +46,8 @@ final class MiddlewareAddCollector implements Collector
     }
 
     /**
-     * @return array{int, int, string|null, string, string}|null Where the method name starts and its line,
-     *         the app (null when it is not a plain variable or property of `$this`), the kind, the class.
+     * @return array{int, int, string|null, string}|null Where the method name starts and its line,
+     *         the app (null when it is not a plain variable or property of `$this`), the kind.
      */
     public function processNode(Node $node, Scope $scope): ?array
     {
@@ -58,14 +57,11 @@ final class MiddlewareAddCollector implements Collector
             return null;
         }
 
-        [$kind, $class] = $this->added($node, $scope);
-
         return [
             $node->name->getStartFilePos(),
             $node->name->getStartLine(),
             self::receiver($node->var),
-            $kind,
-            $class,
+            $this->added($node, $scope),
         ];
     }
 
@@ -119,23 +115,20 @@ final class MiddlewareAddCollector implements Collector
         return null;
     }
 
-    /**
-     * @return array{string, string} Kind and class name.
-     */
-    private function added(MethodCall $call, Scope $scope): array
+    private function added(MethodCall $call, Scope $scope): string
     {
         $method = $call->name instanceof Node\Identifier ? $call->name->toLowerString() : '';
         if ($method === 'adderrormiddleware') {
-            return [self::ERROR, 'Slim\Middleware\ErrorMiddleware'];
+            return self::ERROR;
         }
         if ($method !== 'add' && $method !== 'addmiddleware') {
-            return [self::OTHER, ''];
+            return self::OTHER;
         }
 
         // Anything but one plain argument: none, an unpacked one, or the placeholder of add(...).
         $argument = $call->args[0] ?? null;
         if (!$argument instanceof Node\Arg || $argument->unpack) {
-            return [self::UNKNOWN, ''];
+            return self::UNKNOWN;
         }
 
         // Foo::class is a constant string too. A union gives its strings, or its classes, only when every
@@ -152,32 +145,29 @@ final class MiddlewareAddCollector implements Collector
             return $this->classify($classes[0]);
         }
 
-        return [self::UNKNOWN, ''];
+        return self::UNKNOWN;
     }
 
-    /**
-     * @return array{string, string}
-     */
-    private function classify(string $class): array
+    private function classify(string $class): string
     {
         // Slim asks the container for a string, so one that names no class may be the id of anything.
         if (!$this->reflectionProvider->hasClass($class)) {
-            return [self::UNKNOWN, ''];
+            return self::UNKNOWN;
         }
 
         $reflection = $this->reflectionProvider->getClass($class);
         foreach (self::KNOWN as $known => $kind) {
             if ($reflection->is($known)) {
-                return [$kind, $known];
+                return $kind;
             }
         }
 
         // What the container gives for an interface, or what a variable typed as one holds, can be anything.
         // So can what a middleware written in place does, resetting the guard included.
         if ($reflection->isInterface() || $reflection->isAnonymous() || $reflection->is(\Closure::class)) {
-            return [self::UNKNOWN, ''];
+            return self::UNKNOWN;
         }
 
-        return [str_ends_with($class, 'ErrorMiddleware') ? self::ERROR_BY_NAME : self::OTHER, $class];
+        return self::OTHER;
     }
 }

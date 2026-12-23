@@ -21,6 +21,11 @@ function addMore(App $app): void
 {
 }
 
+function debug(App $app): bool
+{
+    return false;
+}
+
 function stackFinishedHere(App $app): void
 {
     $app->add(CsrfMiddleware::class);
@@ -41,6 +46,12 @@ function errorMiddlewareSubclass(App $app): void
 {
     $app->add(Guard::class);
     $app->add(ErrorPages::class);
+}
+
+function slimErrorMiddlewareByItsClass(App $app): void
+{
+    $app->add(Guard::class);
+    $app->add(\Slim\Middleware\ErrorMiddleware::class);
 }
 
 // What is added after the error middleware is outside it, so a reset added there is no better than none.
@@ -213,5 +224,96 @@ function classThatDoesNotExistAdded(App $app): void
 {
     $app->add(Guard::class);
     $app->add(WorkerState::class);
+    $app->add(ErrorMiddleware::class);
+}
+
+// An argument that runs code may hand the app on or add to it, whatever the call it is given to adds.
+function functionCallInAnArgument(App $app): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware(debug($app), true, true);
+}
+
+function newInAnArgument(App $app): void
+{
+    $app->add(Guard::class);
+    $app->add(new ErrorPages($app));
+}
+
+function castInAnArgument(App $app, object $debug): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware((bool) $debug, true, true);
+}
+
+/**
+ * @param \ArrayAccess<string, bool> $settings
+ */
+function arrayFetchInAnArgument(App $app, \ArrayAccess $settings): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware($settings['debug'], true, true);
+}
+
+/**
+ * @param array<string, mixed> $settings
+ */
+function castOfAnArrayFetchInAnArgument(App $app, array $settings): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware((bool) $settings['debug'], true, true);
+}
+
+function methodCallInAnArgument(App $app, \Psr\Container\ContainerInterface $settings): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware($settings->get('debug'), true, true);
+}
+
+function closureInAnArgument(App $app): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware(true, true, true, static function () use ($app): void {
+        addMore($app);
+    });
+}
+
+function arrowFunctionInAnArgument(App $app): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware(true, true, true, static fn () => $app);
+}
+
+function ternaryInAnArgument(App $app, bool $debug): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware($debug ? true : false, true, true);
+}
+
+function comparisonInAnArgument(App $app, string $environment): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware($environment === 'dev', true, true);
+}
+
+function assignmentInAnArgument(App $app): void
+{
+    $app->add(Guard::class);
+    $app->addErrorMiddleware($debug = true, true, true);
+}
+
+// The error middleware added before the guard is inside it, and says nothing about what is added after.
+function errorMiddlewareBeforeTheGuardOnly(App $app): void
+{
+    $app->add(ErrorMiddleware::class);
+    $app->add(Guard::class);
+    $app->add(CsrfMiddleware::class);
+}
+
+// add(...) makes a closure and adds nothing.
+function firstClassCallable(App $app): void
+{
+    $app->add(Guard::class);
+    $app->add(...);
     $app->add(ErrorMiddleware::class);
 }
