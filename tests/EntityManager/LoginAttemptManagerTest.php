@@ -330,9 +330,9 @@ class LoginAttemptManagerTest extends TestCase
     public function testLegacyRegistrationCountStillCountsEveryAttemptFromTheIp(): void
     {
         // Unchanged for apps still calling it: successes and failures both count, as before.
-        $this->insertAttempts(self::VICTIM, self::IP_A, 3, 5, true);
-        $this->insertAttempts(self::OTHER, self::IP_A, 2);
-        $this->insertAttempts(self::OTHER, self::IP_A, 4, 2 * 3600);
+        $this->insertAttempts(self::EMAIL_A, self::IP_A, 3, 5, true);
+        $this->insertAttempts(self::EMAIL_B, self::IP_A, 2);
+        $this->insertAttempts(self::EMAIL_B, self::IP_A, 4, 2 * 3600);
 
         $this->assertSame(5, $this->manager->getRecentRegistrationCount(self::IP_A));
         $this->assertSame(9, $this->manager->getRecentRegistrationCount(self::IP_A, 180));
@@ -345,13 +345,13 @@ class LoginAttemptManagerTest extends TestCase
         $tables = $this->db->queryFirstColumn("SELECT name FROM sqlite_master WHERE type = 'table'");
         $this->assertSame(['login_attempts'], array_values(array_diff($tables, ['sqlite_sequence'])));
 
-        $this->manager->recordAttempt(self::VICTIM, self::IP_A, false);
-        $this->manager->recordAttempt(self::VICTIM, self::IP_A, true);
-        $this->manager->clearFailedAttempts(self::VICTIM, self::IP_A);
+        $this->manager->recordAttempt(self::EMAIL_A, self::IP_A, false);
+        $this->manager->recordAttempt(self::EMAIL_A, self::IP_A, true);
+        $this->manager->clearFailedAttempts(self::EMAIL_A, self::IP_A);
 
-        $this->assertTrue($this->manager->isLoginAllowed(self::VICTIM, self::IP_A));
+        $this->assertTrue($this->manager->isLoginAllowed(self::EMAIL_A, self::IP_A));
         $this->assertTrue($this->manager->isRegistrationAllowed(self::IP_A));
-        $this->assertSame(0, $this->manager->getRecentFailedCount(self::VICTIM, self::IP_A));
+        $this->assertSame(0, $this->manager->getRecentFailedCount(self::EMAIL_A, self::IP_A));
         $this->assertSame(0, $this->manager->cleanupOldAttempts());
     }
 
