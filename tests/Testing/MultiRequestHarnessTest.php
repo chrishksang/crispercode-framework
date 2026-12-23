@@ -379,17 +379,18 @@ class MultiRequestHarnessTest extends TestCase
     }
 
     /**
-     * Settings cannot be put back once the app has sent output, but that must
-     * not hide the app's own exception or leave the superglobals describing
-     * the simulated request.
+     * PHP could not put the session settings back once output had been sent,
+     * so what the app prints is held until they are, and only then passed on.
      */
-    public function testOutputDuringARequestNeitherHidesTheAppExceptionNorLeaksRequestState(): void
+    public function testOutputDuringARequestIsPassedOnAfterEverythingIsRestored(): void
     {
         $result = $this->runInChildProcess(<<<'PHP'
             $_SESSION = ['outer' => 1];
             $_COOKIE = ['theme' => 'dark'];
             $snapshot = static fn (): array => [
                 session_id(), session_status(), $_SESSION ?? null, $_COOKIE, $_GET, $_POST, $_SERVER,
+                ini_get('session.use_cookies'), ini_get('session.cache_limiter'), ini_get('session.save_path'),
+                ini_get('session.use_strict_mode'), ini_get('session.gc_probability'),
             ];
             $before = $snapshot();
             $app->printAndFail = true;
@@ -405,10 +406,32 @@ class MultiRequestHarnessTest extends TestCase
 
         self::assertSame(['LogicException', 'app failure'], $result['first']);
         self::assertTrue($result['firstRestored']);
-        // The next request cannot run; it says why instead of failing on a session setting.
+        self::assertSame('x', $result['output']);
+        // Nothing buffers the child's output, so by now it has really been
+        // sent and the next request cannot run; it says why.
         self::assertRefusedBecauseOutputStarted($result['second']);
+        self::assertStringContainsString('printed during an earlier request', $result['second'][1]);
         self::assertTrue($result['secondRestored']);
         self::assertSame(1, $result['handled']);
+    }
+
+    public function testOutputFromTheAppReachesTheTestsOwnBuffer(): void
+    {
+        $before = $this->globalState();
+        $harness = new MultiRequestHarness($this->app(function (): ResponseInterface {
+            echo 'printed ';
+            ob_start();
+            echo 'by the app';
+
+            return new Response();
+        }));
+        $level = ob_get_level();
+
+        $this->expectOutputString('printed by the app');
+        $harness->get('/');
+
+        self::assertSame($level, ob_get_level());
+        self::assertSame($before, $this->globalState());
     }
 
     public function testSessionIsOpenDuringTheRequestAndSuperglobalsDescribeIt(): void
@@ -723,6 +746,7 @@ class MultiRequestHarnessTest extends TestCase
 
         $result = json_decode($errorOutput, true);
         self::assertIsArray($result, $errorOutput . $standardOutput);
+        $result['output'] = $standardOutput;
 
         return $result;
     }

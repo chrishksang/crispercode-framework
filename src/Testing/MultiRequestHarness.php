@@ -48,7 +48,8 @@ use Slim\Psr7\Request;
  * `$_SERVER` superglobals at the request, starts the session, calls the app's
  * `handle()` and closes the session. Session data is kept in a private
  * temporary directory, so coming back to an earlier ID sees what that session
- * stored. No cookies or headers are sent and nothing is printed.
+ * stored. No cookies or headers are sent, and the harness prints nothing of
+ * its own.
  *
  * Where this differs from a real request:
  *
@@ -69,8 +70,9 @@ use Slim\Psr7\Request;
  *   what it stores is not removed by `close()`.
  * - Output has to be buffered, as PHPUnit does for a test. PHP refuses to
  *   change session settings once output has been sent, so a request made
- *   after that throws, and settings changed for a request that printed
- *   cannot be put back.
+ *   after that throws. What the app prints during a request is held until
+ *   the request's state has been put back and then passed on, so under
+ *   PHPUnit it reaches the test's output as usual.
  *
  * Everything the harness changes (session ini settings, session ID,
  * `$_SESSION`, the other superglobals) is put back when the request returns,
@@ -194,6 +196,10 @@ final class MultiRequestHarness
         }
 
         $state = $this->openSession($sessionId);
+        // PHP will not change session settings once output has been sent, so
+        // what the app prints is held back until they have been restored.
+        $bufferLevel = ob_get_level();
+        ob_start();
         try {
             $_GET = $request->getQueryParams();
             $parsedBody = $request->getParsedBody();
@@ -218,7 +224,13 @@ final class MultiRequestHarness
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
+            // Buffers the app left open are closed along with the harness's own.
+            $output = '';
+            while (ob_get_level() > $bufferLevel) {
+                $output = ob_get_clean() . $output;
+            }
             $this->restore($state);
+            echo $output;
         }
     }
 
@@ -357,10 +369,11 @@ final class MultiRequestHarness
         if (headers_sent($file, $line)) {
             // PHP would refuse the settings below, and could not put them back either.
             throw new RuntimeException(sprintf(
-                'Cannot simulate a request: output had already started at %s:%d. Session settings cannot be'
+                'Cannot simulate a request: output had already started at %s:%d%s. Session settings cannot be'
                 . ' changed once output has been sent, so anything printed around the harness must be buffered.',
                 $file,
-                $line
+                $line,
+                $file === __FILE__ ? ', where the harness passed on what the app printed during an earlier request' : ''
             ));
         }
 
