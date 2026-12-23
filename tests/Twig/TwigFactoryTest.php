@@ -105,12 +105,14 @@ class TwigFactoryTest extends TestCase
 
     private function createTwig(): Twig
     {
-        return TwigFactory::create(new FrameworkConfig(
+        $twig = TwigFactory::create(new FrameworkConfig(
             rootPath: __DIR__,
             environment: 'production',
             templatesPath: __DIR__ . '/../Fixtures/templates/worker-mode',
-            // Production would compile templates to disk; keep the test free of side effects.
-            cachePath: '',
         ));
+        // Production compiles templates to disk; the test must not touch the filesystem.
+        $twig->getEnvironment()->setCache(false);
+
+        return $twig;
     }
 }

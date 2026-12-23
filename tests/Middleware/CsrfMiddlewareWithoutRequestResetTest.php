@@ -5,8 +5,10 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\Middleware;
 
 use CrisperCode\Testing\MultiRequestHarness;
+use DI\Container;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use Slim\App;
 use Slim\Views\Twig;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
 use Twig\Environment;
@@ -19,6 +21,9 @@ use Twig\Environment;
  */
 class CsrfMiddlewareWithoutRequestResetTest extends TestCase
 {
+    /** @var App<Container> */
+    private App $app;
+
     private MultiRequestHarness $harness;
     private string $errorLog;
     private string $previousErrorLog;
@@ -30,11 +35,11 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
         $this->errorLog = (string) tempnam(sys_get_temp_dir(), 'csrf-middleware-test-');
         $this->previousErrorLog = (string) ini_set('error_log', $this->errorLog);
 
-        $app = WorkerModeApp::create(requestReset: false);
-        $container = $app->getContainer();
+        $this->app = WorkerModeApp::create(requestReset: false);
+        $container = $this->app->getContainer();
         self::assertNotNull($container);
 
-        $this->harness = new MultiRequestHarness($app, static function () use ($container): void {
+        $this->harness = new MultiRequestHarness($this->app, static function () use ($container): void {
             $globals = new ReflectionProperty(Environment::class, 'globals');
             $globals->setValue($container->get(Twig::class)->getEnvironment(), []);
         });
@@ -50,14 +55,14 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
     public function testRequestsAreStillServedWhenTheCsrfGlobalCannotBeSet(): void
     {
         // The first template rendered is the guard's failure page, with no csrf global.
-        self::assertSame(400, $this->harness->post('/submit')->getStatusCode());
+        self::assertSame(400, $this->harness->post('/submit')->getStatusCode(), WorkerModeApp::lastError($this->app));
 
         $health = $this->harness->get('/health');
-        self::assertSame(200, $health->getStatusCode());
+        self::assertSame(200, $health->getStatusCode(), WorkerModeApp::lastError($this->app));
         self::assertSame('ok', (string) $health->getBody());
 
         $form = $this->harness->get('/form');
-        self::assertSame(200, $form->getStatusCode());
+        self::assertSame(200, $form->getStatusCode(), WorkerModeApp::lastError($this->app));
         self::assertStringContainsString('<button type="submit">Save</button>', (string) $form->getBody());
     }
 
