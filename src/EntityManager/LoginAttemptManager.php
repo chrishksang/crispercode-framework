@@ -207,7 +207,10 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     }
 
     /**
-     * Gets the count of recent registration attempts from an IP.
+     * Gets the count of recent login attempts from an IP, successful or not.
+     *
+     * @deprecated Counts logins, not registrations, so ordinary logins use up the limit. Record and
+     *             count ThrottleEventManager::KIND_REGISTRATION events with ThrottleEventManager instead.
      *
      * @param string $ipAddress The IP address to check.
      * @param int $minutes How far back to look (in minutes).
@@ -229,7 +232,10 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     /**
      * Checks if registration is allowed from this IP address.
      *
-     * Rate limit: Maximum 5 registration attempts per hour per IP.
+     * Rate limit: Maximum 5 login attempts, successful or not, per hour per IP.
+     *
+     * @deprecated Counts logins, not registrations, so ordinary logins use up the limit. Use
+     *             ThrottleEventManager::isAllowed() with its own recorded events instead.
      *
      * @param string $ipAddress The IP address to check.
      * @return bool True if registration is allowed.

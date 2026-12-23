@@ -8,6 +8,7 @@ use CrisperCode\Entity\EmailVerificationToken;
 use CrisperCode\Entity\KeyValue;
 use CrisperCode\Entity\LoginAttempt;
 use CrisperCode\Entity\RememberToken;
+use CrisperCode\Entity\ThrottleEvent;
 use CrisperCode\Entity\User;
 use CrisperCode\Entity\UserRole;
 
@@ -29,6 +30,7 @@ class FrameworkEntityProvider implements EntityProviderInterface
             User::class,
             UserRole::class,
             LoginAttempt::class,
+            ThrottleEvent::class,
             RememberToken::class,
             EmailVerificationToken::class,
             KeyValue::class,
