@@ -12,6 +12,11 @@ use CrisperCode\Entity\LoginAttempt;
  *
  * Provides methods to record attempts, check rate limits, and cleanup old records.
  *
+ * Everything here uses the login_attempts table only, so logging in keeps working when this code
+ * is deployed before schema:sync has run. That holds for the login path alone: throttling of
+ * registration and similar actions lives in ThrottleEventManager, whose table must exist before
+ * an app calls it.
+ *
  * @extends EntityManagerBase<LoginAttempt>
  * @package CrisperCode\EntityManager
  */
@@ -207,10 +212,13 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     }
 
     /**
-     * Gets the count of recent login attempts from an IP, successful or not.
+     * Gets the count of recent login attempts from an IP.
      *
-     * @deprecated Counts logins, not registrations, so ordinary logins use up the limit. Record and
-     *             count ThrottleEventManager::KIND_REGISTRATION events with ThrottleEventManager instead.
+     * @deprecated Despite its name this does not count registrations. It counts every login attempt
+     *             recorded from the IP address, successful or not, so people simply logging in use
+     *             up the limit. Use ThrottleEventManager::getRecentCount() with
+     *             ThrottleEventManager::KIND_REGISTRATION, which counts only events recorded as
+     *             registrations.
      *
      * @param string $ipAddress The IP address to check.
      * @param int $minutes How far back to look (in minutes).
@@ -232,10 +240,13 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     /**
      * Checks if registration is allowed from this IP address.
      *
-     * Rate limit: Maximum 5 login attempts, successful or not, per hour per IP.
+     * Allowed while fewer than 5 login attempts were recorded from the IP in the last hour.
      *
-     * @deprecated Counts logins, not registrations, so ordinary logins use up the limit. Use
-     *             ThrottleEventManager::isAllowed() with its own recorded events instead.
+     * @deprecated Despite its name this does not count registrations. It counts every login attempt
+     *             recorded from the IP address, successful or not, so five ordinary logins from an
+     *             address block registration there for an hour. Use
+     *             ThrottleEventManager::recordIfAllowed() with ThrottleEventManager::KIND_REGISTRATION,
+     *             which checks and records registrations on their own.
      *
      * @param string $ipAddress The IP address to check.
      * @return bool True if registration is allowed.
