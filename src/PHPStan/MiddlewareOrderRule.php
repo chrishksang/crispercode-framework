@@ -22,6 +22,7 @@ use PHPStan\Rules\RuleErrorBuilder;
  * is added before or after the run is not known. An app with a call that cannot be read anywhere in the
  * list (in a condition or loop, or adding a closure, a container id or a value of no one class) is left alone.
  *
+ * @phpstan-import-type Call from MiddlewareAddCollector
  * @phpstan-import-type Statement from MiddlewareStatementCollector
  * @phpstan-type Add array{line: int, kind: string}
  * @phpstan-type Run array{app: string, adds: list<Add>, reset: bool}
@@ -42,7 +43,7 @@ final class MiddlewareOrderRule implements Rule
         $errors = [];
 
         foreach ($node->get(MiddlewareStatementCollector::class) as $file => $collected) {
-            $callsAt = array_column($calls[$file] ?? [], null, 0);
+            $callsAt = array_column($calls[$file] ?? [], null, 'position');
 
             foreach ($collected as $lists) {
                 foreach ($lists as $statements) {
@@ -58,7 +59,7 @@ final class MiddlewareOrderRule implements Rule
 
     /**
      * @param list<Statement> $statements
-     * @param array<int, array{int, int, string|null, string}> $callsAt
+     * @param array<int, Call> $callsAt The calls on a Slim app, by position.
      * @return list<Run> The runs of the apps that can be judged.
      */
     private function runs(array $statements, array $callsAt): array
@@ -71,21 +72,21 @@ final class MiddlewareOrderRule implements Rule
         // The app the statement before added to, when it was a plain one.
         $current = null;
 
-        foreach ($statements as [$direct, $nested, $plain]) {
+        foreach ($statements as ['direct' => $direct, 'nested' => $nested, 'plain' => $plain]) {
             $app = null;
             $adds = [];
-            foreach ([...$direct, ...$nested] as $position) {
+            foreach ([...$direct, ...$nested] as $index => $position) {
                 if (!isset($callsAt[$position])) {
                     // Not a call on a Slim app, so the statement is not one app's alone.
                     $plain = false;
                     continue;
                 }
-                [, $line, $app, $kind] = $callsAt[$position];
+                ['line' => $line, 'app' => $app, 'kind' => $kind] = $callsAt[$position];
                 // Added to an app that cannot be told from the others in this list.
                 if ($app === null) {
                     return [];
                 }
-                if ($kind === MiddlewareAddCollector::UNKNOWN || in_array($position, $nested, true)) {
+                if ($kind === MiddlewareAddCollector::UNKNOWN || $index >= count($direct)) {
                     $notJudged[$app] = true;
                 }
                 if ($kind === MiddlewareAddCollector::RESET) {
@@ -123,7 +124,7 @@ final class MiddlewareOrderRule implements Rule
      */
     private function judge(string $file, array $run): array
     {
-        ['app' => $app, 'adds' => $adds] = $run;
+        ['app' => $app, 'adds' => $adds, 'reset' => $resetInList] = $run;
         $guard = null;
         $resets = [];
         $errorMiddlewareAfterGuard = false;
@@ -161,7 +162,7 @@ final class MiddlewareOrderRule implements Rule
         // An error middleware after the guard says the stack is finished here, so a reset would be here
         // too: everything from the guard to it is in this run. One added to the same variable elsewhere
         // in the list is in the wrong place only if that is still the same app.
-        if (!$run['reset'] && $errorMiddlewareAfterGuard) {
+        if (!$resetInList && $errorMiddlewareAfterGuard) {
             $errors[] = $this->error(
                 'crispercode.middlewareOrder.resetMissing',
                 'Slim\Csrf\Guard is added without CrisperCode\Middleware\RequestResetMiddleware, so a'

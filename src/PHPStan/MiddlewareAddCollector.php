@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace CrisperCode\PHPStan;
 
+use CrisperCode\Middleware\ErrorMiddleware;
+use CrisperCode\Middleware\RequestResetMiddleware;
 use PhpParser\Node;
 use PhpParser\Node\Expr;
 use PhpParser\Node\Expr\MethodCall;
@@ -11,11 +13,17 @@ use PHPStan\Analyser\Scope;
 use PHPStan\Collectors\Collector;
 use PHPStan\Reflection\ReflectionProvider;
 use PHPStan\Type\ObjectType;
+use Slim\App;
+use Slim\Csrf\Guard;
 
 /**
  * Records every call that adds a middleware to what is certainly a `Slim\App`, with the kind of thing added.
  *
- * @implements Collector<MethodCall, array{int, int, string|null, string}>
+ * The position is what MiddlewareStatementCollector knows the same call by. The app is null when it is not
+ * a plain variable or property of `$this`.
+ *
+ * @phpstan-type Call array{position: int, line: int, app: string|null, kind: string}
+ * @implements Collector<MethodCall, Call>
  */
 final class MiddlewareAddCollector implements Collector
 {
@@ -27,13 +35,20 @@ final class MiddlewareAddCollector implements Collector
     /** Could be any of the above at runtime. */
     public const string UNKNOWN = 'unknown';
 
-    private const string APP = 'Slim\App';
+    /** Slim's methods that add to the app's stack, with what each adds: null where its argument says. */
+    private const array METHODS = [
+        'add' => null,
+        'addmiddleware' => null,
+        'adderrormiddleware' => self::ERROR,
+        'addroutingmiddleware' => self::OTHER,
+        'addbodyparsingmiddleware' => self::OTHER,
+    ];
 
     private const array KNOWN = [
-        'CrisperCode\Middleware\RequestResetMiddleware' => self::RESET,
-        'Slim\Csrf\Guard' => self::GUARD,
-        'CrisperCode\Middleware\ErrorMiddleware' => self::ERROR,
-        'Slim\Middleware\ErrorMiddleware' => self::ERROR,
+        RequestResetMiddleware::class => self::RESET,
+        Guard::class => self::GUARD,
+        ErrorMiddleware::class => self::ERROR,
+        \Slim\Middleware\ErrorMiddleware::class => self::ERROR,
     ];
 
     public function __construct(private readonly ReflectionProvider $reflectionProvider)
@@ -46,8 +61,7 @@ final class MiddlewareAddCollector implements Collector
     }
 
     /**
-     * @return array{int, int, string|null, string}|null Where the method name starts and its line,
-     *         the app (null when it is not a plain variable or property of `$this`), the kind.
+     * @return Call|null
      */
     public function processNode(Node $node, Scope $scope): ?array
     {
@@ -58,10 +72,10 @@ final class MiddlewareAddCollector implements Collector
         }
 
         return [
-            $node->name->getStartFilePos(),
-            $node->name->getStartLine(),
-            self::receiver($node->var),
-            $this->added($node, $scope),
+            'position' => self::position($node),
+            'line' => $node->name->getStartLine(),
+            'app' => self::receiver($node->var),
+            'kind' => self::METHODS[$node->name->toLowerString()] ?? $this->added($node, $scope),
         ];
     }
 
@@ -73,18 +87,20 @@ final class MiddlewareAddCollector implements Collector
     public static function isCandidate(MethodCall $call): bool
     {
         return $call->name instanceof Node\Identifier
-            && in_array($call->name->toLowerString(), [
-                'add',
-                'addmiddleware',
-                'adderrormiddleware',
-                'addroutingmiddleware',
-                'addbodyparsingmiddleware',
-            ], true);
+            && array_key_exists($call->name->toLowerString(), self::METHODS);
+    }
+
+    /**
+     * What both collectors know a call by: where its method name starts in the file.
+     */
+    public static function position(MethodCall $call): int
+    {
+        return $call->name->getStartFilePos();
     }
 
     private function isApp(Expr $expr, Scope $scope): bool
     {
-        return (new ObjectType(self::APP))->isSuperTypeOf($scope->getType($expr))->yes();
+        return (new ObjectType(App::class))->isSuperTypeOf($scope->getType($expr))->yes();
     }
 
     private static function receiver(Expr $expr): ?string
@@ -93,8 +109,8 @@ final class MiddlewareAddCollector implements Collector
         // goes through something else, the rule finds a call in it that is not on an app.
         while (
             $expr instanceof MethodCall
-            && $expr->name instanceof Node\Identifier
-            && in_array($expr->name->toLowerString(), ['add', 'addmiddleware'], true)
+            && self::isCandidate($expr)
+            && self::METHODS[$expr->name->toLowerString()] === null
         ) {
             $expr = $expr->var;
         }
@@ -117,14 +133,6 @@ final class MiddlewareAddCollector implements Collector
 
     private function added(MethodCall $call, Scope $scope): string
     {
-        $method = $call->name instanceof Node\Identifier ? $call->name->toLowerString() : '';
-        if ($method === 'adderrormiddleware') {
-            return self::ERROR;
-        }
-        if ($method !== 'add' && $method !== 'addmiddleware') {
-            return self::OTHER;
-        }
-
         // Anything but one plain argument: none, an unpacked one, or the placeholder of add(...).
         $argument = $call->args[0] ?? null;
         if (!$argument instanceof Node\Arg || $argument->unpack) {

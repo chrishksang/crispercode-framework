@@ -19,8 +19,9 @@ use PHPStan\Node\FileNode;
  * A list is the top level of a file or namespace, or the body of a function, method or closure; only those
  * with a statement that is such a call are given. Each statement is given as the calls it consists of, the
  * calls buried deeper in it, and whether it is plain: nothing but such calls, with arguments that run no code.
+ * A call is given as its MiddlewareAddCollector::position().
  *
- * @phpstan-type Statement array{list<int>, list<int>, bool}
+ * @phpstan-type Statement array{direct: list<int>, nested: list<int>, plain: bool}
  * @implements Collector<FileNode, list<list<Statement>>>
  */
 final class MiddlewareStatementCollector implements Collector
@@ -70,24 +71,26 @@ final class MiddlewareStatementCollector implements Collector
 
             $direct = [];
             $nested = [];
-            $plain = false;
+            $plain = true;
 
+            // A chain of calls runs from the innermost out.
             $expr = $node instanceof Stmt\Expression ? $node->expr : null;
-            if ($expr instanceof MethodCall && MiddlewareAddCollector::isCandidate($expr)) {
-                $plain = true;
-                // A chain of calls runs from the innermost out.
-                while ($expr instanceof MethodCall && MiddlewareAddCollector::isCandidate($expr)) {
-                    array_unshift($direct, $expr->name->getStartFilePos());
-                    $this->scan($expr->args, $nested, $plain, $lists);
-                    $expr = $expr->var;
-                }
-                $this->scan([$expr], $nested, $plain, $lists);
-            } else {
-                $this->scan([$node], $nested, $plain, $lists);
+            while ($expr instanceof MethodCall && MiddlewareAddCollector::isCandidate($expr)) {
+                array_unshift($direct, MiddlewareAddCollector::position($expr));
+                $this->scan($expr->args, $nested, $plain, $lists);
+                $expr = $expr->var;
             }
 
-            $holdsCall = $holdsCall || $direct !== [];
-            $statements[] = [$direct, $nested, $plain];
+            if ($direct === []) {
+                $plain = false;
+                $expr = $node;
+            } else {
+                $holdsCall = true;
+            }
+            // What the chain starts from, or all of a statement that is no such chain.
+            $this->scanNode($expr, $nested, $plain, $lists);
+
+            $statements[] = ['direct' => $direct, 'nested' => $nested, 'plain' => $plain];
         }
 
         if ($holdsCall) {
@@ -104,30 +107,40 @@ final class MiddlewareStatementCollector implements Collector
     private function scan(array $nodes, array &$nested, bool &$inert, array &$lists): void
     {
         foreach ($nodes as $node) {
-            if (is_array($node)) {
+            if ($node instanceof Node) {
+                $this->scanNode($node, $nested, $inert, $lists);
+            } elseif (is_array($node)) {
                 $this->scan($node, $nested, $inert, $lists);
-                continue;
             }
-            if (!$node instanceof Node) {
-                continue;
-            }
+        }
+    }
 
-            if (array_filter(self::INERT, static fn (string $class): bool => $node instanceof $class) === []) {
-                $inert = false;
-            }
+    /**
+     * @param list<int> $nested
+     * @param list<list<Statement>> $lists
+     */
+    private function scanNode(Node $node, array &$nested, bool &$inert, array &$lists): void
+    {
+        if ($inert && !array_any(self::INERT, static fn (string $class): bool => $node instanceof $class)) {
+            $inert = false;
+        }
 
-            // Runs at another time than the statement it is written in: a list of its own.
-            if ($node instanceof Node\FunctionLike && !$node instanceof Expr\ArrowFunction) {
-                $this->statementList($node->getStmts() ?? [], $lists);
-                continue;
-            }
+        // Runs at another time than the statement it is written in: a list of its own.
+        if ($node instanceof Node\FunctionLike && !$node instanceof Expr\ArrowFunction) {
+            $this->statementList($node->getStmts() ?? [], $lists);
+            return;
+        }
 
-            if ($node instanceof MethodCall && MiddlewareAddCollector::isCandidate($node)) {
-                $nested[] = $node->name->getStartFilePos();
-            }
+        if ($node instanceof MethodCall && MiddlewareAddCollector::isCandidate($node)) {
+            $nested[] = MiddlewareAddCollector::position($node);
+        }
 
-            foreach ($node->getSubNodeNames() as $name) {
-                $this->scan([$node->$name], $nested, $inert, $lists);
+        foreach ($node->getSubNodeNames() as $name) {
+            $sub = $node->$name;
+            if ($sub instanceof Node) {
+                $this->scanNode($sub, $nested, $inert, $lists);
+            } elseif (is_array($sub)) {
+                $this->scan($sub, $nested, $inert, $lists);
             }
         }
     }
