@@ -34,6 +34,16 @@ class AuthService
     private const SESSION_PRESERVED_KEYS = ['csrf'];
 
     /**
+     * Valid bcrypt hash of a discarded random string, at the PASSWORD_DEFAULT cost.
+     *
+     * Verified against when there is no stored hash, so a login for an unknown email takes as long as
+     * one for a real account. It must be regenerated whenever PHP's default cost changes; a test fails
+     * when it no longer matches. Never replace it with a password_hash() call per request: hashing
+     * costs more than verifying and would make the unknown path the slower one.
+     */
+    private const DUMMY_PASSWORD_HASH = '$2y$12$lovgOBLnFtWzXSGRZw6rB.qWBfu6rW5sMxWJKwYgERfikI2BWvqIS';
+
+    /**
      * Session timeout in seconds (24 hours).
      */
     private const SESSION_TIMEOUT_SECONDS = 86400;
@@ -110,11 +120,10 @@ class AuthService
         $user = $this->findUserByEmail($email);
 
         // Use timing-safe comparison to prevent user enumeration
-        // Always hash a dummy password even if user not found
-        $dummyHash = '$2y$10$abcdefghijklmnopqrstuv1234567890123456789012345678901234';
+        // Always verify against a dummy hash even if user not found
         $passwordHash = ($user instanceof \CrisperCode\Entity\User && $user->passwordHash !== null)
             ? $user->passwordHash
-            : $dummyHash;
+            : self::DUMMY_PASSWORD_HASH;
 
         // Always verify password (even if user not found) to maintain constant time
         $passwordValid = $this->verifyPassword($password, $passwordHash);
@@ -136,6 +145,11 @@ class AuthService
         // Successful login
         $this->loginAttemptManager->recordAttempt($email, $ipAddress, true);
         $this->loginAttemptManager->clearFailedAttempts($email, $ipAddress);
+
+        // Keep stored hashes at the default cost, so they take as long to verify as the dummy hash
+        if (password_needs_rehash($user->passwordHash, PASSWORD_DEFAULT)) {
+            $this->upgradePasswordHash($user, $password);
+        }
 
         // Derive and store encryption key from password
         $encryptionKey = $this->deriveEncryptionKey($password, $user->id);
@@ -527,6 +541,27 @@ class AuthService
     private function deriveEncryptionKey(string $password, int $userId): string
     {
         return hash_pbkdf2('sha256', $password, (string) $userId, 100000, 32, true);
+    }
+
+    /**
+     * Re-hashes a just-verified password with the current default algorithm and cost.
+     *
+     * Best effort: the credentials were valid, so a failed save must not fail the login.
+     */
+    private function upgradePasswordHash(User $user, string $password): void
+    {
+        $previousHash = $user->passwordHash;
+
+        try {
+            $user->passwordHash = $this->hashPassword($password);
+            $user->save();
+        } catch (\Throwable $e) {
+            $user->passwordHash = $previousHash;
+            $this->logger->warning('Password hash upgrade failed', [
+                'user_id' => $user->id,
+                'error' => $e->getMessage(),
+            ]);
+        }
     }
 
     /**
