@@ -230,7 +230,7 @@ $app->add(RequestResetMiddleware::class);  // runs before Guard
 $app->add(ErrorMiddleware::class);         // outermost
 ```
 
-Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both.
+Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both. The PHPStan rule below reports it added before the guard, or missing; outside the error middleware, only `WorkerStackAssertions` does.
 
 Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions, rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`); otherwise the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
 
@@ -263,6 +263,20 @@ $twig->getEnvironment()->addGlobal('is_admin', false);
 `TwigFactory::create()` does this for `csrf`. Code in the worker loop that empties Twig's globals between requests (by resetting the environment's private `globals` property, say) is no longer needed and can be removed.
 
 In an app without the middleware, that code removes the `csrf` global again, and if the view then renders before `CsrfMiddleware` first runs, Twig will not take it. `CsrfMiddleware` reports that as an error on every request, to its logger or to PHP's error log when it was built without one, and lets the request continue, with forms rendered without their CSRF fields.
+
+### Checking the order with PHPStan
+
+The framework ships a PHPStan rule that reports a `Slim\App` whose `add()` calls put `RequestResetMiddleware` before the guard or leave it out. With `phpstan/extension-installer` it is already enabled; otherwise include it. Either way, analyse the file that holds the `add()` calls:
+
+```neon
+includes:
+    - vendor/crispercode/framework/extension.neon
+parameters:
+    paths:
+        - src/public/index.php
+```
+
+It judges an unbroken run of `add()` calls on one app variable, each naming a class or passing a typed variable, and says nothing about wiring it cannot follow (another statement between the calls, conditions, loops, arguments that run code, calls in a trait). The errors are `crispercode.middlewareOrder.resetAfterGuard` and `.resetMissing`, the latter when the framework's or Slim's error middleware follows the guard in the same run. An app that resets the guard some other way puts `// @phpstan-ignore crispercode.middlewareOrder.resetMissing` on the guard's line, since an `ignoreErrors` entry is reported as unmatched wherever the rule does not fire.
 
 ## Testing an app across requests
 

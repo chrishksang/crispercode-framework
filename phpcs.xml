@@ -15,6 +15,9 @@
     <!-- Exclude test bootstrap (has expected side effects and helper class) -->
     <exclude-pattern>tests/bootstrap.php</exclude-pattern>
 
+    <!-- Deliberately wrong code for the PHPStan rule to analyse -->
+    <exclude-pattern>tests/PHPStan/data/*</exclude-pattern>
+
     <!-- Line length warnings are informational, not errors -->
     <rule ref="Generic.Files.LineLength">
         <severity>0</severity>

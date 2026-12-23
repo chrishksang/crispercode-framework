@@ -6,6 +6,8 @@ parameters:
     paths:
         - src
         - tests
+    excludePaths:
+        - tests/PHPStan/data
     bootstrapFiles:
         - vendor/autoload.php
     treatPhpDocTypesAsCertain: false

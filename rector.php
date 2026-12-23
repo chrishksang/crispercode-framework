@@ -19,4 +19,5 @@ return RectorConfig::configure()
     ])
     ->withSkip([
         __DIR__ . '/vendor',
+        __DIR__ . '/tests/PHPStan/data',
     ]);
