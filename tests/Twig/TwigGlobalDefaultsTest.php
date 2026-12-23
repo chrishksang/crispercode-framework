@@ -8,11 +8,13 @@ use CrisperCode\Testing\MultiRequestHarness;
 use DI\Container;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LogLevel;
+use ReflectionProperty;
 use Slim\App;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
 use Tests\CrisperCode\Fixtures\RecordingLogger;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
+use Twig\Environment;
 
 /**
  * One app instance serving several requests, as under a long-running worker:
@@ -136,6 +138,34 @@ class TwigGlobalDefaultsTest extends TestCase
         self::assertStringContainsString('before RequestResetMiddleware first ran', $failures[0]);
         self::assertStringContainsString('where the view is built', $failures[0]);
         self::assertSame($failures[0], $failures[1]);
+    }
+
+    public function testWorkerLoopThatStillEmptiesTwigsGlobalsDoesNoHarm(): void
+    {
+        // What an app's worker loop may have done before it adopted the middleware, and not yet removed.
+        $app = WorkerModeApp::create();
+        $container = $app->getContainer();
+        self::assertNotNull($container);
+        $harness = new MultiRequestHarness($app, static function () use ($container): void {
+            $globals = new ReflectionProperty(Environment::class, 'globals');
+            $globals->setValue($container->get(Twig::class)->getEnvironment(), []);
+        });
+
+        try {
+            self::assertSame(200, $harness->get('/health')->getStatusCode(), WorkerModeApp::lastError($app));
+            self::assertSame(400, $harness->post('/submit')->getStatusCode(), WorkerModeApp::lastError($app));
+
+            $admin = $harness->get('/admin');
+            self::assertSame(200, $admin->getStatusCode(), WorkerModeApp::lastError($app));
+            self::assertStringContainsString('admin: yes', (string) $admin->getBody());
+
+            $form = $harness->get('/form');
+            self::assertSame(200, $form->getStatusCode(), WorkerModeApp::lastError($app));
+            self::assertStringContainsString('admin: no', (string) $form->getBody());
+            self::assertNotSame('', WorkerModeApp::csrfFields($form)['csrf_value'] ?? '');
+        } finally {
+            $harness->close();
+        }
     }
 
     public function testGlobalsAlsoRegisteredWhereTheViewIsBuiltSurviveAnEarlyRender(): void
