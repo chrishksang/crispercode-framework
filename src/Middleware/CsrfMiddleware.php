@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace CrisperCode\Middleware;
 
 use Psr\Http\Message\ResponseInterface;
@@ -14,6 +16,13 @@ use Slim\Views\Twig;
  *
  * This makes CSRF token keys and values available to all templates for form protection,
  * allowing forms to include the necessary hidden fields for CSRF validation.
+ *
+ * Twig refuses to add a global once it has rendered anything, so `csrf` must
+ * already exist by then: TwigFactory registers it when the view is created and
+ * RequestResetMiddleware at the start of every request. If neither is in use
+ * and something renders before this middleware first runs, Twig's
+ * LogicException is logged and left to propagate, because carrying on would
+ * render every form without its token.
  */
 class CsrfMiddleware
 {
@@ -49,10 +58,13 @@ class CsrfMiddleware
                 'value' => $value
             ]);
         } catch (\LogicException $e) {
-            // In FrankenPHP worker mode, Twig may already be initialized.
-            $this->logger?->debug('CSRF Twig global could not be set (Twig likely already initialized)', [
-                'exception' => $e,
-            ]);
+            $this->logger?->error(
+                'The csrf Twig global could not be set: the view rendered before the global was registered. '
+                . 'Create the view with TwigFactory or add RequestResetMiddleware.',
+                ['exception' => $e]
+            );
+
+            throw $e;
         }
 
         return $handler->handle($request);

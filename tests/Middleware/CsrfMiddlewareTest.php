@@ -7,9 +7,12 @@ use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
+use Psr\Log\LoggerInterface;
 use Slim\Csrf\Guard;
+use Slim\Psr7\Response;
 use Slim\Views\Twig;
 use Twig\Environment;
+use Twig\Loader\ArrayLoader;
 
 class CsrfMiddlewareTest extends TestCase
 {
@@ -91,5 +94,45 @@ class CsrfMiddlewareTest extends TestCase
 
         // Assert
         $this->assertSame($response, $result);
+    }
+
+    public function testFailureToSetTheGlobalIsNotSwallowed(): void
+    {
+        // A view that has rendered without ever being given a csrf global:
+        // Twig refuses to add one now, and forms would silently lose their token.
+        $twig = new Twig(new ArrayLoader(['page.twig' => 'page']));
+        $twig->render(new Response(), 'page.twig');
+
+        $this->guardMock->method('getTokenNameKey')->willReturn('csrf_name');
+        $this->guardMock->method('getTokenValueKey')->willReturn('csrf_value');
+        $request = $this->createMock(ServerRequestInterface::class);
+        $request->method('getAttribute')->willReturn('token');
+        $handler = $this->createMock(RequestHandlerInterface::class);
+        $handler->expects($this->never())->method('handle');
+
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error');
+
+        $middleware = new CsrfMiddleware($twig, $this->guardMock, $logger);
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('Unable to add global "csrf"');
+        $middleware($request, $handler);
+    }
+
+    public function testFailureToSetTheGlobalPropagatesWithoutALogger(): void
+    {
+        $twig = new Twig(new ArrayLoader(['page.twig' => 'page']));
+        $twig->render(new Response(), 'page.twig');
+        $this->guardMock->method('getTokenNameKey')->willReturn('csrf_name');
+        $this->guardMock->method('getTokenValueKey')->willReturn('csrf_value');
+
+        $middleware = new CsrfMiddleware($twig, $this->guardMock);
+
+        $this->expectException(\LogicException::class);
+        $middleware(
+            $this->createMock(ServerRequestInterface::class),
+            $this->createMock(RequestHandlerInterface::class)
+        );
     }
 }

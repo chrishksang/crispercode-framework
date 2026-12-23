@@ -35,8 +35,11 @@ use TestDataFactory;
  * Build it once and drive it with MultiRequestHarness to see how those
  * singletons behave across requests, as under a long-running worker.
  *
+ * Both templates print the app's own `is_admin` Twig global.
+ *
  * Routes:
  * - GET /form renders a form with the CSRF fields.
+ * - GET /admin renders the same form after setting `is_admin` to true.
  * - POST /submit answers "saved" when the guard lets it through.
  * - POST /login creates a user, logs the session in as them and answers their ID.
  * - GET /whoami answers the logged-in user's ID, or "anonymous".
@@ -79,6 +82,8 @@ final class WorkerModeApp
 
                 return $guard;
             }),
+            RequestResetMiddleware::class => \DI\autowire()
+                ->constructorParameter('globalDefaults', ['is_admin' => false]),
         ]);
 
         $app = Bridge::create($container);
@@ -92,6 +97,11 @@ final class WorkerModeApp
 
         $app->get('/form', fn (ResponseInterface $response, Twig $twig): ResponseInterface =>
             $twig->render($response, 'form.twig'));
+        $app->get('/admin', function (ResponseInterface $response, Twig $twig): ResponseInterface {
+            $twig->getEnvironment()->addGlobal('is_admin', true);
+
+            return $twig->render($response, 'form.twig');
+        });
         $app->post('/submit', function (ResponseInterface $response): ResponseInterface {
             $response->getBody()->write('saved');
 

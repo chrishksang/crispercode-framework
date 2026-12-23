@@ -214,9 +214,9 @@ In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can ne
 
 ## Running under a long-running worker
 
-Under FrankenPHP worker mode the container is built once and its singletons outlive the request. Two of them hold on to the request they first saw: `Slim\Csrf\Guard` binds its token storage to `$_SESSION` when it is constructed, and `AuthService` memoises the logged-in user. Without a reset, every visitor a worker serves shares one set of CSRF tokens.
+Under FrankenPHP worker mode the container is built once and its singletons outlive the request. Three of them hold on to the request they first saw: `Slim\Csrf\Guard` binds its token storage to `$_SESSION` when it is constructed, `AuthService` memoises the logged-in user, and the Twig view keeps the globals it was given. Without a reset, every visitor a worker serves shares one set of CSRF tokens, and a page rendered before the app has set its globals again shows the previous request's.
 
-`CrisperCode\Middleware\RequestResetMiddleware` resets both at the start of each request. It has to run before the guard and inside the error middleware; Slim runs the middleware added last first, so add it straight after the guard:
+`CrisperCode\Middleware\RequestResetMiddleware` resets all three at the start of each request. It has to run before the guard and inside the error middleware; Slim runs the middleware added last first, so add it straight after the guard:
 
 ```php
 use CrisperCode\Middleware\CsrfMiddleware;
@@ -232,7 +232,27 @@ $app->add(ErrorMiddleware::class);         // outermost
 
 The order matters and is not checked: added before the guard instead, the middleware runs after the guard has already checked the request, so it has no effect, and nothing reports that. Keep a test in the app that sends requests from more than one session through its real middleware stack; `CrisperCode\Testing\MultiRequestHarness` (below) is made for that.
 
-PHP-DI autowires it from the app's `AuthService` and `Guard` definitions, so it needs no definition of its own; let the container build it rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`): if it is not, the guard throws and the error middleware reports it. Add it outside worker mode too; there it is two cheap calls.
+PHP-DI autowires it from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions; let the container build it rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`): if it is not, the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
+
+### Twig globals
+
+Twig only lets a global be *updated* once it has rendered anything; adding a new one then throws a `LogicException`. Under a worker the first render can be an error page, long before the code that sets a global has run, so every global that is set per request has to exist beforehand. The middleware takes care of that: at the start of every request it sets the `csrf` global (field names from the guard, no token) and each global the app declares to a default, which on the first request also registers them. `CsrfMiddleware` and the app's own code then update them with `addGlobal()` as before.
+
+An app with per-request globals of its own declares their defaults in its container definitions:
+
+```php
+use CrisperCode\Middleware\RequestResetMiddleware;
+
+RequestResetMiddleware::class => \DI\autowire()
+    ->constructorParameter('globalDefaults', [
+        'is_logged_in' => false,
+        'is_admin' => false,
+    ]),
+```
+
+Values can be of any type. Pick defaults that are right for a page rendered before the app's code has run, such as an error page: logged out, not an admin. `csrf` is the framework's and is rejected there. With the defaults declared, `addGlobal()` calls for these globals need no `try`/`catch` for `LogicException`; `CsrfMiddleware` no longer hides that exception either.
+
+`TwigFactory::create()` also registers `csrf` (with the default guard's field names and no token) when it builds the view, so the global exists even in an app that has not added the middleware.
 
 ## Testing an app across requests
 
