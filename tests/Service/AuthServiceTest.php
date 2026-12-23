@@ -9,6 +9,7 @@ use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\LoginAttemptManager;
 use CrisperCode\EntityManager\RememberTokenManager;
 use CrisperCode\Service\AuthService;
+use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
@@ -552,5 +553,205 @@ class AuthServiceTest extends TestCase
         $this->assertTrue($this->authService->attemptRememberMeLogin());
         $this->assertTrue($this->authService->isLoggedIn());
         $this->assertNull($this->authService->getEncryptionKey());
+    }
+
+    public function testUnknownEmailIsVerifiedAgainstValidDefaultCostHash(): void
+    {
+        $this->entityFactoryMock->method('findOneBy')->willReturn(null);
+
+        $hash = $this->captureVerifiedHash();
+
+        $this->assertDummyHashMatchesPasswordDefault($hash);
+    }
+
+    public function testUserWithoutPasswordIsVerifiedAgainstValidDefaultCostHash(): void
+    {
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+        $userMock->passwordHash = null;
+
+        $this->entityFactoryMock->method('findOneBy')->willReturn($userMock);
+
+        $hash = $this->captureVerifiedHash();
+
+        $this->assertDummyHashMatchesPasswordDefault($hash);
+    }
+
+    public function testAttemptLoginUpgradesStoredHashBelowDefaultCost(): void
+    {
+        $password = 'correctpassword';
+        $db = createTestDatabase();
+        seedTestDatabase($db);
+        $user = \TestDataFactory::createUser($db, [
+            'email' => 'legacy@example.com',
+            'password_hash' => password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]),
+        ]);
+
+        $this->entityFactoryMock->method('findOneBy')->willReturn($user);
+
+        $result = $this->authService->attemptLogin('legacy@example.com', $password, '127.0.0.1');
+
+        $this->assertTrue($result['success']);
+
+        $storedHash = $db->queryFirstField('SELECT password_hash FROM users WHERE id = %i', $user->id);
+        $this->assertIsString($storedHash);
+        $this->assertFalse(password_needs_rehash($storedHash, PASSWORD_DEFAULT));
+        $this->assertTrue(password_verify($password, $storedHash));
+        $this->assertSame($storedHash, $user->passwordHash);
+    }
+
+    public function testAttemptLoginDoesNotSaveUserWhenHashIsCurrent(): void
+    {
+        $password = 'correctpassword';
+        $hash = password_hash($password, PASSWORD_DEFAULT);
+
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+        $userMock->passwordHash = $hash;
+        $userMock->expects($this->never())->method('save');
+
+        $this->entityFactoryMock->method('findOneBy')->willReturn($userMock);
+
+        $result = $this->authService->attemptLogin('test@example.com', $password, '127.0.0.1');
+
+        $this->assertTrue($result['success']);
+        $this->assertSame($hash, $userMock->passwordHash);
+    }
+
+    public function testAttemptLoginDoesNotUpgradeHashOnWrongPassword(): void
+    {
+        $hash = password_hash('correctpassword', PASSWORD_BCRYPT, ['cost' => 10]);
+
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+        $userMock->passwordHash = $hash;
+        $userMock->expects($this->never())->method('save');
+
+        $this->entityFactoryMock->method('findOneBy')->willReturn($userMock);
+
+        $result = $this->authService->attemptLogin('test@example.com', 'wrongpassword', '127.0.0.1');
+
+        $this->assertFalse($result['success']);
+        $this->assertSame($hash, $userMock->passwordHash);
+    }
+
+    public function testAttemptLoginStillSucceedsWhenHashUpgradeCannotBeSaved(): void
+    {
+        $password = 'correctpassword';
+
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+        $userMock->passwordHash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
+        $userMock->expects($this->once())
+            ->method('save')
+            ->willThrowException(new \RuntimeException('database unavailable'));
+
+        $this->entityFactoryMock->method('findOneBy')->willReturn($userMock);
+
+        $this->loggerMock->expects($this->once())
+            ->method('warning')
+            ->with('Password hash upgrade failed', $this->anything());
+
+        $result = $this->authService->attemptLogin('test@example.com', $password, '127.0.0.1');
+
+        $this->assertTrue($result['success']);
+        $this->assertTrue($this->authService->isLoggedIn());
+    }
+
+    /**
+     * A failed login must cost the same whether or not the account exists.
+     *
+     * Compares medians, so one slow run on a busy machine does not decide the result. The unfixed
+     * difference was about 4x, well outside the bound.
+     */
+    #[Group('slow')]
+    public function testWrongPasswordTakesSimilarTimeForKnownAndUnknownUsers(): void
+    {
+        $userMock = $this->createMock(User::class);
+        $userMock->id = 42;
+        $userMock->passwordHash = password_hash('correctpassword', PASSWORD_DEFAULT);
+
+        $this->entityFactoryMock->method('findOneBy')->willReturnCallback(
+            static fn(string $class, array $criteria): ?User =>
+                $criteria['email'] === 'known@example.com' ? $userMock : null
+        );
+
+        $known = [];
+        $unknown = [];
+        // Interleaved so load on the machine affects both sides alike.
+        for ($i = 0; $i < 5; $i++) {
+            $known[] = $this->timeFailedLogin('known@example.com');
+            $unknown[] = $this->timeFailedLogin('unknown@example.com');
+        }
+
+        $ratio = $this->median($known) / $this->median($unknown);
+
+        $this->assertGreaterThan(1 / 1.5, $ratio, 'Unknown-user login is slower than known-user login');
+        $this->assertLessThan(1.5, $ratio, 'Unknown-user login is faster than known-user login');
+    }
+
+    /**
+     * Runs a failing login and returns the hash the password was verified against.
+     */
+    private function captureVerifiedHash(): string
+    {
+        $authService = new class (
+            $this->entityFactoryMock,
+            $this->loginAttemptManagerMock,
+            $this->rememberTokenManagerMock,
+            $this->loggerMock
+        ) extends AuthService {
+            /** @var list<string> */
+            public array $verifiedHashes = [];
+
+            public function verifyPassword(string $password, string $hash): bool
+            {
+                $this->verifiedHashes[] = $hash;
+
+                return parent::verifyPassword($password, $hash);
+            }
+        };
+
+        $result = $authService->attemptLogin('nobody@example.com', 'password', '127.0.0.1');
+
+        $this->assertFalse($result['success']);
+        $this->assertCount(1, $authService->verifiedHashes);
+
+        return $authService->verifiedHashes[0];
+    }
+
+    /**
+     * Fails when PHP's default cost moves away from the hard-coded dummy hash, which would make
+     * unknown-user logins measurably faster than real ones again.
+     */
+    private function assertDummyHashMatchesPasswordDefault(string $hash): void
+    {
+        $this->assertSame(60, strlen($hash));
+        $this->assertSame('bcrypt', password_get_info($hash)['algoName']);
+        $this->assertFalse(
+            password_needs_rehash($hash, PASSWORD_DEFAULT),
+            'The dummy hash no longer matches PASSWORD_DEFAULT; regenerate it at the new default cost.'
+        );
+    }
+
+    private function timeFailedLogin(string $email): float
+    {
+        $start = hrtime(true);
+        $result = $this->authService->attemptLogin($email, 'wrongpassword', '127.0.0.1');
+        $elapsed = (float) (hrtime(true) - $start);
+
+        $this->assertFalse($result['success']);
+
+        return $elapsed;
+    }
+
+    /**
+     * @param non-empty-list<float> $values
+     */
+    private function median(array $values): float
+    {
+        sort($values);
+
+        return $values[intdiv(count($values), 2)];
     }
 }
