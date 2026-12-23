@@ -16,7 +16,7 @@ use Throwable;
 /**
  * Checks that an app's real middleware stack keeps CSRF tokens and forms
  * right when one app instance serves many sessions, as under a long-running
- * worker. A failed check throws WorkerStackAssertionFailed, saying what was
+ * worker, and that RequestResetMiddleware is where it has to be. A failed check throws WorkerStackAssertionFailed, saying what was
  * sent, what came back and what is probably mis-wired.
  *
  * It does not depend on PHPUnit, so a test whose only content is a check
@@ -47,6 +47,13 @@ final class WorkerStackAssertions
     private const string NO_GUARD = 'Slim\\Csrf\\Guard could not be taken from the app\'s container after a request.'
         . ' The app must have a container that defines Guard::class, and the guard must be in its middleware stack.';
 
+    private const string ERROR_LAST = ' $app->add(ErrorMiddleware::class) must come last, after'
+        . ' $app->add(RequestResetMiddleware::class). An error middleware of the app\'s own that rethrows in'
+        . ' development has the same effect: build the app for another environment in the factory.' . self::SEE;
+
+    private const string DEVELOPMENT = 'The app is built for the development environment, where the framework\'s'
+        . ' ErrorMiddleware rethrows what it catches: build it for another environment in the factory.';
+
     private const string FAILURE_PAGE_FIRST = 'forms work after a failure page is rendered first';
 
     private readonly Closure $isCsrfRejection;
@@ -60,6 +67,9 @@ final class WorkerStackAssertions
     private string $check = '';
 
     private string $sent = '';
+
+    /** While set, a request's session is closed again before the app handles it. */
+    private bool $closeSessionFirst = false;
 
     /**
      * @param Closure(): App<covariant ContainerInterface|null> $appFactory Builds the app as production
@@ -95,6 +105,8 @@ final class WorkerStackAssertions
         $this->assertFormsWorkAfterFailurePageFirst();
         $this->assertTokensAreBoundToTheirSession();
         $this->assertFailurePageDoesNotLeakTokens();
+        // Last: it passes on any error response, which says most once the others have shown the stack works.
+        $this->assertResetRunsInsideErrorMiddleware();
     }
 
     /**
@@ -189,6 +201,42 @@ final class WorkerStackAssertions
     }
 
     /**
+     * A request that arrives with no session open gets the app's error response: RequestResetMiddleware ran
+     * before the guard and failed inside the error middleware. Needs an app that is not built for development.
+     *
+     * @throws WorkerStackAssertionFailed
+     */
+    public function assertResetRunsInsideErrorMiddleware(): void
+    {
+        $this->check('the reset runs inside the error middleware', function (): void {
+            // The guard is built during the first request, and needs a session then wherever the reset is.
+            $this->token($this->send('GET', $this->formUri, 'in a new session'));
+
+            $this->closeSessionFirst = true;
+            try {
+                $response = $this->dispatch('GET', $this->formUri, 'with its session closed before the app runs');
+            } catch (Throwable $e) {
+                throw $this->escaped(
+                    $e,
+                    'Binding the guard to a session that is not open has to fail, and nothing turned that into an'
+                    . ' error response: RequestResetMiddleware is outside the error middleware.' . self::ERROR_LAST
+                );
+            } finally {
+                $this->closeSessionFirst = false;
+            }
+
+            if ($response->getStatusCode() < 500) {
+                throw $this->failure(
+                    $response,
+                    "the app's error response (HTTP 5xx), as no session was open",
+                    'Nothing tried to bind the guard to the session of this request, so it would have used the'
+                    . ' tokens of the request before.' . self::ADD_RESET
+                );
+            }
+        });
+    }
+
+    /**
      * Runs one sequence of requests on an app that has served nothing yet.
      *
      * @param Closure(): void $sequence
@@ -208,13 +256,15 @@ final class WorkerStackAssertions
             ), 0, $e);
         }
 
-        $beforeRequest = $this->beforeRequest;
-        $this->harness = new MultiRequestHarness(
-            $app,
-            $beforeRequest instanceof Closure
-                ? static fn (ServerRequestInterface $request) => $beforeRequest($app, $request)
-                : null
-        );
+        $this->harness = new MultiRequestHarness($app, function (ServerRequestInterface $request) use ($app): void {
+            if ($this->beforeRequest instanceof Closure) {
+                ($this->beforeRequest)($app, $request);
+            }
+            // After the caller's hook, which may itself need the session.
+            if ($this->closeSessionFirst) {
+                session_write_close();
+            }
+        });
         $this->check = $name;
 
         try {
@@ -234,28 +284,44 @@ final class WorkerStackAssertions
         ?string $sessionId = null,
         array $form = [],
     ): ResponseInterface {
+        try {
+            return $this->dispatch($method, $uri, $how, $sessionId, $form);
+        } catch (Throwable $e) {
+            throw $this->escaped(
+                $e,
+                'If the app threw it, the error middleware is not the outermost one.' . self::ERROR_LAST
+            );
+        }
+    }
+
+    /**
+     * As send(), but what the app throws is not caught.
+     *
+     * @param array<string, string> $form
+     */
+    private function dispatch(
+        string $method,
+        string $uri,
+        string $how,
+        ?string $sessionId = null,
+        array $form = [],
+    ): ResponseInterface {
         $this->sent = sprintf('Worker stack check "%s" failed: %s %s %s', $this->check, $method, $uri, $how);
 
-        try {
-            return $method === 'GET'
-                ? $this->harness->get($uri, $sessionId, $this->headers)
-                : $this->harness->post($uri, $form, $sessionId, $this->headers);
-        } catch (Throwable $e) {
-            throw new WorkerStackAssertionFailed(sprintf(
-                '%s threw %s instead of returning a response: %s. %s',
-                $this->sent,
-                $e::class,
-                rtrim($e->getMessage(), '.'),
-                $this->builtForDevelopment()
-                    ? 'The app is built for the development environment, where the framework\'s ErrorMiddleware'
-                    . ' rethrows what it catches: build it for another environment in the factory.'
-                    : 'If the app threw it, the error middleware is not the outermost one:'
-                    . ' $app->add(ErrorMiddleware::class) must come last, after'
-                    . ' $app->add(RequestResetMiddleware::class). An error middleware of the app\'s own that'
-                    . ' rethrows in development has the same effect: build the app for another environment in'
-                    . ' the factory.' . self::SEE
-            ), 0, $e);
-        }
+        return $method === 'GET'
+            ? $this->harness->get($uri, $sessionId, $this->headers)
+            : $this->harness->post($uri, $form, $sessionId, $this->headers);
+    }
+
+    private function escaped(Throwable $e, string $cause): WorkerStackAssertionFailed
+    {
+        return new WorkerStackAssertionFailed(sprintf(
+            '%s threw %s instead of returning a response: %s. %s',
+            $this->sent,
+            $e::class,
+            rtrim($e->getMessage(), '.'),
+            $this->builtForDevelopment() ? self::DEVELOPMENT : $cause
+        ), 0, $e);
     }
 
     private function builtForDevelopment(): bool

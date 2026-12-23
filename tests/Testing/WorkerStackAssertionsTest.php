@@ -33,8 +33,11 @@ class WorkerStackAssertionsTest extends TestCase
         'assertFormsWorkAfterFailurePageFirst',
         'assertTokensAreBoundToTheirSession',
         'assertFailurePageDoesNotLeakTokens',
+        'assertResetRunsInsideErrorMiddleware',
         'assertAll',
     ];
+
+    private const string RESET_CHECK = 'assertResetRunsInsideErrorMiddleware';
 
     private string $errorLog;
     private string $previousErrorLog;
@@ -58,6 +61,16 @@ class WorkerStackAssertionsTest extends TestCase
     public static function checks(): array
     {
         return array_combine(self::CHECKS, array_map(static fn (string $check): array => [$check], self::CHECKS));
+    }
+
+    /**
+     * The checks that submit the form, and so depend on $postUri and $isCsrfRejection.
+     *
+     * @return array<string, array{string}>
+     */
+    public static function checksThatPost(): array
+    {
+        return array_diff_key(self::checks(), [self::RESET_CHECK => null]);
     }
 
     #[DataProvider('checks')]
@@ -84,7 +97,7 @@ class WorkerStackAssertionsTest extends TestCase
         $checks->assertAll();
 
         // One per check, and one more on which the first check looks at the form before any failure page.
-        self::assertSame(4, $built);
+        self::assertSame(5, $built);
     }
 
     public function testTokenAcceptedInAnotherSessionIsReportedWithoutTheResetMiddleware(): void
@@ -284,7 +297,7 @@ class WorkerStackAssertionsTest extends TestCase
         }
     }
 
-    #[DataProvider('checks')]
+    #[DataProvider('checksThatPost')]
     public function testRejectionTheCallerDidNotDescribeIsNotBlamedOnTheWiring(string $check): void
     {
         $message = self::failureOf(self::checksOn(self::guardAnswering(403)), $check);
@@ -319,11 +332,7 @@ class WorkerStackAssertionsTest extends TestCase
     public function testExceptionRethrownInDevelopmentIsReportedAsTheEnvironment(): void
     {
         $checks = self::checksOn(static function (App $app): void {
-            self::container($app)->set(FrameworkConfig::class, new FrameworkConfig(
-                rootPath: __DIR__,
-                environment: 'development',
-                templatesPath: __DIR__ . '/../Fixtures/templates/worker-mode',
-            ));
+            self::development($app);
             // Makes RequestResetMiddleware throw on every request.
             self::container($app)->get(Twig::class)->render(new Response(), 'form.twig');
         });
@@ -337,7 +346,7 @@ class WorkerStackAssertionsTest extends TestCase
         self::assertStringNotContainsString('..', $message);
     }
 
-    #[DataProvider('checks')]
+    #[DataProvider('checksThatPost')]
     public function testPredicateThatMatchesAnAcceptedFormIsReported(string $check): void
     {
         if ($check === 'assertFailurePageDoesNotLeakTokens') {
@@ -427,7 +436,7 @@ class WorkerStackAssertionsTest extends TestCase
         }
     }
 
-    #[DataProvider('checks')]
+    #[DataProvider('checksThatPost')]
     public function testPostUriThatIsNotFoundBeforeTheGuardIsReported(string $check): void
     {
         $checks = self::checksOn(static function (App $app): void {
@@ -478,6 +487,112 @@ class WorkerStackAssertionsTest extends TestCase
         self::assertStringContainsString('Slim\\Csrf\\Guard could not be taken from the app\'s container', $message);
     }
 
+    public function testResetOutsideTheErrorMiddlewareIsReportedOnlyByItsOwnCheck(): void
+    {
+        $checks = self::checksOn(self::resetAddedLast(...), requestReset: false);
+
+        // Nothing throws in these, so they cannot tell.
+        $checks->assertFormsWorkAfterFailurePageFirst();
+        $checks->assertTokensAreBoundToTheirSession();
+        $checks->assertFailurePageDoesNotLeakTokens();
+
+        foreach ([self::RESET_CHECK, 'assertAll'] as $check) {
+            $failure = self::catchFailure($checks, $check);
+            $message = $failure->getMessage();
+
+            self::assertInstanceOf(RuntimeException::class, $failure->getPrevious());
+            self::assertStringContainsString('"the reset runs inside the error middleware"', $message);
+            self::assertStringContainsString('GET /form with its session closed before the app runs', $message);
+            self::assertStringContainsString('threw RuntimeException instead of returning a response', $message);
+            self::assertStringContainsString('Invalid CSRF storage', $message);
+            self::assertStringContainsString('RequestResetMiddleware is outside the error middleware', $message);
+            self::assertStringContainsString('$app->add(ErrorMiddleware::class) must come last', $message);
+            self::assertStringNotContainsString('..', $message);
+        }
+    }
+
+    public function testMissingResetIsReportedByTheRequestThatSucceedsWithoutASession(): void
+    {
+        $message = self::failureOf(self::withoutReset(), self::RESET_CHECK);
+
+        self::assertStringContainsString('GET /form with its session closed before the app runs', $message);
+        self::assertStringContainsString('answered HTTP 200;', $message);
+        self::assertStringContainsString('expected the app\'s error response (HTTP 5xx)', $message);
+        self::assertStringContainsString('Nothing tried to bind the guard to the session', $message);
+        self::assertStringContainsString('$app->add(RequestResetMiddleware::class) straight after', $message);
+    }
+
+    public function testResetCheckSaysItCannotTellInDevelopment(): void
+    {
+        $failure = self::catchFailure(self::checksOn(self::development(...)), self::RESET_CHECK);
+        $message = $failure->getMessage();
+
+        self::assertInstanceOf(RuntimeException::class, $failure->getPrevious());
+        self::assertStringContainsString('development environment', $message);
+        self::assertStringContainsString('build it for another environment in the factory', $message);
+        self::assertStringNotContainsString('outside the error middleware', $message);
+    }
+
+    public function testResetCheckRunsTheWorkerLoopHookWhileTheSessionIsStillOpen(): void
+    {
+        $seen = [];
+        $checks = new WorkerStackAssertions(
+            static fn (): App => WorkerModeApp::create(),
+            '/form',
+            '/submit',
+            beforeRequest: static function (App $app, ServerRequestInterface $request) use (&$seen): void {
+                $seen[] = $request->getMethod() . ' ' . (session_status() === PHP_SESSION_ACTIVE ? 'open' : 'closed');
+            }
+        );
+
+        $checks->assertResetRunsInsideErrorMiddleware();
+
+        self::assertSame(['GET open', 'GET open'], $seen);
+    }
+
+    /**
+     * @return array<string, array{bool, (Closure(App<Container>): void)|null, bool}>
+     */
+    public static function resetPlacements(): array
+    {
+        return [
+            'inside the error middleware' => [true, null, true],
+            'outside the error middleware' => [false, self::resetAddedLast(...), false],
+            'not registered' => [false, null, false],
+        ];
+    }
+
+    /**
+     * @param (Closure(App<Container>): void)|null $change
+     */
+    #[DataProvider('resetPlacements')]
+    public function testResetCheckLeavesGlobalStateAsItFoundIt(bool $requestReset, ?Closure $change, bool $passes): void
+    {
+        $state = self::globalState();
+        $checks = self::checksOn($change, requestReset: $requestReset);
+
+        try {
+            $checks->assertResetRunsInsideErrorMiddleware();
+            $passed = true;
+        } catch (WorkerStackAssertionFailed) {
+            $passed = false;
+        }
+
+        self::assertSame($passes, $passed);
+        self::assertSame($state, self::globalState());
+        $this->expectOutputString('');
+    }
+
+    public function testCheckAfterTheResetCheckGetsItsSessionBack(): void
+    {
+        $this->expectNotToPerformAssertions();
+
+        $checks = self::wired();
+        $checks->assertResetRunsInsideErrorMiddleware();
+        // Fails on its first request if the session were still being closed before the app runs.
+        $checks->assertTokensAreBoundToTheirSession();
+    }
+
     private static function wired(): WorkerStackAssertions
     {
         return new WorkerStackAssertions(static fn (): App => WorkerModeApp::create(), '/form', '/submit');
@@ -525,6 +640,28 @@ class WorkerStackAssertionsTest extends TestCase
     {
         // Not an assertion: some callers expect none to be performed.
         return $app->getContainer() ?? throw new LogicException('The fixture app has no container.');
+    }
+
+    /**
+     * @param App<Container> $app
+     */
+    private static function development(App $app): void
+    {
+        self::container($app)->set(FrameworkConfig::class, new FrameworkConfig(
+            rootPath: __DIR__,
+            environment: 'development',
+            templatesPath: __DIR__ . '/../Fixtures/templates/worker-mode',
+        ));
+    }
+
+    /**
+     * For an app built without the reset middleware: added last, it is outside ErrorMiddleware.
+     *
+     * @param App<Container> $app
+     */
+    private static function resetAddedLast(App $app): void
+    {
+        $app->add(RequestResetMiddleware::class);
     }
 
     /**
