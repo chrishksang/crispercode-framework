@@ -1,0 +1,169 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\CrisperCode\Service;
+
+use CrisperCode\EntityFactory;
+use CrisperCode\EntityManager\LoginAttemptManager;
+use CrisperCode\EntityManager\RememberTokenManager;
+use CrisperCode\Service\AuthService;
+use MeekroDB;
+use PHPUnit\Framework\TestCase;
+use Psr\Log\NullLogger;
+use TestDataFactory;
+
+/**
+ * Login rate limiting through AuthService::attemptLogin, with a real
+ * LoginAttemptManager on SQLite: the lockout depends on what a successful
+ * login clears, which a mocked manager cannot show.
+ */
+class AuthServiceLoginRateLimitTest extends TestCase
+{
+    private const VICTIM = 'victim@example.com';
+    private const ATTACKER = 'attacker@example.com';
+    private const ATTACKER_PASSWORD = 'attacker-password';
+    private const VICTIM_PASSWORD = 'victim-password';
+    private const IP_A = '203.0.113.10';
+    private const IP_B = '198.51.100.20';
+
+    private MeekroDB $db;
+    private AuthService $authService;
+
+    protected function setUp(): void
+    {
+        if (!isSQLiteAvailable()) {
+            $this->markTestSkipped('SQLite PDO extension not available');
+        }
+
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_destroy();
+        }
+
+        $this->db = createTestDatabase();
+        seedTestDatabase($this->db);
+
+        $entityFactory = new EntityFactory($this->db);
+
+        $this->authService = new AuthService(
+            $entityFactory,
+            new LoginAttemptManager($this->db, $entityFactory),
+            new RememberTokenManager($this->db, $entityFactory),
+            new NullLogger()
+        );
+
+        $this->createUser(self::VICTIM, self::VICTIM_PASSWORD);
+        $this->createUser(self::ATTACKER, self::ATTACKER_PASSWORD);
+    }
+
+    protected function tearDown(): void
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_destroy();
+        }
+    }
+
+    public function testOwnSuccessfulLoginsBetweenGuessesDoNotResetTheVictimsLockout(): void
+    {
+        $guessesAccepted = 0;
+        $guessesBlocked = 0;
+
+        for ($round = 0; $round < 3; $round++) {
+            for ($i = 0; $i < 4; $i++) {
+                $result = $this->authService->attemptLogin(self::VICTIM, 'wrong-guess', self::IP_A);
+                $this->assertFalse($result['success']);
+                isset($result['lockoutSeconds']) ? $guessesBlocked++ : $guessesAccepted++;
+            }
+
+            // The attacker's own correct login from the same IP. It may itself be refused once the
+            // IP is locked out; either way it must not buy further guesses.
+            $this->authService->attemptLogin(self::ATTACKER, self::ATTACKER_PASSWORD, self::IP_A);
+            $this->authService->logout();
+        }
+
+        $this->assertSame(5, $guessesAccepted);
+        $this->assertSame(7, $guessesBlocked);
+        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds(self::VICTIM, self::IP_A));
+    }
+
+    public function testSuccessfulLoginForOneEmailLeavesAnotherEmailsFailuresFromTheSameIp(): void
+    {
+        for ($i = 0; $i < 4; $i++) {
+            $this->authService->attemptLogin(self::VICTIM, 'wrong-guess', self::IP_A);
+        }
+
+        $result = $this->authService->attemptLogin(self::ATTACKER, self::ATTACKER_PASSWORD, self::IP_A);
+        $this->assertTrue($result['success']);
+
+        $this->assertSame(4, $this->failureCount(self::VICTIM));
+    }
+
+    public function testMistypingThenSucceedingThenMistypingAgainDoesNotLockTheUser(): void
+    {
+        for ($i = 0; $i < 3; $i++) {
+            $this->authService->attemptLogin(self::VICTIM, 'typo', self::IP_A);
+        }
+        $this->assertTrue(
+            $this->authService->attemptLogin(self::VICTIM, self::VICTIM_PASSWORD, self::IP_A)['success']
+        );
+        $this->authService->logout();
+        for ($i = 0; $i < 3; $i++) {
+            $this->authService->attemptLogin(self::VICTIM, 'typo', self::IP_A);
+        }
+
+        $this->assertSame(0, $this->authService->getLockoutSeconds(self::VICTIM, self::IP_A));
+        $this->assertTrue(
+            $this->authService->attemptLogin(self::VICTIM, self::VICTIM_PASSWORD, self::IP_A)['success']
+        );
+    }
+
+    public function testFailuresForAnUnknownEmailCountLikeThoseForAKnownOne(): void
+    {
+        $unknown = 'nobody@example.com';
+
+        for ($i = 0; $i < 5; $i++) {
+            $result = $this->authService->attemptLogin($unknown, 'wrong-guess', self::IP_A);
+            $this->assertSame('Invalid email or password.', $result['error'] ?? null);
+        }
+
+        $this->assertSame(5, $this->failureCount($unknown));
+
+        $blocked = $this->authService->attemptLogin($unknown, 'wrong-guess', self::IP_A);
+        $this->assertGreaterThan(0, $blocked['lockoutSeconds'] ?? 0);
+        // The response to a blocked attempt is the same whether or not the account exists.
+        $this->assertSame(5, $this->failureCount($unknown));
+    }
+
+    /**
+     * Assumes LoginAttemptManager::EMAIL_SCOPE_MULTIPLIER is above 1. At 1, enough failures to lock
+     * out one IP also lock the email everywhere, and this test is the one to turn around.
+     */
+    public function testLockedOutIpDoesNotLockTheAccountOwnerOutElsewhere(): void
+    {
+        for ($i = 0; $i < 5; $i++) {
+            $this->authService->attemptLogin(self::VICTIM, 'wrong-guess', self::IP_A);
+        }
+
+        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds(self::VICTIM, self::IP_A));
+
+        $result = $this->authService->attemptLogin(self::VICTIM, self::VICTIM_PASSWORD, self::IP_B);
+        $this->assertTrue($result['success']);
+    }
+
+    private function createUser(string $email, string $password): void
+    {
+        TestDataFactory::createUser($this->db, [
+            'email' => $email,
+            // Minimum cost: these tests verify many passwords and are not about hashing strength.
+            'password_hash' => password_hash($password, PASSWORD_BCRYPT, ['cost' => 4]),
+        ]);
+    }
+
+    private function failureCount(string $email): int
+    {
+        return (int) $this->db->queryFirstField(
+            'SELECT COUNT(*) FROM login_attempts WHERE email = %s AND successful = 0',
+            $email
+        );
+    }
+}

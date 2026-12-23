@@ -28,6 +28,15 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     ];
 
     /**
+     * Factor applied to LOCKOUT_THRESHOLDS when counting failures for an email across all IP addresses.
+     *
+     * Above 1, someone guessing from elsewhere needs that many times more failures to lock the
+     * account's owner out everywhere, at the price of allowing a distributed guesser that many times
+     * more attempts. 1 applies the same thresholds as for a single IP.
+     */
+    public const EMAIL_SCOPE_MULTIPLIER = 2;
+
+    /**
      * Records a login attempt.
      *
      * @param string $email The email address attempted.
@@ -49,7 +58,9 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     }
 
     /**
-     * Gets the count of recent failed login attempts.
+     * Gets the count of recent failed login attempts for the email or the IP address, combined.
+     *
+     * Lockouts are no longer decided from this combined count; see getLockoutSecondsRemaining().
      *
      * @param string $email The email address to check.
      * @param string $ipAddress The IP address to check.
@@ -62,9 +73,9 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
         $email = strtolower(trim($email));
 
         return (int) $this->db->queryFirstField(
-            "SELECT COUNT(*) FROM login_attempts 
-             WHERE (email = %s OR ip_address = %s) 
-             AND successful = 0 
+            "SELECT COUNT(*) FROM login_attempts
+             WHERE (email = %s OR ip_address = %s)
+             AND successful = 0
              AND attempted_at > %s",
             $email,
             $ipAddress,
@@ -75,6 +86,11 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     /**
      * Checks if further login attempts should be blocked.
      *
+     * Failures are counted separately for three scopes, and the longest resulting lockout applies:
+     *  - this email from this IP, at LOCKOUT_THRESHOLDS;
+     *  - any email from this IP, at LOCKOUT_THRESHOLDS;
+     *  - this email from any IP, at LOCKOUT_THRESHOLDS x EMAIL_SCOPE_MULTIPLIER.
+     *
      * Returns the number of seconds until the lockout expires, or 0 if not locked out.
      *
      * @param string $email The email address to check.
@@ -84,36 +100,90 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     public function getLockoutSecondsRemaining(string $email, string $ipAddress): int
     {
         $email = strtolower(trim($email));
+        $now = time();
 
-        // Check each threshold from highest to lowest
-        foreach (array_reverse(self::LOCKOUT_THRESHOLDS, true) as $maxAttempts => $lockoutMinutes) {
-            $failedCount = $this->getRecentFailedCount($email, $ipAddress, $lockoutMinutes);
+        // The WHERE fragments are fixed strings; values only ever travel as query parameters.
+        $scopes = [
+            ['email = %s AND ip_address = %s', [$email, $ipAddress], 1],
+            ['ip_address = %s', [$ipAddress], 1],
+            ['email = %s', [$email], self::EMAIL_SCOPE_MULTIPLIER],
+        ];
 
-            if ($failedCount >= $maxAttempts) {
-                // Get the most recent failed attempt
-                $lastAttempt = $this->db->queryFirstField(
-                    "SELECT attempted_at FROM login_attempts 
-                     WHERE (email = %s OR ip_address = %s) 
-                     AND successful = 0 
-                     ORDER BY attempted_at DESC 
-                     LIMIT 1",
-                    $email,
-                    $ipAddress
-                );
+        $remaining = 0;
+        foreach ($scopes as [$where, $params, $multiplier]) {
+            $failureTimes = $this->getRecentFailureTimes($where, $params, $multiplier, $now);
+            $remaining = max($remaining, $this->getLockoutSecondsForFailures($failureTimes, $multiplier, $now));
+        }
 
-                if ($lastAttempt !== null) {
-                    $lastAttemptTime = strtotime($lastAttempt);
-                    $unlockTime = $lastAttemptTime + ($lockoutMinutes * 60);
-                    $remaining = $unlockTime - time();
+        return $remaining;
+    }
 
-                    if ($remaining > 0) {
-                        return $remaining;
-                    }
-                }
+    /**
+     * Loads the times of the most recent failures in one scope, newest first.
+     *
+     * One query serves every threshold: it reaches back as far as the longest lockout and returns no
+     * more rows than the highest threshold needs, however many failures the scope has.
+     *
+     * @param string $where SQL condition selecting the scope. Must be a fixed string, never built from input.
+     * @param list<string> $params Values for the placeholders in $where.
+     * @param int $multiplier Factor applied to the thresholds for this scope.
+     * @param int $now Current Unix time.
+     * @return list<int> Unix times of the failures, newest first.
+     */
+    private function getRecentFailureTimes(string $where, array $params, int $multiplier, int $now): array
+    {
+        $cutoff = date('Y-m-d H:i:s', $now - (max(self::LOCKOUT_THRESHOLDS) * 60));
+        $limit = max(array_keys(self::LOCKOUT_THRESHOLDS)) * $multiplier;
+
+        $rows = $this->db->queryFirstColumn(
+            "SELECT attempted_at FROM login_attempts
+             WHERE {$where}
+             AND successful = 0
+             AND attempted_at > %s
+             ORDER BY attempted_at DESC
+             LIMIT %i",
+            ...[...$params, $cutoff, $limit]
+        );
+
+        $times = [];
+        foreach ($rows as $attemptedAt) {
+            $time = strtotime((string) $attemptedAt);
+            if ($time !== false) {
+                $times[] = $time;
             }
         }
 
-        return 0;
+        return $times;
+    }
+
+    /**
+     * Works out the lockout for one scope from its recent failures.
+     *
+     * A threshold applies when that many failures fall inside its own lockout period; the lockout
+     * then runs for that period from the most recent failure.
+     *
+     * @param list<int> $failureTimes Unix times of the failures, newest first.
+     * @param int $multiplier Factor applied to the thresholds for this scope.
+     * @param int $now Current Unix time.
+     * @return int Seconds remaining in lockout, or 0 if not locked.
+     */
+    private function getLockoutSecondsForFailures(array $failureTimes, int $multiplier, int $now): int
+    {
+        $remaining = 0;
+
+        foreach (self::LOCKOUT_THRESHOLDS as $maxAttempts => $lockoutMinutes) {
+            $needed = $maxAttempts * $multiplier;
+            $lockoutSeconds = $lockoutMinutes * 60;
+
+            // Newest first, so the $needed-th entry being inside the period means at least that many are.
+            if (!isset($failureTimes[$needed - 1]) || $failureTimes[$needed - 1] <= $now - $lockoutSeconds) {
+                continue;
+            }
+
+            $remaining = max($remaining, $failureTimes[0] + $lockoutSeconds - $now);
+        }
+
+        return $remaining;
     }
 
     /**
@@ -164,7 +234,8 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     /**
      * Clears failed attempts after a successful login.
      *
-     * This resets the rate limiting counter for the email/IP combination.
+     * Only failures for this email from this IP are removed. A successful login says nothing about
+     * failures recorded against other emails from the same IP, or against this email from elsewhere.
      *
      * @param string $email The email address.
      * @param string $ipAddress The IP address.
@@ -174,8 +245,8 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
         $email = strtolower(trim($email));
 
         $this->db->query(
-            "DELETE FROM login_attempts 
-             WHERE (email = %s OR ip_address = %s) 
+            "DELETE FROM login_attempts
+             WHERE email = %s AND ip_address = %s
              AND successful = 0",
             $email,
             $ipAddress
