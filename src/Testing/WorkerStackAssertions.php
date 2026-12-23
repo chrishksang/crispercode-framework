@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrisperCode\Testing;
 
 use Closure;
+use CrisperCode\Config\FrameworkConfig;
 use Psr\Container\ContainerInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -33,6 +34,21 @@ final class WorkerStackAssertions
     private const string SHARED_TOKENS = 'Every session shares one set of CSRF tokens: the guard is still bound to'
         . ' the session of the request that constructed it.' . self::ADD_RESET;
 
+    private const string GLOBAL_LOST = 'On an app that had served nothing this page had them, so the difference is'
+        . ' that the first template rendered was the failure page: the csrf Twig global was not registered by then,'
+        . ' and Twig cannot add one afterwards. Either the view is not built with TwigFactory or something, such as'
+        . " the worker loop, empties Twig's globals." . self::ADD_RESET;
+
+    private const string CHECK_FORM_URI = 'Check $formUri: it must be a page that a visitor who is not logged in can'
+        . ' GET, answered with HTTP 200 and a form that has the two CSRF hidden inputs.';
+
+    private const string CHECK_POST_URI = 'Check $postUri: it must be the URL that the form at $formUri is POSTed to.';
+
+    private const string NO_GUARD = 'Slim\\Csrf\\Guard could not be taken from the app\'s container after a request.'
+        . ' The app must have a container that defines Guard::class, and the guard must be in its middleware stack.';
+
+    private const string FAILURE_PAGE_FIRST = 'forms work after a failure page is rendered first';
+
     private readonly Closure $isCsrfRejection;
 
     /** @var App<covariant ContainerInterface|null> The app of the check that is running. */
@@ -47,12 +63,14 @@ final class WorkerStackAssertions
 
     /**
      * @param Closure(): App<covariant ContainerInterface|null> $appFactory Builds the app as production
-     *        does: container, middleware, routes. Called once per check, because a check only means
-     *        something on an app that has served nothing yet. Its container must define `Slim\Csrf\Guard`.
+     *        does: container, middleware, routes, and no session. Called at least once per check, because a
+     *        check only means something on an app that has served nothing yet. Its container must define
+     *        `Slim\Csrf\Guard`.
      * @param string $formUri A page a logged-out visitor can GET that renders a form with the CSRF fields.
      * @param string $postUri Where that form is POSTed to.
      * @param (Closure(ResponseInterface): bool)|null $isCsrfRejection Whether a response is the guard's
-     *        rejection. Default: status 400. Any other response below 500 counts as the form being accepted.
+     *        rejection. Default: status 400. Any other response counts as the form being accepted, unless it
+     *        is a 404, a 405 or a 5xx.
      * @param (Closure(App<covariant ContainerInterface|null>, ServerRequestInterface): void)|null $beforeRequest
      *        What the app's worker loop does per request besides starting and closing the session.
      * @param array<string, string> $headers Sent with every request.
@@ -87,17 +105,17 @@ final class WorkerStackAssertions
      */
     public function assertFormsWorkAfterFailurePageFirst(): void
     {
-        $this->check('forms work after a failure page is rendered first', function (): void {
-            $this->expectRejected($this->send('POST', $this->postUri, 'with no token, as the first request'));
+        // On an app of its own: a form that lacks its fields below can then only be down to what came first.
+        $this->check(self::FAILURE_PAGE_FIRST, function (): void {
+            $this->token($this->send('GET', $this->formUri, 'as the first request'));
+        });
+
+        $this->check(self::FAILURE_PAGE_FIRST, function (): void {
+            $this->expectTokenlessPostRejected('with no token, as the first request');
 
             $visitor = $this->harness->newSessionId();
             $form = $this->send('GET', $this->formUri, 'in a new session, after a rejected POST', $visitor);
-            $token = $this->token(
-                $form,
-                'The first template the app rendered was the failure page, the csrf Twig global was not registered'
-                . ' by then, and Twig cannot add one afterwards. Either the view is not built with TwigFactory or'
-                . " something, such as the worker loop, empties Twig's globals." . self::ADD_RESET
-            );
+            $token = $this->token($form, self::GLOBAL_LOST);
 
             $this->expectAccepted(
                 $this->send('POST', $this->postUri, 'in that session with the token from that form', $visitor, $token)
@@ -116,6 +134,7 @@ final class WorkerStackAssertions
             $first = $this->harness->newSessionId();
             $second = $this->harness->newSessionId();
             $token = $this->token($this->send('GET', $this->formUri, 'in a new session', $first));
+            $this->expectTokenlessPostRejected();
 
             // The rejections come first: a guard that is not in persistent mode spends a token it accepts.
             $this->expectRejected(
@@ -143,6 +162,7 @@ final class WorkerStackAssertions
             $token = $this->token(
                 $this->send('GET', $this->formUri, 'in a new session', $this->harness->newSessionId())
             );
+            $this->expectTokenlessPostRejected();
             $madeUp = array_combine(array_keys($token), ['unknown', 'wrong']);
 
             $page = $this->send(
@@ -153,7 +173,7 @@ final class WorkerStackAssertions
                 $madeUp
             );
 
-            $this->expectRejected($page);
+            $this->expectRejected($page, 'The same URL did reject a form with no token.');
             $body = (string) $page->getBody();
             foreach ($token as $part) {
                 if (str_contains($body, $part)) {
@@ -169,13 +189,25 @@ final class WorkerStackAssertions
     }
 
     /**
-     * Runs one check on an app that has served nothing yet.
+     * Runs one sequence of requests on an app that has served nothing yet.
      *
      * @param Closure(): void $sequence
      */
     private function check(string $name, Closure $sequence): void
     {
-        $app = $this->app = ($this->appFactory)();
+        try {
+            $app = $this->app = ($this->appFactory)();
+        } catch (Throwable $e) {
+            throw new WorkerStackAssertionFailed(sprintf(
+                'Worker stack check "%s" could not start: the app factory threw %s: %s. The factory must build the'
+                . ' app without starting a session and without creating the services that need one, such as'
+                . ' Slim\\Csrf\\Guard and AuthService: the container creates those during a request.',
+                $name,
+                $e::class,
+                rtrim($e->getMessage(), '.')
+            ), 0, $e);
+        }
+
         $beforeRequest = $this->beforeRequest;
         $this->harness = new MultiRequestHarness(
             $app,
@@ -210,31 +242,75 @@ final class WorkerStackAssertions
                 : $this->harness->post($uri, $form, $sessionId, $this->headers);
         } catch (Throwable $e) {
             throw new WorkerStackAssertionFailed(sprintf(
-                '%s threw %s instead of returning a response: %s. If the app threw it, the error middleware is'
-                . ' not the outermost one: $app->add(ErrorMiddleware::class) must come last, after'
-                . ' $app->add(RequestResetMiddleware::class).' . self::SEE,
+                '%s threw %s instead of returning a response: %s. %s',
                 $this->sent,
                 $e::class,
-                $e->getMessage()
+                rtrim($e->getMessage(), '.'),
+                $this->builtForDevelopment()
+                    ? 'The app is built for the development environment, where the framework\'s ErrorMiddleware'
+                    . ' rethrows what it catches: build it for another environment in the factory.'
+                    : 'If the app threw it, the error middleware is not the outermost one:'
+                    . ' $app->add(ErrorMiddleware::class) must come last, after'
+                    . ' $app->add(RequestResetMiddleware::class). An error middleware of the app\'s own that'
+                    . ' rethrows in development has the same effect: build the app for another environment in'
+                    . ' the factory.' . self::SEE
             ), 0, $e);
         }
     }
 
-    private function expectRejected(ResponseInterface $response, ?string $cause = null): void
+    private function builtForDevelopment(): bool
+    {
+        try {
+            $config = $this->app->getContainer()?->get(FrameworkConfig::class);
+        } catch (Throwable) {
+            return false;
+        }
+
+        return $config instanceof FrameworkConfig && $config->isDevelopment();
+    }
+
+    /**
+     * Any guard rejects a form with no token, so this shows whether $isCsrfRejection recognises this app's
+     * rejection. Later failures to reject can then be put down to the wiring.
+     */
+    private function expectTokenlessPostRejected(string $how = 'with no token'): void
+    {
+        $response = $this->send('POST', $this->postUri, $how);
+        if (($this->isCsrfRejection)($response)) {
+            return;
+        }
+
+        $status = $response->getStatusCode();
+        throw $this->failure(
+            $response,
+            'a CSRF rejection, as $isCsrfRejection describes it',
+            in_array($status, [404, 405], true) ? self::CHECK_POST_URI : sprintf(
+                'Any guard rejects a form with no token. If this is how the app answers a rejected form, pass'
+                . ' isCsrfRejection: static fn (ResponseInterface $response): bool => $response->getStatusCode()'
+                . ' === %d (and headers, if the answer depends on them). If it is not, Slim\\Csrf\\Guard is not in'
+                . ' the middleware stack for $postUri.',
+                $status
+            )
+        );
+    }
+
+    private function expectRejected(ResponseInterface $response, string $cause): void
     {
         if (!($this->isCsrfRejection)($response)) {
-            throw $this->failure(
-                $response,
-                'a CSRF rejection',
-                $cause ?? 'Either Slim\\Csrf\\Guard is not in the middleware stack for this URL, or the app answers'
-                . ' a rejected form differently: say how with $isCsrfRejection.'
-            );
+            throw $this->failure($response, 'a CSRF rejection', $cause);
         }
     }
 
     private function expectAccepted(ResponseInterface $response): void
     {
-        if (($this->isCsrfRejection)($response) || $response->getStatusCode() >= 500) {
+        $rejected = ($this->isCsrfRejection)($response);
+        $status = $response->getStatusCode();
+
+        if (!$rejected && in_array($status, [404, 405], true)) {
+            throw $this->failure($response, 'the form to be accepted', self::CHECK_POST_URI);
+        }
+
+        if ($rejected || $status >= 500) {
             throw $this->failure(
                 $response,
                 'the form to be accepted (neither a CSRF rejection nor a 5xx)',
@@ -245,17 +321,22 @@ final class WorkerStackAssertions
     }
 
     /**
+     * @param string|null $causeOfEmptyFields For a page known to print the fields on an app that has served nothing.
+     *
      * @return array<string, string> The CSRF fields of the form in the response.
      */
-    private function token(ResponseInterface $response, ?string $cause = null): array
+    private function token(ResponseInterface $response, ?string $causeOfEmptyFields = null): array
     {
+        if ($response->getStatusCode() !== 200) {
+            throw $this->failure($response, 'the page with the form (HTTP 200)', self::CHECK_FORM_URI);
+        }
+
         $fields = $this->csrfFields((string) $response->getBody());
         if (in_array('', $fields, true)) {
             throw $this->failure(
                 $response,
                 sprintf('a form with non-empty "%s" hidden inputs', implode('" and "', array_keys($fields))),
-                $cause ?? 'Check that $formUri is a page a logged-out visitor can open and that it prints the csrf'
-                . ' hidden inputs.'
+                $causeOfEmptyFields ?? self::CHECK_FORM_URI
             );
         }
 
@@ -264,16 +345,18 @@ final class WorkerStackAssertions
 
     private function failure(ResponseInterface $response, string $expected, string $cause): WorkerStackAssertionFailed
     {
-        if ($response->getStatusCode() >= 500) {
+        $status = $response->getStatusCode();
+        if ($status >= 500) {
             $cause = 'The app failed the request; its log has the exception. If that names a Twig global, a'
                 . ' template was rendered before RequestResetMiddleware first ran: see "Twig globals" in the'
                 . ' framework README.';
         }
 
         return new WorkerStackAssertionFailed(sprintf(
-            '%s answered HTTP %d; expected %s. %s',
+            '%s answered HTTP %d%s; expected %s. %s',
             $this->sent,
-            $response->getStatusCode(),
+            $status,
+            $response->hasHeader('Location') ? ' (Location: ' . $response->getHeaderLine('Location') . ')' : '',
             $expected,
             $cause
         ));
@@ -286,28 +369,21 @@ final class WorkerStackAssertions
      */
     private function csrfFields(string $html): array
     {
-        try {
-            // Only ever called after a request, so this is the guard that request built, not a new one.
-            $guard = $this->app->getContainer()?->get(Guard::class);
-        } catch (Throwable $e) {
-            $guard = $e;
-        }
-        if (!$guard instanceof Guard) {
-            throw new WorkerStackAssertionFailed(
-                'Slim\\Csrf\\Guard could not be taken from the app\'s container after a request. The app must have'
-                . ' a container that defines Guard::class, and the guard must be in its middleware stack.',
-                0,
-                $guard instanceof Throwable ? $guard : null
-            );
-        }
-
+        $guard = $this->guard();
         $fields = [$guard->getTokenNameKey() => '', $guard->getTokenValueKey() => ''];
+
         preg_match_all('/<input\b[^>]*>/i', $html, $inputs);
         foreach ($inputs[0] as $input) {
             $attributes = [];
-            preg_match_all('/\b(name|value)\s*=\s*(["\'])(.*?)\2/is', $input, $matches, PREG_SET_ORDER);
+            // The lookbehind keeps data-name and data-value out; a value may be quoted either way or not at all.
+            preg_match_all(
+                '/(?<![\w-])(name|value)\s*=\s*(?|"([^"]*)"|\'([^\']*)\'|([^\s"\'>]+))/i',
+                $input,
+                $matches,
+                PREG_SET_ORDER
+            );
             foreach ($matches as $match) {
-                $attributes[strtolower($match[1])] = html_entity_decode($match[3], ENT_QUOTES | ENT_HTML5);
+                $attributes[strtolower($match[1])] ??= html_entity_decode($match[2], ENT_QUOTES | ENT_HTML5);
             }
             $name = $attributes['name'] ?? '';
             if (($fields[$name] ?? null) === '') {
@@ -316,5 +392,19 @@ final class WorkerStackAssertions
         }
 
         return $fields;
+    }
+
+    /**
+     * Only called after a request, so this is the guard that request built and not a new one.
+     */
+    private function guard(): Guard
+    {
+        try {
+            $guard = $this->app->getContainer()?->get(Guard::class);
+        } catch (Throwable $e) {
+            throw new WorkerStackAssertionFailed(self::NO_GUARD, 0, $e);
+        }
+
+        return $guard instanceof Guard ? $guard : throw new WorkerStackAssertionFailed(self::NO_GUARD);
     }
 }

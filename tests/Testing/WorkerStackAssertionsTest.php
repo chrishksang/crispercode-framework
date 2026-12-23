@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\Testing;
 
 use Closure;
+use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Middleware\RequestResetMiddleware;
 use CrisperCode\Testing\WorkerStackAssertionFailed;
 use CrisperCode\Testing\WorkerStackAssertions;
@@ -12,10 +13,15 @@ use DI\Container;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Server\RequestHandlerInterface;
 use ReflectionProperty;
+use RuntimeException;
 use Slim\App;
+use Slim\Csrf\Guard;
+use Slim\Factory\AppFactory;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
@@ -62,7 +68,7 @@ class WorkerStackAssertionsTest extends TestCase
         self::wired()->$check();
     }
 
-    public function testEachCheckBuildsItsOwnApp(): void
+    public function testEveryRequestSequenceStartsOnAnAppOfItsOwn(): void
     {
         $built = 0;
         $checks = new WorkerStackAssertions(
@@ -77,7 +83,8 @@ class WorkerStackAssertionsTest extends TestCase
 
         $checks->assertAll();
 
-        self::assertSame(3, $built);
+        // One per check, and one more on which the first check looks at the form before any failure page.
+        self::assertSame(4, $built);
     }
 
     public function testTokenAcceptedInAnotherSessionIsReportedWithoutTheResetMiddleware(): void
@@ -130,6 +137,8 @@ class WorkerStackAssertionsTest extends TestCase
         self::assertStringContainsString('non-empty "csrf_name" and "csrf_value" hidden inputs', $message);
         self::assertStringContainsString('RequestResetMiddleware', $message);
         self::assertStringContainsString("empties Twig's globals", $message);
+        self::assertStringContainsString('On an app that had served nothing this page had them', $message);
+        self::assertStringNotContainsString('$formUri', $message);
     }
 
     public function testAppThatFailsEveryRequestAfterAnEarlyRenderIsReported(): void
@@ -147,9 +156,8 @@ class WorkerStackAssertionsTest extends TestCase
 
         $message = self::failureOf($checks, 'assertFormsWorkAfterFailurePageFirst');
 
-        self::assertStringContainsString('POST /submit with no token, as the first request', $message);
+        self::assertStringContainsString('GET /form as the first request', $message);
         self::assertStringContainsString('answered HTTP 500', $message);
-        self::assertStringContainsString('expected a CSRF rejection', $message);
         self::assertStringContainsString('rendered before RequestResetMiddleware first ran', $message);
         self::assertStringContainsString('"Twig globals"', $message);
     }
@@ -192,8 +200,10 @@ class WorkerStackAssertionsTest extends TestCase
 
         $message = self::failureOf($checks, 'assertFormsWorkAfterFailurePageFirst');
 
-        self::assertStringContainsString('answered HTTP 400', $message);
-        self::assertStringContainsString('$isCsrfRejection', $message);
+        self::assertStringContainsString('POST /submit with no token, as the first request', $message);
+        self::assertStringContainsString('answered HTTP 400;', $message);
+        self::assertStringContainsString('expected a CSRF rejection, as $isCsrfRejection describes it', $message);
+        self::assertStringContainsString('getStatusCode() === 400', $message);
     }
 
     public function testHeadersAndTheWorkerLoopHookReachEveryRequest(): void
@@ -211,7 +221,7 @@ class WorkerStackAssertionsTest extends TestCase
 
         $checks->assertTokensAreBoundToTheirSession();
 
-        self::assertSame(['GET yes', 'POST yes', 'POST yes', 'POST yes'], $seen);
+        self::assertSame(['GET yes', 'POST yes', 'POST yes', 'POST yes', 'POST yes'], $seen);
     }
 
     public function testPageWithoutAFormIsReported(): void
@@ -248,6 +258,226 @@ class WorkerStackAssertionsTest extends TestCase
         $this->expectOutputString('');
     }
 
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function wrongFormUris(): array
+    {
+        return [
+            'not found' => ['/nowhere', 'answered HTTP 404;'],
+            'redirect to a login page' => ['/account', 'answered HTTP 302 (Location: /login);'],
+            'page without a form' => ['/health', 'answered HTTP 200;'],
+        ];
+    }
+
+    #[DataProvider('wrongFormUris')]
+    public function testWrongFormUriIsReportedAsSuchByEveryCheck(string $formUri, string $answer): void
+    {
+        foreach (self::CHECKS as $check) {
+            $message = self::failureOf(self::checksOn(self::extraRoutes(...), $formUri), $check);
+
+            self::assertStringContainsString('GET ' . $formUri, $message, $check);
+            self::assertStringContainsString($answer, $message, $check);
+            self::assertStringContainsString('Check $formUri', $message, $check);
+            self::assertStringNotContainsString('RequestResetMiddleware', $message, $check);
+            self::assertStringNotContainsString('Twig', $message, $check);
+        }
+    }
+
+    #[DataProvider('checks')]
+    public function testRejectionTheCallerDidNotDescribeIsNotBlamedOnTheWiring(string $check): void
+    {
+        $message = self::failureOf(self::checksOn(self::guardAnswering(403)), $check);
+
+        self::assertStringContainsString('POST /submit with no token', $message);
+        self::assertStringContainsString('answered HTTP 403;', $message);
+        self::assertStringContainsString('isCsrfRejection', $message);
+        self::assertStringContainsString('getStatusCode() === 403', $message);
+        self::assertStringNotContainsString('shares one set', $message);
+        self::assertStringNotContainsString('RequestResetMiddleware', $message);
+    }
+
+    public function testRejectionByRedirectIsReportedWithItsLocation(): void
+    {
+        $message = self::failureOf(self::checksOn(self::guardAnswering(302, '/expired')), 'assertAll');
+
+        self::assertStringContainsString('answered HTTP 302 (Location: /expired);', $message);
+        self::assertStringContainsString('isCsrfRejection', $message);
+    }
+
+    #[DataProvider('checks')]
+    public function testEveryCheckPassesOnceTheCallerDescribesTheRejection(string $check): void
+    {
+        $this->expectNotToPerformAssertions();
+
+        self::checksOn(
+            self::guardAnswering(403),
+            isCsrfRejection: static fn (ResponseInterface $response): bool => $response->getStatusCode() === 403
+        )->$check();
+    }
+
+    public function testExceptionRethrownInDevelopmentIsReportedAsTheEnvironment(): void
+    {
+        $checks = self::checksOn(static function (App $app): void {
+            self::container($app)->set(FrameworkConfig::class, new FrameworkConfig(
+                rootPath: __DIR__,
+                environment: 'development',
+                templatesPath: __DIR__ . '/../Fixtures/templates/worker-mode',
+            ));
+            // Makes RequestResetMiddleware throw on every request.
+            self::container($app)->get(Twig::class)->render(new Response(), 'form.twig');
+        });
+
+        $message = self::failureOf($checks, 'assertAll');
+
+        self::assertStringContainsString('threw LogicException', $message);
+        self::assertStringContainsString('development environment', $message);
+        self::assertStringContainsString('ErrorMiddleware rethrows', $message);
+        self::assertStringNotContainsString('must come last', $message);
+        self::assertStringNotContainsString('..', $message);
+    }
+
+    #[DataProvider('checks')]
+    public function testPredicateThatMatchesAnAcceptedFormIsReported(string $check): void
+    {
+        if ($check === 'assertFailurePageDoesNotLeakTokens') {
+            // Sends no form that should be accepted.
+            $this->expectNotToPerformAssertions();
+            self::checksOn(isCsrfRejection: static fn (): bool => true)->$check();
+
+            return;
+        }
+
+        $message = self::failureOf(self::checksOn(isCsrfRejection: static fn (): bool => true), $check);
+
+        self::assertStringContainsString('answered HTTP 200;', $message);
+        self::assertStringContainsString('expected the form to be accepted', $message);
+        self::assertStringContainsString('$isCsrfRejection also matches', $message);
+    }
+
+    public function testPostRouteThatFailsIsNotTakenForAnAcceptedForm(): void
+    {
+        $checks = self::checksOn(self::extraRoutes(...), postUri: '/broken');
+
+        foreach (['assertFormsWorkAfterFailurePageFirst', 'assertTokensAreBoundToTheirSession'] as $check) {
+            $message = self::failureOf($checks, $check);
+
+            self::assertStringContainsString('POST /broken in', $message);
+            self::assertStringContainsString('answered HTTP 500;', $message);
+            self::assertStringContainsString('expected the form to be accepted', $message);
+            self::assertStringContainsString('its log has the exception', $message);
+        }
+    }
+
+    public function testFormWhoseSubmissionIsRejectedAfterAFailurePageIsReported(): void
+    {
+        $message = self::failureOf(
+            self::checksOn(self::extraRoutes(...), '/stale-form'),
+            'assertFormsWorkAfterFailurePageFirst'
+        );
+
+        self::assertStringContainsString('POST /submit in that session with the token from that form', $message);
+        self::assertStringContainsString('answered HTTP 400;', $message);
+        self::assertStringContainsString('expected the form to be accepted', $message);
+    }
+
+    public function testMadeUpTokenThatIsNotRejectedIsReported(): void
+    {
+        // Recognises the rejection of the form with no token, and nothing after it.
+        $calls = 0;
+        $checks = self::checksOn(isCsrfRejection: static function () use (&$calls): bool {
+            return $calls++ === 0;
+        });
+
+        $message = self::failureOf($checks, 'assertFailurePageDoesNotLeakTokens');
+
+        self::assertStringContainsString('POST /submit in a second session with a made-up token', $message);
+        self::assertStringContainsString('expected a CSRF rejection', $message);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unusualForms(): array
+    {
+        return [
+            'data-name and data-value attributes' => ['/data-form'],
+            'unquoted and single-quoted attributes' => ['/bare-form'],
+        ];
+    }
+
+    #[DataProvider('unusualForms')]
+    public function testTokenIsReadFromUnusualMarkup(string $formUri): void
+    {
+        $this->expectNotToPerformAssertions();
+
+        self::checksOn(self::extraRoutes(...), $formUri)->assertAll();
+    }
+
+    public function testWrongPostUriIsReported(): void
+    {
+        $checks = self::checksOn(postUri: '/nowhere');
+
+        foreach (['assertFormsWorkAfterFailurePageFirst', 'assertTokensAreBoundToTheirSession', 'assertAll'] as $check) {
+            $message = self::failureOf($checks, $check);
+
+            self::assertStringContainsString('POST /nowhere in', $message);
+            self::assertStringContainsString('answered HTTP 404;', $message);
+            self::assertStringContainsString('Check $postUri', $message);
+        }
+    }
+
+    #[DataProvider('checks')]
+    public function testPostUriThatIsNotFoundBeforeTheGuardIsReported(string $check): void
+    {
+        $checks = self::checksOn(static function (App $app): void {
+            // Outermost, as a router or a front proxy that knows no such URL would be.
+            $app->add(
+                fn (ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface =>
+                    $request->getUri()->getPath() === '/gone' ? new Response(404) : $handler->handle($request)
+            );
+        }, postUri: '/gone');
+
+        $message = self::failureOf($checks, $check);
+
+        self::assertStringContainsString('POST /gone with no token', $message);
+        self::assertStringContainsString('answered HTTP 404;', $message);
+        self::assertStringContainsString('Check $postUri', $message);
+    }
+
+    public function testFactoryThatThrowsIsReportedWithItsException(): void
+    {
+        $thrown = new RuntimeException('Invalid CSRF storage.');
+        $checks = new WorkerStackAssertions(static fn (): never => throw $thrown, '/form', '/submit');
+
+        foreach (self::CHECKS as $check) {
+            $failure = self::catchFailure($checks, $check);
+
+            self::assertSame($thrown, $failure->getPrevious());
+            self::assertStringContainsString('the app factory threw RuntimeException', $failure->getMessage());
+            self::assertStringContainsString('Invalid CSRF storage. The factory must', $failure->getMessage());
+            self::assertStringContainsString('without starting a session', $failure->getMessage());
+        }
+    }
+
+    public function testAppWithoutAGuardInItsContainerIsReported(): void
+    {
+        $checks = new WorkerStackAssertions(
+            static function (): App {
+                $app = AppFactory::create();
+                $app->get('/form', fn (ServerRequestInterface $request, ResponseInterface $response) => $response);
+
+                return $app;
+            },
+            '/form',
+            '/submit'
+        );
+
+        $message = self::failureOf($checks, 'assertTokensAreBoundToTheirSession');
+
+        self::assertStringContainsString('Slim\\Csrf\\Guard could not be taken from the app\'s container', $message);
+    }
+
     private static function wired(): WorkerStackAssertions
     {
         return new WorkerStackAssertions(static fn (): App => WorkerModeApp::create(), '/form', '/submit');
@@ -260,6 +490,98 @@ class WorkerStackAssertionsTest extends TestCase
             '/form',
             '/submit'
         );
+    }
+
+    /**
+     * @param (Closure(App<Container>): void)|null $change Applied to each fixture app the factory builds.
+     * @param (Closure(ResponseInterface): bool)|null $isCsrfRejection
+     */
+    private static function checksOn(
+        ?Closure $change = null,
+        string $formUri = '/form',
+        string $postUri = '/submit',
+        ?Closure $isCsrfRejection = null,
+        bool $requestReset = true,
+    ): WorkerStackAssertions {
+        return new WorkerStackAssertions(
+            static function () use ($change, $requestReset): App {
+                $app = WorkerModeApp::create($requestReset);
+                if ($change instanceof Closure) {
+                    $change($app);
+                }
+
+                return $app;
+            },
+            $formUri,
+            $postUri,
+            $isCsrfRejection
+        );
+    }
+
+    /**
+     * @param App<Container> $app
+     */
+    private static function container(App $app): Container
+    {
+        // Not an assertion: some callers expect none to be performed.
+        return $app->getContainer() ?? throw new LogicException('The fixture app has no container.');
+    }
+
+    /**
+     * Gives the app a guard whose failure handler answers with this status instead of the fixture's 400 page.
+     *
+     * @return Closure(App<Container>): void
+     */
+    private static function guardAnswering(int $status, ?string $location = null): Closure
+    {
+        return static function (App $app) use ($status, $location): void {
+            self::container($app)->set(Guard::class, \DI\factory(
+                static function (ResponseFactoryInterface $responseFactory) use ($status, $location): Guard {
+                    $guard = new Guard($responseFactory);
+                    $guard->setPersistentTokenMode(true);
+                    $guard->setFailureHandler(static function () use ($responseFactory, $status, $location) {
+                        $response = $responseFactory->createResponse($status);
+
+                        return $location === null ? $response : $response->withHeader('Location', $location);
+                    });
+
+                    return $guard;
+                }
+            ));
+        };
+    }
+
+    /**
+     * @param App<Container> $app
+     */
+    private static function extraRoutes(App $app): void
+    {
+        $app->get('/account', fn (ResponseInterface $response): ResponseInterface =>
+            $response->withStatus(302)->withHeader('Location', '/login'));
+        $app->post('/broken', fn (): never => throw new RuntimeException('The handler failed.'));
+
+        $form = static function (string $markup): Closure {
+            return function (ServerRequestInterface $request, ResponseInterface $response) use ($markup) {
+                $response->getBody()->write(sprintf(
+                    $markup,
+                    $request->getAttribute('csrf_name'),
+                    $request->getAttribute('csrf_value')
+                ));
+
+                return $response;
+            };
+        };
+        // The token of no session at all.
+        $app->get('/stale-form', $form(
+            '<input type="hidden" name="csrf_name" value="unknown"><input type="hidden" name="csrf_value" value="wrong">'
+        ));
+        $app->get('/data-form', $form(
+            '<input type="hidden" data-name="decoy" name="csrf_name" value="%s" data-value="decoy">'
+            . '<input data-value="decoy" value="%s" name="csrf_value" data-name="decoy" type="hidden">'
+        ));
+        $app->get('/bare-form', $form(
+            "<INPUT type=hidden name=csrf_name value=%s><input type='hidden' name='csrf_value' value='%s' />"
+        ));
     }
 
     private static function failureOf(WorkerStackAssertions $checks, string $check): string
