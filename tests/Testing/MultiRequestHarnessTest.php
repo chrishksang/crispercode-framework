@@ -249,6 +249,27 @@ class MultiRequestHarnessTest extends TestCase
         self::assertSame('leaving-visitor', $harness->lastSessionId());
     }
 
+    /**
+     * As PHP does with strict mode on: the destroyed ID is not picked up again.
+     */
+    public function testSessionStartedAfterDestroyGetsANewId(): void
+    {
+        $harness = new MultiRequestHarness($this->app(function (): ResponseInterface {
+            session_destroy();
+            session_start();
+            $_SESSION['fresh'] = true;
+
+            return new Response();
+        }));
+
+        $harness->get('/', 'signed-out');
+        $after = (string) $harness->lastSessionId();
+
+        self::assertNotSame('signed-out', $after);
+        self::assertSame(['fresh' => true], $harness->sessionData($after));
+        self::assertSame([], $harness->sessionData('signed-out'));
+    }
+
     public function testRequestBuiltWithoutServerParamsStillDescribesItselfInServer(): void
     {
         $seen = [];

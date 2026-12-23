@@ -57,7 +57,8 @@ use Slim\Psr7\Request;
  *   chooses work. With strict mode on, as in production, a cookie naming an
  *   unknown ID is replaced by a new one; here it is accepted.
  * - After `session_destroy()`, a `session_start()` in the same request gets a
- *   new ID here, where PHP would read the ID from the cookie again.
+ *   new ID. PHP does the same with strict mode on, as `SessionConfig` sets
+ *   it; with strict mode off PHP would reuse the ID from the cookie.
  * - `$_FILES` is empty. PHP accepts only files it received itself
  *   (`is_uploaded_file()`, `move_uploaded_file()`), so an upload can be
  *   simulated only as PSR-7 uploaded files on a request given to `request()`.
@@ -66,8 +67,9 @@ use Slim\Psr7\Request;
  *   the test process already had there, such as the environment and
  *   `REQUEST_TIME`. There is no `HTTP_COOKIE`; cookies are in `$_COOKIE`.
  *   `$_REQUEST` is `$_GET` overlaid with `$_POST`.
- * - A `session.save_handler` other than `files` is used as configured, and
- *   what it stores is not removed by `close()`.
+ * - A `session.save_handler` other than `files`, or a handler installed
+ *   with `session_set_save_handler()`, is used as it is, and what it stores
+ *   is not removed by `close()`.
  * - Output has to be buffered, as PHPUnit does for a test. PHP refuses to
  *   change session settings once output has been sent, so a request made
  *   after that throws. What the app prints during a request is held until
@@ -77,8 +79,7 @@ use Slim\Psr7\Request;
  * Everything the harness changes (session ini settings, session ID,
  * `$_SESSION`, the other superglobals) is put back when the request returns,
  * including a session that was already open, so it can share a test run with
- * tests that use sessions themselves. A session save handler installed with
- * `session_set_save_handler()` is left in place and used as it is.
+ * tests that use sessions themselves.
  *
  * The app must be resolved lazily, as it is in production: a service that
  * needs an open session when it is constructed (`Slim\Csrf\Guard`,
