@@ -79,6 +79,17 @@ use Slim\Psr7\Factory\ServerRequestFactory;
  * If the app's worker loop does more per request than start and close the
  * session (start a timer, reset a service), pass that as `$beforeRequest`; it
  * runs after `session_start()` and before the app handles the request.
+ *
+ * @phpstan-type GlobalState array{
+ *     ini: array<string, string>,
+ *     sessionId: string,
+ *     sessionActive: bool,
+ *     session: array<array-key, mixed>|null,
+ *     get: array<array-key, mixed>,
+ *     post: array<array-key, mixed>,
+ *     cookie: array<array-key, mixed>,
+ *     server: array<array-key, mixed>
+ * }
  */
 final class MultiRequestHarness
 {
@@ -174,7 +185,6 @@ final class MultiRequestHarness
         }
 
         $state = $this->openSession($sessionId);
-        $this->lastSessionId = $sessionId;
         try {
             $_GET = $request->getQueryParams();
             $parsedBody = $request->getParsedBody();
@@ -194,9 +204,7 @@ final class MultiRequestHarness
             // visitor now holds. It is still known if the app closed the
             // session itself, and empty only once the session was destroyed.
             $currentId = (string) session_id();
-            if ($currentId !== '') {
-                $this->lastSessionId = $currentId;
-            }
+            $this->lastSessionId = $currentId !== '' ? $currentId : $sessionId;
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_write_close();
             }
@@ -240,7 +248,7 @@ final class MultiRequestHarness
 
             return $data;
         } finally {
-            session_abort();
+            // Discards the session unwritten.
             $this->restore($state);
         }
     }
@@ -297,17 +305,7 @@ final class MultiRequestHarness
      * Captures the global state, then starts the given session from the
      * private store.
      *
-     * @return array{
-     *     ini: array<string, string>,
-     *     sessionId: string,
-     *     sessionActive: bool,
-     *     hadSession: bool,
-     *     session: array<array-key, mixed>,
-     *     get: array<array-key, mixed>,
-     *     post: array<array-key, mixed>,
-     *     cookie: array<array-key, mixed>,
-     *     server: array<array-key, mixed>
-     * }
+     * @return GlobalState
      */
     private function openSession(string $sessionId): array
     {
@@ -325,8 +323,7 @@ final class MultiRequestHarness
             'ini' => [],
             'sessionId' => (string) session_id(),
             'sessionActive' => session_status() === PHP_SESSION_ACTIVE,
-            'hadSession' => isset($_SESSION),
-            'session' => $_SESSION ?? [],
+            'session' => $_SESSION ?? null,
             'get' => $_GET,
             'post' => $_POST,
             'cookie' => $_COOKIE,
@@ -368,17 +365,7 @@ final class MultiRequestHarness
     /**
      * Puts back everything openSession() and the request changed.
      *
-     * @param array{
-     *     ini: array<string, string>,
-     *     sessionId: string,
-     *     sessionActive: bool,
-     *     hadSession: bool,
-     *     session: array<array-key, mixed>,
-     *     get: array<array-key, mixed>,
-     *     post: array<array-key, mixed>,
-     *     cookie: array<array-key, mixed>,
-     *     server: array<array-key, mixed>
-     * } $state
+     * @param GlobalState $state
      */
     private function restore(array $state): void
     {
@@ -420,7 +407,7 @@ final class MultiRequestHarness
             unset($_SESSION);
         }
 
-        if ($state['hadSession']) {
+        if ($state['session'] !== null) {
             // Assigned even after reopening the caller's session, so
             // references the caller's code holds into its data stay attached.
             $_SESSION = $state['session'];

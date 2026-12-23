@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\CrisperCode\Testing;
 
+use Closure;
 use CrisperCode\Testing\MultiRequestHarness;
 use InvalidArgumentException;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -134,66 +135,14 @@ class MultiRequestHarnessTest extends TestCase
 
     /**
      * The effect the harness exists to reproduce: something built once that
-     * keeps a reference into $_SESSION is cut off from later sessions.
+     * keeps a reference into $_SESSION is cut off from later sessions, whether
+     * or not the test defined $_SESSION before the harness ran.
      */
-    public function testReferenceTakenInOneRequestIsDetachedFromLaterSessions(): void
+    #[DataProvider('sessionBeforehandProvider')]
+    public function testReferenceTakenInOneRequestIsDetachedFromLaterSessions(bool $definedBeforehand): void
     {
-        $app = new class implements RequestHandlerInterface {
-            /** @var array<int, string>|null */
-            private ?array $bag = null;
-
-            private bool $bound = false;
-
-            public function handle(ServerRequestInterface $request): ResponseInterface
-            {
-                if (!$this->bound) {
-                    $_SESSION['bag'] = [];
-                    $this->bag = &$_SESSION['bag'];
-                    $this->bound = true;
-                }
-                $this->bag[] = $request->getUri()->getPath();
-
-                return new Response();
-            }
-        };
-        $harness = new MultiRequestHarness($app);
-        $alice = $harness->newSessionId();
-        $bob = $harness->newSessionId();
-
-        $harness->get('/one', $alice);
-        $harness->get('/two', $bob);
-        $harness->get('/three', $alice);
-
-        self::assertSame(['bag' => ['/one']], $harness->sessionData($alice));
-        self::assertSame([], $harness->sessionData($bob));
-    }
-
-    /**
-     * The same detachment must hold whether or not the test defined $_SESSION
-     * before the harness ran.
-     */
-    public function testElementReferenceIsDetachedWhenSessionWasUndefinedBeforehand(): void
-    {
-        unset($_SESSION);
-        $app = new class implements RequestHandlerInterface {
-            /** @var array<int, string>|null */
-            private ?array $bag = null;
-
-            private bool $bound = false;
-
-            public function handle(ServerRequestInterface $request): ResponseInterface
-            {
-                if (!$this->bound) {
-                    $_SESSION['bag'] = [];
-                    $this->bag = &$_SESSION['bag'];
-                    $this->bound = true;
-                }
-                $this->bag[] = $request->getUri()->getPath();
-
-                return new Response();
-            }
-        };
-        $harness = new MultiRequestHarness($app);
+        $this->defineSessionBeforehand($definedBeforehand);
+        $harness = new MultiRequestHarness($this->elementReferenceApp());
         $alice = $harness->newSessionId();
         $bob = $harness->newSessionId();
 
@@ -214,11 +163,7 @@ class MultiRequestHarnessTest extends TestCase
     #[DataProvider('sessionBeforehandProvider')]
     public function testReferenceToTheWholeSessionKeepsShowingTheFirstVisitor(bool $definedBeforehand): void
     {
-        if ($definedBeforehand) {
-            $_SESSION = [];
-        } else {
-            unset($_SESSION);
-        }
+        $this->defineSessionBeforehand($definedBeforehand);
         $harness = new MultiRequestHarness($this->wholeSessionReferenceApp());
         $alice = $harness->newSessionId();
         $bob = $harness->newSessionId();
@@ -255,12 +200,15 @@ class MultiRequestHarnessTest extends TestCase
         self::assertSame($fresh, $harness->lastSessionId());
     }
 
-    public function testRegeneratedSessionIdIsReportedWhenTheAppClosesTheSessionItself(): void
+    #[DataProvider('appClosesSessionProvider')]
+    public function testRegeneratedSessionIdIsReported(bool $appClosesSession): void
     {
-        $harness = new MultiRequestHarness($this->app(function (): ResponseInterface {
+        $harness = new MultiRequestHarness($this->app(function () use ($appClosesSession): ResponseInterface {
             $_SESSION['user'] = 7;
             session_regenerate_id(true);
-            session_write_close();
+            if ($appClosesSession) {
+                session_write_close();
+            }
 
             return new Response();
         }));
@@ -271,6 +219,18 @@ class MultiRequestHarnessTest extends TestCase
         self::assertNotNull($after);
         self::assertNotSame('before-login', $after);
         self::assertSame(['user' => 7], $harness->sessionData($after));
+        self::assertSame([], $harness->sessionData('before-login'));
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function appClosesSessionProvider(): array
+    {
+        return [
+            'app leaves the session open' => [false],
+            'app closes the session itself' => [true],
+        ];
     }
 
     public function testDestroyedSessionReportsTheIdOfItsOwnRequest(): void
@@ -323,28 +283,16 @@ class MultiRequestHarnessTest extends TestCase
             echo 'x';
             flush();
 
-            $result = ['handled' => false];
-            $calls = [
-                'request' => fn () => $harness->get('/?a=1', 'visitor'),
-                'read' => fn () => $harness->sessionData('visitor'),
+            $result = [
+                'request' => $attempt(fn () => $harness->get('/?a=1', 'visitor')),
+                'read' => $attempt(fn () => $harness->sessionData('visitor')),
             ];
-            foreach ($calls as $name => $call) {
-                try {
-                    $call();
-                    $result[$name] = null;
-                } catch (Throwable $e) {
-                    $result[$name] = [$e::class, $e->getMessage()];
-                }
-            }
             $result['handled'] = $app->handled;
             $result['unchanged'] = $before === $snapshot();
             PHP);
 
-        foreach (['request', 'read'] as $call) {
-            self::assertIsArray($result[$call]);
-            self::assertSame(RuntimeException::class, $result[$call][0], $result[$call][1]);
-            self::assertMatchesRegularExpression('/output had already started at .+:\d+/', $result[$call][1]);
-        }
+        self::assertRefusedBecauseOutputStarted($result['request']);
+        self::assertRefusedBecauseOutputStarted($result['read']);
         self::assertSame(0, $result['handled']);
         self::assertTrue($result['unchanged']);
     }
@@ -368,12 +316,7 @@ class MultiRequestHarnessTest extends TestCase
 
             $result = [];
             foreach (['first', 'second'] as $name) {
-                try {
-                    $harness->post('/save?a=1', ['title' => 'Hello'], 'visitor');
-                    $result[$name] = null;
-                } catch (Throwable $e) {
-                    $result[$name] = [$e::class, $e->getMessage()];
-                }
+                $result[$name] = $attempt(fn () => $harness->post('/save?a=1', ['title' => 'Hello'], 'visitor'));
                 $result[$name . 'Restored'] = $before === $snapshot();
             }
             $result['handled'] = $app->handled;
@@ -382,9 +325,7 @@ class MultiRequestHarnessTest extends TestCase
         self::assertSame(['LogicException', 'app failure'], $result['first']);
         self::assertTrue($result['firstRestored']);
         // The next request cannot run; it says why instead of failing on a session setting.
-        self::assertIsArray($result['second']);
-        self::assertSame(RuntimeException::class, $result['second'][0], $result['second'][1]);
-        self::assertMatchesRegularExpression('/output had already started at .+:\d+/', $result['second'][1]);
+        self::assertRefusedBecauseOutputStarted($result['second']);
         self::assertTrue($result['secondRestored']);
         self::assertSame(1, $result['handled']);
     }
@@ -407,11 +348,13 @@ class MultiRequestHarnessTest extends TestCase
 
         $harness->post('/save?draft=1', ['title' => 'Hello']);
 
-        self::assertSame(PHP_SESSION_ACTIVE, $seen['status']);
-        self::assertSame(['draft' => '1'], $seen['get']);
-        self::assertSame(['title' => 'Hello'], $seen['post']);
-        self::assertSame('POST', $seen['method']);
-        self::assertSame('/save?draft=1', $seen['uri']);
+        self::assertSame([
+            'status' => PHP_SESSION_ACTIVE,
+            'get' => ['draft' => '1'],
+            'post' => ['title' => 'Hello'],
+            'method' => 'POST',
+            'uri' => '/save?draft=1',
+        ], $seen);
     }
 
     public function testGlobalStateIsRestoredAfterARequest(): void
@@ -484,24 +427,6 @@ class MultiRequestHarnessTest extends TestCase
         self::assertFalse(isset($_SESSION));
     }
 
-    public function testRegeneratedSessionIdIsReported(): void
-    {
-        $harness = new MultiRequestHarness($this->app(function (): ResponseInterface {
-            $_SESSION['user'] = 7;
-            session_regenerate_id(true);
-
-            return new Response();
-        }));
-
-        $harness->get('/', 'before-login');
-        $after = $harness->lastSessionId();
-
-        self::assertNotNull($after);
-        self::assertNotSame('before-login', $after);
-        self::assertSame(['user' => 7], $harness->sessionData($after));
-        self::assertSame([], $harness->sessionData('before-login'));
-    }
-
     public function testBeforeRequestRunsInsideTheSession(): void
     {
         $calls = [];
@@ -558,14 +483,9 @@ class MultiRequestHarnessTest extends TestCase
     {
         // The harness's own directory, as the app sees it during a request.
         $directory = '';
-        $harness = new MultiRequestHarness($this->app(function () use (&$directory): ResponseInterface {
+        $harness = new MultiRequestHarness($this->counterApp(), function () use (&$directory): void {
             $directory = (string) session_save_path();
-            $_SESSION['count'] = ($_SESSION['count'] ?? 0) + 1;
-            $response = new Response();
-            $response->getBody()->write((string) $_SESSION['count']);
-
-            return $response;
-        }));
+        });
 
         $harness->get('/', 'short-lived');
         $first = $directory;
@@ -597,6 +517,32 @@ class MultiRequestHarnessTest extends TestCase
 
             return $response;
         });
+    }
+
+    /**
+     * An app that, on its first request, binds itself to one element of
+     * $_SESSION and from then on records each request's path through it.
+     */
+    private function elementReferenceApp(): RequestHandlerInterface
+    {
+        return new class implements RequestHandlerInterface {
+            /** @var array<int, string>|null */
+            private ?array $bag = null;
+
+            private bool $bound = false;
+
+            public function handle(ServerRequestInterface $request): ResponseInterface
+            {
+                if (!$this->bound) {
+                    $_SESSION['bag'] = [];
+                    $this->bag = &$_SESSION['bag'];
+                    $this->bound = true;
+                }
+                $this->bag[] = $request->getUri()->getPath();
+
+                return new Response();
+            }
+        };
     }
 
     /**
@@ -632,8 +578,9 @@ class MultiRequestHarnessTest extends TestCase
      * Runs code in a separate PHP process, where output is really sent (this
      * test run must print nothing), with every warning turned into an
      * exception. The code gets `$app`, a handler that counts its calls and,
-     * with `printAndFail` set, prints and then throws; it leaves its findings
-     * in `$result`.
+     * with `printAndFail` set, prints and then throws, and `$attempt`, which
+     * runs a call and returns the class and message of what it threw or null;
+     * it leaves its findings in `$result`.
      *
      * @return array<string, mixed>
      */
@@ -644,6 +591,16 @@ class MultiRequestHarnessTest extends TestCase
             set_error_handler(static function (int $level, string $message, string $file, int $line): never {
                 throw new ErrorException($message, 0, $level, $file, $line);
             });
+            // Runs a call and reports what it threw, if anything.
+            $attempt = static function (callable $call): ?array {
+                try {
+                    $call();
+
+                    return null;
+                } catch (Throwable $e) {
+                    return [$e::class, $e->getMessage()];
+                }
+            };
             $app = new class implements Psr\Http\Server\RequestHandlerInterface {
                 public int $handled = 0;
                 public bool $printAndFail = false;
@@ -690,20 +647,13 @@ class MultiRequestHarnessTest extends TestCase
     }
 
     /**
-     * @param callable(ServerRequestInterface): ResponseInterface $handle
+     * @param Closure(ServerRequestInterface): ResponseInterface $handle
      */
-    private function app(callable $handle): RequestHandlerInterface
+    private function app(Closure $handle): RequestHandlerInterface
     {
         return new class ($handle) implements RequestHandlerInterface {
-            /** @var callable(ServerRequestInterface): ResponseInterface */
-            private $handle;
-
-            /**
-             * @param callable(ServerRequestInterface): ResponseInterface $handle
-             */
-            public function __construct(callable $handle)
+            public function __construct(private readonly Closure $handle)
             {
-                $this->handle = $handle;
             }
 
             public function handle(ServerRequestInterface $request): ResponseInterface
@@ -711,6 +661,25 @@ class MultiRequestHarnessTest extends TestCase
                 return ($this->handle)($request);
             }
         };
+    }
+
+    private function defineSessionBeforehand(bool $defined): void
+    {
+        if ($defined) {
+            $_SESSION = [];
+        } else {
+            unset($_SESSION);
+        }
+    }
+
+    /**
+     * @param array{class-string, string}|null $outcome What a call in the child process threw.
+     */
+    private static function assertRefusedBecauseOutputStarted(?array $outcome): void
+    {
+        self::assertNotNull($outcome);
+        self::assertSame(RuntimeException::class, $outcome[0], $outcome[1]);
+        self::assertMatchesRegularExpression('/output had already started at .+:\d+/', $outcome[1]);
     }
 
     /**
