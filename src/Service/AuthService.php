@@ -375,18 +375,26 @@ class AuthService
             ]);
 
             // Don't call logout() as it would log to the user - just clear session
-            $this->clearSessionData();
-
-            // getUser() can run where no ID can be issued (no session, or output already started)
-            if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
-                session_regenerate_id(true);
-            }
+            $this->discardSession();
 
             return null;
         }
 
         $userId = (int) $_SESSION[self::SESSION_USER_ID_KEY];
-        $this->currentUser = $this->entityFactory->findById(User::class, $userId);
+        $user = $this->entityFactory->findById(User::class, $userId);
+
+        if (!$user instanceof User) {
+            // The account is gone; its session must not keep the encryption key or anything else
+            $this->logger->info('Session refers to a user that no longer exists', [
+                'user_id' => $userId,
+            ]);
+
+            $this->discardSession();
+
+            return null;
+        }
+
+        $this->currentUser = $user;
 
         return $this->currentUser;
     }
@@ -533,6 +541,20 @@ class AuthService
             if (!in_array($key, self::SESSION_PRESERVED_KEYS, true)) {
                 unset($_SESSION[$key]);
             }
+        }
+    }
+
+    /**
+     * Clears the session and issues a new session ID where one can be issued.
+     *
+     * Used from getUser(), which can run with no active session or after output has started.
+     */
+    private function discardSession(): void
+    {
+        $this->clearSessionData();
+
+        if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+            session_regenerate_id(true);
         }
     }
 

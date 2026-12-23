@@ -489,6 +489,42 @@ class AuthServiceTest extends TestCase
         $this->assertNotSame($sessionId, session_id());
     }
 
+    public function testSessionForMissingUserIsCleared(): void
+    {
+        $_SESSION['auth_user_id'] = 42;
+        $_SESSION['auth_session_created_at'] = time();
+        $_SESSION['auth_remember_series'] = 'test-series';
+        $_SESSION['auth_encryption_key'] = 'test-encryption-key-123456789012';
+        $_SESSION['intended_url'] = '/somewhere';
+        $_SESSION['csrf'] = ['csrf_name' => 'csrf_value'];
+
+        $this->entityFactoryMock->expects($this->once())
+            ->method('findById')
+            ->with(User::class, 42)
+            ->willReturn(null);
+
+        $this->assertNull($this->authService->getUser());
+
+        $this->assertFalse($this->authService->isLoggedIn());
+        $this->assertNull($this->authService->getEncryptionKey());
+        $this->assertNull($this->authService->getCurrentSessionSeries());
+        $this->assertSame(['csrf' => ['csrf_name' => 'csrf_value']], $_SESSION);
+    }
+
+    public function testSessionForMissingUserRegeneratesSessionId(): void
+    {
+        $_SESSION['auth_user_id'] = 42;
+        $_SESSION['auth_session_created_at'] = time();
+        $sessionId = session_id();
+
+        $this->entityFactoryMock->method('findById')->willReturn(null);
+
+        $this->assertNull($this->authService->getUser());
+
+        $this->assertSame(PHP_SESSION_ACTIVE, session_status());
+        $this->assertNotSame($sessionId, session_id());
+    }
+
     public function testAttemptRememberMeLoginWithoutStoredKeyDropsStaleSessionKey(): void
     {
         $cookieValue = base64_encode('test-series:test-token');
