@@ -18,6 +18,16 @@ final class CookieRecordingAuthService extends AuthService
     /** Thrown in place of sending, as a warnings-to-exceptions handler would once headers are sent. */
     public ?\Throwable $cookieFailure = null;
 
+    /** @var list<string> Hashes passwords were verified against. */
+    public array $verifiedAgainst = [];
+
+    public function verifyPassword(#[\SensitiveParameter] string $password, #[\SensitiveParameter] string $hash): bool
+    {
+        $this->verifiedAgainst[] = $hash;
+
+        return parent::verifyPassword($password, $hash);
+    }
+
     protected function sendRememberCookie(#[\SensitiveParameter] string $value, int $expires): void
     {
         if ($this->cookieFailure instanceof \Throwable) {

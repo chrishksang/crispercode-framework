@@ -49,18 +49,18 @@ class AuthService
     private const SESSION_TIMEOUT_SECONDS = 86400;
 
     /**
-     * The longest an email address can be, in characters. Inside the 255 of the email columns.
+     * The longest an address can be, in characters; the email columns hold 255.
      */
     private const EMAIL_MAX_LENGTH = 254;
 
     /**
-     * Stored in place of a client address the ip_address columns may not hold: one that is neither
-     * an IP address nor a network key. Every such client shares it, and so shares one lockout.
+     * Recorded for any client whose address is neither an IP address nor a network key. They all
+     * share one lockout.
      */
     public const UNKNOWN_IP_ADDRESS = '0.0.0.0';
 
     /**
-     * Length of the ip_address columns. Keep in step with LoginAttempt and RememberToken.
+     * Length of the ip_address columns in LoginAttempt and RememberToken.
      */
     private const IP_ADDRESS_MAX_LENGTH = 45;
 
@@ -568,6 +568,9 @@ class AuthService
     /**
      * Finds a user by email address.
      *
+     * Null does not mean the address is free unless its format was checked first: a malformed one is
+     * not looked up, though the database might match it to an account.
+     *
      * @param string $email The email to search for.
      * @return User|null The user if found.
      */
@@ -599,11 +602,10 @@ class AuthService
     }
 
     /**
-     * Works out which email a login's attempts are counted under, and the account if there is one.
+     * The email a login's attempts are counted under, and the account if there is one.
      *
-     * An account's attempts go under the address it is stored with, which the database may match
-     * to other spellings; otherwise guesses could be spread across those. An email that cannot be
-     * stored is no account's: it is not looked up, and is counted under a stand-in.
+     * The database may match several spellings to one account. Counting under the stored one keeps
+     * guesses from being spread across them.
      *
      * @return array{string, User|null}
      */
@@ -620,8 +622,8 @@ class AuthService
     }
 
     /**
-     * Whether the email columns can hold the value: a utf8mb4 VARCHAR refuses invalid UTF-8 and
-     * anything over its length. Control characters are refused too, as no address has them.
+     * A utf8mb4 VARCHAR refuses invalid UTF-8 and over-long values. Control characters would fit, but
+     * no address has them.
      */
     private static function isStorableEmail(string $email): bool
     {
@@ -631,10 +633,7 @@ class AuthService
     }
 
     /**
-     * The value attempts are recorded under for an email that cannot be stored.
-     *
-     * Derived from the email so that repeats of one value lock out as any email would, while
-     * different values stay apart. Matching an address someone chose would take a hash preimage.
+     * Derived from the email so that repeats of one value lock out, while different values stay apart.
      */
     private static function unstorableEmailStandIn(string $email): string
     {
@@ -642,7 +641,7 @@ class AuthService
     }
 
     /**
-     * Replacing the value is logged, without the value: the lockout it then shares is not obvious.
+     * The warning is there to explain a lockout shared by unrelated clients.
      */
     private function storableIpAddress(string $ipAddress): string
     {
@@ -659,8 +658,8 @@ class AuthService
     }
 
     /**
-     * Accepts an IP address, or one followed by "/" and a prefix length: the form an app counts a
-     * whole network under, such as an IPv6 /64.
+     * A network key is address/prefix length, for an app that counts a whole network, such as an
+     * IPv6 /64, as one client.
      */
     private static function isIpAddressOrNetworkKey(string $value): bool
     {
@@ -676,11 +675,10 @@ class AuthService
             return false;
         }
 
-        if (filter_var($matches[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
-            return (int) $matches[2] <= 32;
-        }
+        [, $address, $prefixLength] = $matches;
 
-        return filter_var($matches[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false && (int) $matches[2] <= 128;
+        return filter_var($address, FILTER_VALIDATE_IP) !== false
+            && (int) $prefixLength <= (str_contains($address, ':') ? 128 : 32);
     }
 
     /**
