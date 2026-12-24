@@ -106,7 +106,7 @@ $config->getBaseUrl(); // "https://example.com"
 
 `FrameworkConfig::fromEnvironment()` reads it from `BASE_URL`. An empty `BASE_URL=` counts as not set.
 
-The value must be an absolute `http://` or `https://` URL: a host, optionally a port, optionally a path prefix made of plain segments (`https://example.com/app`). A query string, a fragment, a username or password, whitespace, a backslash, a `.` or `..` segment, or any other scheme is refused with an `InvalidArgumentException` when the config is built, in every environment. A trailing slash is removed and the scheme and host are lowercased.
+The value must be an absolute `http://` or `https://` URL: a host, optionally a port, optionally a path prefix made of plain segments (`https://example.com/app`). A query string, a fragment, a username or password, whitespace, a backslash, a `.` or `..` segment, or any other scheme is refused with an `InvalidArgumentException` when the config is built, in every environment. A trailing slash is removed and the scheme and host are lowercased. Host labels are ASCII letters, digits and hyphens (an internationalised name goes in as punycode), or the host is an IPv4 or bracketed IPv6 literal; the port is 1 to 65535; path segments are letters, digits and `. _ ~ -`, with no percent-encoding; the whole value is at most 2048 bytes.
 
 A config can be built without a base URL, so an app that sends no links needs none. `getBaseUrl()` then throws a `LogicException`, in development as well as in production, and so does everything that needs the value (`EmailVerificationService::sendVerificationEmail()` and `resendVerificationEmail()`). There is no development default. An app that wants one supplies it itself, for example `BASE_URL=http://localhost:8080` in its development env file. To refuse to start without one, call `getBaseUrl()` in the bootstrap, or check `hasBaseUrl()`.
 
@@ -114,7 +114,7 @@ A config can be built without a base URL, so an app that sends no links needs no
 
 - Set `BASE_URL` (or pass `baseUrl:`) to the public URL of the app in every environment that sends email, development included. A value that is not a plain `http(s)` URL now stops the app when the config is built, so check what each environment has before deploying.
 - `EmailVerificationService::sendVerificationEmail(User $user)` and `resendVerificationEmail(string $email)` no longer take a base URL. Remove the argument, and delete any code that worked the URL out from the request.
-- The `EmailVerificationService` constructor takes `FrameworkConfig` as a new last argument. A container definition that builds the service by hand has to pass it.
+- The `EmailVerificationService` constructor takes `FrameworkConfig` as a new last argument. A container definition that builds the service by hand has to pass it; an app that lets the container autowire the service, with `FrameworkConfig` as a container entry, needs no change.
 - `EmailVerificationTokenManager::formatVerificationUrl()` still takes a base URL as an argument. An app that calls it directly should pass `$config->getBaseUrl()`.
 
 ## Diagnostics

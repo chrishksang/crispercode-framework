@@ -61,6 +61,11 @@ class FrameworkConfig
 
     private ?string $baseUrl;
 
+    private const BASE_URL_MAX_BYTES = 2048;
+
+    // DNS limits: 253 characters for a name, 63 for each label.
+    private const HOST_MAX_LENGTH = 253;
+
     /**
      * @param string|null $baseUrl Public URL the app is served from, e.g. https://example.com or
      *                             https://example.com/app. Null means none is configured.
@@ -135,6 +140,8 @@ class FrameworkConfig
         string $appName = 'Application',
         ?string $vendorPath = null
     ): self {
+        $baseUrl = self::getEnv('BASE_URL');
+
         return new self(
             rootPath: $rootPath,
             environment: self::getEnv('ENVIRONMENT') ?? 'production',
@@ -151,7 +158,7 @@ class FrameworkConfig
             dbDsn: self::getEnv('DB_DSN'),
             systemMasterKey: self::getEnv('SYSTEM_MASTER_KEY'),
             // An env file that ships `BASE_URL=` means the same as one without the line.
-            baseUrl: self::getEnv('BASE_URL') === '' ? null : self::getEnv('BASE_URL'),
+            baseUrl: $baseUrl === '' ? null : $baseUrl,
         );
     }
 
@@ -307,8 +314,12 @@ class FrameworkConfig
             throw $invalid('cannot be an empty string');
         }
 
+        if (strlen($baseUrl) > self::BASE_URL_MAX_BYTES) {
+            throw $invalid('cannot be longer than ' . self::BASE_URL_MAX_BYTES . ' bytes');
+        }
+
         // parse_url() tolerates these, and browsers read a backslash as a slash.
-        if (preg_match('/[\s\x00-\x1f\x7f\\\\]/', $baseUrl) === 1) {
+        if (preg_match('/[\s\x00-\x1f\x7f\\\\]/', $baseUrl) !== 0) {
             throw $invalid('cannot contain whitespace, control characters or backslashes');
         }
 
@@ -316,12 +327,12 @@ class FrameworkConfig
             throw $invalid('cannot have a query string or a fragment');
         }
 
-        if (preg_match('#^https?://#i', $baseUrl) !== 1) {
+        if (preg_match('#\Ahttps?://#i', $baseUrl) !== 1) {
             throw $invalid('must start with http:// or https://');
         }
 
         $parts = parse_url($baseUrl);
-        if ($parts === false) {
+        if ($parts === false || !isset($parts['scheme'], $parts['host'])) {
             throw $invalid('could not be parsed');
         }
 
@@ -329,26 +340,36 @@ class FrameworkConfig
             throw $invalid('cannot contain a username or password');
         }
 
-        $host = strtolower($parts['host'] ?? '');
+        $host = strtolower($parts['host']);
         if (!self::isValidHost($host)) {
             throw $invalid('must have a valid host');
         }
 
-        // parse_url() accepts "https://example.com:" and reports no port for it.
-        $authority = substr($baseUrl, strlen($parts['scheme'] ?? '') + 3);
+        // The port is read from the value itself: parse_url() drops an empty one and rewrites "080" as 80.
+        $authority = substr($baseUrl, strlen($parts['scheme']) + 3);
         $authority = substr($authority, 0, strcspn($authority, '/'));
-        if (str_ends_with($authority, ':')) {
-            throw $invalid('has an empty port');
+        if (!str_starts_with($authority, $parts['host'])) {
+            throw $invalid('could not be parsed');
+        }
+
+        $port = substr($authority, strlen($parts['host']));
+        if ($port !== '') {
+            if (preg_match('/\A:\d{1,5}\z/', $port) !== 1) {
+                throw $invalid('has a port that is not a number of up to five digits');
+            }
+
+            $number = (int) substr($port, 1);
+            if ($number < 1 || $number > 65535) {
+                throw $invalid('has a port outside 1 to 65535');
+            }
         }
 
         $path = rtrim($parts['path'] ?? '', '/');
-        if ($path !== '' && preg_match('#^(?:/(?!\.{1,2}(?:/|$))[A-Za-z0-9._~-]+)+$#', $path) !== 1) {
+        if ($path !== '' && preg_match('#\A(?:/(?!\.{1,2}(?:/|\z))[A-Za-z0-9._~-]+)+\z#', $path) !== 1) {
             throw $invalid('has a path that is not a plain prefix such as /app');
         }
 
-        return strtolower($parts['scheme'] ?? '') . '://' . $host
-            . (isset($parts['port']) ? ':' . $parts['port'] : '')
-            . $path;
+        return strtolower($parts['scheme']) . '://' . $host . $port . $path;
     }
 
     private static function isValidHost(string $host): bool
@@ -358,6 +379,16 @@ class FrameworkConfig
                 && filter_var(substr($host, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
         }
 
-        return preg_match('/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/', $host) === 1;
+        if (strlen($host) > self::HOST_MAX_LENGTH) {
+            return false;
+        }
+
+        foreach (explode('.', $host) as $label) {
+            if (preg_match('/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/', $label) !== 1) {
+                return false;
+            }
+        }
+
+        return true;
     }
 }

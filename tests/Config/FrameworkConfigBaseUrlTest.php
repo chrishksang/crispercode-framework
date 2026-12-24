@@ -46,6 +46,19 @@ class FrameworkConfigBaseUrlTest extends TestCase
     }
 
     /**
+     * A valid host of exactly the given length, made of labels no longer than 63 characters.
+     */
+    private static function hostOfLength(int $length): string
+    {
+        $host = '';
+        while (strlen($host) + 64 < $length) {
+            $host .= str_repeat('a', 63) . '.';
+        }
+
+        return $host . str_repeat('b', $length - strlen($host));
+    }
+
+    /**
      * @return array<string, array{string, string}>
      */
     public static function acceptedBaseUrls(): array
@@ -65,6 +78,24 @@ class FrameworkConfigBaseUrlTest extends TestCase
             'single label host' => ['http://app:8080', 'http://app:8080'],
             'ipv4 host' => ['http://127.0.0.1:8182', 'http://127.0.0.1:8182'],
             'ipv6 host' => ['http://[::1]:8182', 'http://[::1]:8182'],
+            'port with a leading zero is kept as written' => ['https://example.com:080', 'https://example.com:080'],
+            'lowest port' => ['https://example.com:1', 'https://example.com:1'],
+            'highest port' => ['https://example.com:65535/', 'https://example.com:65535'],
+            'ipv6 host without a port' => ['http://[::1]/app/', 'http://[::1]/app'],
+            'numeric-looking host' => ['https://127.1', 'https://127.1'],
+            'punycode host' => ['https://xn--bcher-kva.example', 'https://xn--bcher-kva.example'],
+            'label of 63 characters' => [
+                'https://' . str_repeat('a', 63) . '.example',
+                'https://' . str_repeat('a', 63) . '.example',
+            ],
+            'host of 253 characters' => [
+                'https://' . self::hostOfLength(253),
+                'https://' . self::hostOfLength(253),
+            ],
+            'value of 2048 bytes' => [
+                'https://example.com/' . str_repeat('a', 2028),
+                'https://example.com/' . str_repeat('a', 2028),
+            ],
         ];
     }
 
@@ -125,6 +156,39 @@ class FrameworkConfigBaseUrlTest extends TestCase
             'unbracketed ipv6' => ['http://::1'],
             'host starting with a dot' => ['https://.example.com'],
             'host with empty label' => ['https://example..com'],
+            'bracketed hostname' => ['https://[evil.example]'],
+            'bracketed ipv4' => ['https://[1.2.3.4]'],
+            'unclosed bracket' => ['https://[::1'],
+            'percent-encoded slash in path' => ['https://example.com/a%2fb'],
+            'percent-encoded dot segment' => ['https://example.com/%2e%2e'],
+            'underscore in host' => ['https://my_host'],
+            'trailing dot on host' => ['https://example.com.'],
+            'space before port' => ['https://example.com: 80'],
+            'tab in host' => ["https://exa\tmple.com"],
+            'backslash in path' => ['https://example.com/a\\b'],
+            // parse_url() turns a control character into "_", which the path rule would then accept.
+            'control character in path' => ["https://example.com/a\x01b"],
+            'newline in path' => ["https://example.com/a\nb"],
+            'tab in path' => ["https://example.com/a\tb"],
+            'delete character in path' => ["https://example.com/a\x7fb"],
+            'null byte in path' => ["https://example.com/a\0b"],
+            'port zero' => ['https://example.com:0'],
+            'port of zeros' => ['https://example.com:00000'],
+            'port above 65535' => ['https://example.com:65536'],
+            'port of six digits' => ['https://example.com:000080'],
+            'signed port' => ['https://example.com:+80'],
+            'negative port' => ['https://example.com:-80'],
+            'port with trailing dot' => ['https://example.com:8080.'],
+            'port with a letter' => ['https://example.com:80a'],
+            'two ports' => ['https://example.com:80:80'],
+            'empty port on ipv6 host' => ['http://[::1]:'],
+            'text after ipv6 bracket' => ['http://[::1]evil.example'],
+            'label of 64 characters' => ['https://' . str_repeat('a', 64) . '.example'],
+            'host of 254 characters' => ['https://' . self::hostOfLength(254)],
+            'value of 2049 bytes' => ['https://example.com/' . str_repeat('a', 2029)],
+            'trailing newline' => ["https://example.com\n"],
+            'label ending with a hyphen' => ['https://example-.com'],
+            'label starting with a hyphen' => ['https://-example.com'],
         ];
     }
 
