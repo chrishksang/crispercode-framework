@@ -234,6 +234,78 @@ class ContentSecurityPolicyMiddlewareTest extends TestCase
         self::assertStringStartsWith("default-src 'self';", $response->getHeaderLine(self::REPORT_ONLY));
     }
 
+    public function testRequestHandledInsideAnotherLeavesTheOuterRequestItsNonce(): void
+    {
+        $middleware = new ContentSecurityPolicyMiddleware($this->twig);
+        $inner = null;
+
+        $outer = $this->send($middleware, function () use ($middleware, &$inner): ResponseInterface {
+            $inner = $this->send(
+                $middleware,
+                fn (): ResponseInterface => $this->twig->render(new Response(), 'page.twig')
+            );
+
+            return $this->twig->render(new Response(), 'page.twig');
+        });
+
+        self::assertInstanceOf(ResponseInterface::class, $inner);
+        self::assertSame('<script nonce="' . $this->nonce($inner) . '"></script>', (string) $inner->getBody());
+        self::assertSame('<script nonce="' . $this->nonce($outer) . '"></script>', (string) $outer->getBody());
+        self::assertNotSame($this->nonce($inner), $this->nonce($outer));
+        self::assertSame('', $this->twig->getEnvironment()->getGlobals()['csp_nonce'] ?? null);
+    }
+
+    public function testNotModifiedResponseGetsNoPolicy(): void
+    {
+        // A browser may update a stored response's headers from it, pairing the stored body with a new nonce.
+        foreach ([false, true] as $reportOnly) {
+            $response = $this->send(
+                new ContentSecurityPolicyMiddleware($this->twig, reportOnly: $reportOnly),
+                static fn (): ResponseInterface => new Response(304)
+            );
+
+            self::assertFalse($response->hasHeader(self::ENFORCE));
+            self::assertFalse($response->hasHeader(self::REPORT_ONLY));
+        }
+    }
+
+    public function testEmptyHeaderOnTheResponseDoesNotSuppressThePolicy(): void
+    {
+        foreach ([self::ENFORCE => false, self::REPORT_ONLY => true] as $header => $reportOnly) {
+            foreach (['', '  ', "\t"] as $empty) {
+                $response = $this->send(
+                    new ContentSecurityPolicyMiddleware($this->twig, reportOnly: $reportOnly),
+                    static fn (): ResponseInterface => (new Response())->withHeader($header, $empty)
+                );
+
+                self::assertCount(1, $response->getHeader($header));
+                self::assertStringStartsWith("default-src 'self'; script-src 'self' 'nonce-", $response->getHeaderLine($header));
+            }
+        }
+    }
+
+    public function testScriptSrcNoneIsSentAsWritten(): void
+    {
+        $policy = ContentSecurityPolicy::defaults()->with('script-src', "'NONE'")->with('script-src-elem', "'none'");
+
+        $header = $this->send(new ContentSecurityPolicyMiddleware($this->twig, $policy))->getHeaderLine(self::ENFORCE);
+
+        self::assertStringContainsString("script-src 'NONE';", $header);
+        self::assertStringEndsWith("; script-src-elem 'none'", $header);
+        self::assertStringNotContainsString('nonce-', $header);
+    }
+
+    public function testStyleSrcNoneIsSentAsWrittenWhenStylesGetTheNonce(): void
+    {
+        $policy = ContentSecurityPolicy::defaults()->with('style-src', "'none'");
+
+        $header = $this->send(new ContentSecurityPolicyMiddleware($this->twig, $policy, nonceStyles: true))
+            ->getHeaderLine(self::ENFORCE);
+
+        self::assertStringContainsString("style-src 'none';", $header);
+        self::assertSame(1, substr_count($header, 'nonce-'));
+    }
+
     public function testViewThatRenderedBeforeTheGlobalWasRegisteredIsReported(): void
     {
         $this->twig->fetch('page.twig');

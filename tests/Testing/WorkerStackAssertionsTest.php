@@ -195,7 +195,7 @@ class WorkerStackAssertionsTest extends TestCase
             self::assertInstanceOf(LogicException::class, $failure->getPrevious());
             self::assertStringContainsString('threw LogicException', $message);
             self::assertStringContainsString('instead of returning a response', $message);
-            self::assertStringContainsString('$app->add(ErrorMiddleware::class) must come last', $message);
+            self::assertStringContainsString('only ContentSecurityPolicyMiddleware may be added after it', $message);
         }
     }
 
@@ -340,7 +340,7 @@ class WorkerStackAssertionsTest extends TestCase
         self::assertStringContainsString('threw LogicException', $message);
         self::assertStringContainsString('development environment', $message);
         self::assertStringContainsString('ErrorMiddleware rethrows', $message);
-        self::assertStringNotContainsString('must come last', $message);
+        self::assertStringNotContainsString('may be added after it', $message);
         self::assertStringNotContainsString('..', $message);
     }
 
@@ -504,7 +504,7 @@ class WorkerStackAssertionsTest extends TestCase
             self::assertStringContainsString('threw RuntimeException instead of returning a response', $message);
             self::assertStringContainsString('Invalid CSRF storage', $message);
             self::assertStringContainsString('RequestResetMiddleware is outside the error middleware', $message);
-            self::assertStringContainsString('$app->add(ErrorMiddleware::class) must come last', $message);
+            self::assertStringContainsString('only ContentSecurityPolicyMiddleware may be added after it', $message);
             self::assertStringNotContainsString('..', $message);
         }
     }

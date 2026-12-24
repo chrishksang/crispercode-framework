@@ -97,6 +97,8 @@ class MiddlewareOrderRuleTest extends RuleTestCase
     {
         $this->analyse([__DIR__ . '/data/policy-outside-error-middleware.php'], [
             $this->resetMissing(26),
+            $this->resetMissing(34),
+            $this->resetMissing(42),
         ]);
     }
 

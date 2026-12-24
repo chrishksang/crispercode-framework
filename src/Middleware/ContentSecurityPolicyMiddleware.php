@@ -21,12 +21,14 @@ use Slim\Views\Twig;
  * It has to be the outermost middleware, added after the error middleware, so
  * that the pages the error middleware renders carry the header and a nonce
  * that matches it. The Twig global holds the nonce only while the request is
- * inside this middleware and is empty otherwise, so nothing rendered outside
- * it, or under a long-running worker before the next request reaches it, can
- * carry the nonce of a finished request.
+ * inside this middleware and is put back to what it was, an empty string,
+ * when the request leaves: a page rendered outside it, or under a long-running
+ * worker before the next request reaches it, has no nonce. Twig's
+ * resetGlobals() undoes that and must not be called by the app.
  *
  * A response that already has the header this middleware would send keeps its
- * own. How an app registers it and changes the policy is in the README, under
+ * own, and a 304 gets none. How an app registers it and changes the policy is
+ * in the README, under
  * "Content Security Policy".
  */
 class ContentSecurityPolicyMiddleware implements MiddlewareInterface
@@ -82,10 +84,16 @@ class ContentSecurityPolicyMiddleware implements MiddlewareInterface
             }
         }
 
-        // A directive the policy does not have is left out: adding it would end its fall back to default-src.
+        // Not a directive the policy lacks: adding it would end its fall back to default-src. Not one that
+        // is 'none' either: the nonce would turn "nothing" into "whatever has the nonce".
         $this->nonceDirectives = array_values(array_filter(
             [...self::SCRIPT_DIRECTIVES, ...($nonceStyles ? self::STYLE_DIRECTIVES : [])],
-            $this->policy->has(...)
+            function (string $directive): bool {
+                $sources = $this->policy->sources($directive);
+
+                return $this->policy->has($directive)
+                    && !(count($sources) === 1 && ContentSecurityPolicy::isNone($sources[0]));
+            }
         ));
     }
 
@@ -97,18 +105,26 @@ class ContentSecurityPolicyMiddleware implements MiddlewareInterface
         // Made here and never kept on the instance, which serves every request of a long-running worker.
         $nonce = base64_encode(random_bytes(18));
 
+        // Empty, unless this request is handled inside another one, whose pages are still to be rendered.
+        $before = $this->twig->getEnvironment()->getGlobals()[self::TWIG_GLOBAL] ?? '';
+
         $this->setGlobal($nonce);
         try {
             $response = $handler->handle($request->withAttribute(self::REQUEST_ATTRIBUTE, $nonce));
         } finally {
             // Every page of this request is rendered by now; a later one must not be given its nonce.
-            $this->setGlobal('');
+            $this->setGlobal(is_string($before) ? $before : '');
+        }
+
+        // A browser may update a stored response's headers from a 304, and the stored body has another nonce.
+        if ($response->getStatusCode() === 304) {
+            return $response;
         }
 
         $header = $this->reportOnly ? self::REPORT_ONLY_HEADER : self::HEADER;
 
         // Two policies in one response are both enforced, so a controller could only ever narrow this one.
-        if ($response->hasHeader($header)) {
+        if (trim($response->getHeaderLine($header)) !== '') {
             return $response;
         }
 

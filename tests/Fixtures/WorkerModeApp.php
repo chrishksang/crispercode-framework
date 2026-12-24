@@ -97,7 +97,8 @@ final class WorkerModeApp
 
         $app = Bridge::create($container);
 
-        // Last added runs first: Error -> (recorder) -> RequestReset -> Guard -> Csrf -> Twig -> route.
+        // Last added runs first: (ContentSecurityPolicy) -> Error -> (recorder) -> RequestReset -> Guard -> Csrf
+        // -> Twig -> route.
         $app->add(TwigMiddleware::create($app, $container->get(Twig::class)));
         $app->add(CsrfMiddleware::class);
         $app->add(Guard::class);

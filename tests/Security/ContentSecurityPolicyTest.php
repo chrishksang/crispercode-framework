@@ -242,4 +242,63 @@ class ContentSecurityPolicyTest extends TestCase
 
         ContentSecurityPolicy::defaults()->with('object-src', "'none'", "'self'");
     }
+
+    public function testNoneInAnyCaseCannotBeCombinedWithOtherSources(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage("'none'");
+
+        ContentSecurityPolicy::defaults()->with('object-src', "'NONE'", "'self'");
+    }
+
+    public function testWithAddedTakesTheDirectiveOutOfNoneInAnyCase(): void
+    {
+        $policy = ContentSecurityPolicy::defaults()->with('object-src', "'None'")->withAdded('object-src', "'self'");
+
+        self::assertSame(["'self'"], $policy->sources('object-src'));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function hostsThatLookLikeKeywords(): array
+    {
+        return [
+            'sha256 host' => ['sha256-cdn.example.com'],
+            'sha512 host with a port' => ['sha512-assets.example.com:8443'],
+            'nonce host' => ['nonce-host.example'],
+            'nonce host with a scheme' => ['https://nonce-abc'],
+        ];
+    }
+
+    #[DataProvider('hostsThatLookLikeKeywords')]
+    public function testHostWhoseNameStartsLikeANonceOrHashIsAccepted(string $host): void
+    {
+        $policy = ContentSecurityPolicy::defaults()->withAdded('script-src', $host);
+
+        self::assertSame(["'self'", $host], $policy->sources('script-src'));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unquotedNoncesAndHashes(): array
+    {
+        return [
+            'nonce' => ['nonce-c3RhdGlj'],
+            'padded nonce' => ['nonce-YWJjZA=='],
+            'base64 hash' => ['sha256-B2yPHKaXnvFWtRChIbabYmUBFZdVfKKXHbWtWidDVF8='],
+            'base64url hash' => ['SHA384-oqVuAfXRKap7fdgcCY5uykM6-R9GqQ8K_uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC'],
+            'hash with a slash and a plus' => ['sha512-a/b+c='],
+        ];
+    }
+
+    #[DataProvider('unquotedNoncesAndHashes')]
+    public function testNonceOrHashWithoutItsQuotesIsRefused(string $source): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage("'" . $source . "'");
+
+        ContentSecurityPolicy::defaults()->withAdded('script-src', $source);
+    }
 }

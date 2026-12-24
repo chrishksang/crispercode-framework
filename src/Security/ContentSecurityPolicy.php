@@ -22,11 +22,13 @@ final readonly class ContentSecurityPolicy
 {
     private const string NONE = "'none'";
 
-    /** Directives whose values are a source list, where a keyword must be quoted. */
+    /** Directives without `-src` in their name whose value is a source list too. */
     private const array SOURCE_LISTS = ['base-uri', 'form-action', 'frame-ancestors'];
 
     private const string KEYWORD = '/^(self|none|unsafe-inline|unsafe-eval|unsafe-hashes|wasm-unsafe-eval'
-        . '|strict-dynamic|report-sample|inline-speculation-rules|(nonce|sha256|sha384|sha512)-.*)$/i';
+        . '|strict-dynamic|report-sample|inline-speculation-rules'
+        // Base64 only after the prefix: sha256-cdn.example.com is a host.
+        . '|(nonce|sha256|sha384|sha512)-[a-z0-9+\/_-]+={0,2})$/Di';
 
     /** @var array<string, list<string>> */
     private array $directives;
@@ -112,7 +114,7 @@ final readonly class ContentSecurityPolicy
 
         $directives = $this->directives;
         $directives[$directive] = array_values(array_unique([
-            ...array_diff($this->directives[$directive], [self::NONE]),
+            ...array_filter($this->directives[$directive], static fn (string $source): bool => !self::isNone($source)),
             ...$sources,
         ]));
 
@@ -161,6 +163,14 @@ final readonly class ContentSecurityPolicy
         return implode('; ', $parts);
     }
 
+    /**
+     * Keywords are matched without regard to case.
+     */
+    public static function isNone(string $source): bool
+    {
+        return strcasecmp($source, self::NONE) === 0;
+    }
+
     private static function directive(string $name): string
     {
         $name = strtolower($name);
@@ -204,7 +214,7 @@ final readonly class ContentSecurityPolicy
             }
         }
 
-        if (count($sources) > 1 && in_array(self::NONE, $sources, true)) {
+        if (count($sources) > 1 && array_filter($sources, self::isNone(...)) !== []) {
             throw new InvalidArgumentException(sprintf(
                 'The Content-Security-Policy directive "%s" combines \'none\' with other sources; browsers'
                 . ' would ignore the \'none\'. Leave one or the other out.',
