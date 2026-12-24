@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace CrisperCode\Config;
 
+use CrisperCode\Utils\IpRange;
+
 /**
  * Central configuration for the CrisperCode framework.
  *
@@ -58,6 +60,19 @@ class FrameworkConfig
     // Security
     private string $systemMasterKey;
 
+    /** @var list<IpRange> */
+    private array $trustedProxies;
+    private ?string $clientIpHeader;
+
+    /**
+     * @param list<string> $trustedProxies Addresses or CIDR ranges (IPv4 or IPv6) of the reverse proxies
+     *     whose forwarded client address is believed. Empty trusts none: the client IP is the peer address.
+     * @param string|null $clientIpHeader A header in which the trusted proxies send the client address as a
+     *     single value, such as `Cf-Connecting-Ip`. Null reads `X-Forwarded-For` instead.
+     *
+     * @throws \InvalidArgumentException If a trusted proxy is not an address or CIDR range, or the header
+     *     name is not a valid header name.
+     */
     public function __construct(
         string $rootPath,
         string $environment = 'production',
@@ -77,6 +92,8 @@ class FrameworkConfig
         ?int $dbPort = null,
         ?string $dbDsn = null,
         ?string $systemMasterKey = null,
+        array $trustedProxies = [],
+        ?string $clientIpHeader = null,
     ) {
         $this->rootPath = rtrim($rootPath, '/');
         $this->environment = $environment;
@@ -110,6 +127,15 @@ class FrameworkConfig
             );
         }
         $this->systemMasterKey = $systemMasterKey ?? '';
+
+        $this->trustedProxies = array_map(self::parseTrustedProxy(...), array_values($trustedProxies));
+
+        if ($clientIpHeader !== null && preg_match('/^[A-Za-z0-9!#$%&\'*+.^_`|~-]+$/D', $clientIpHeader) !== 1) {
+            throw new \InvalidArgumentException(
+                sprintf('Client IP header "%s" is not a valid HTTP header name.', $clientIpHeader)
+            );
+        }
+        $this->clientIpHeader = $clientIpHeader;
     }
 
     /**
@@ -117,6 +143,11 @@ class FrameworkConfig
      * Useful for quick setup where all config comes from env.
      *
      * Reads from $_ENV (preferred) with fallback to $_SERVER.
+     *
+     * TRUSTED_PROXIES is a comma-separated list of addresses or CIDR ranges and
+     * CLIENT_IP_HEADER a header name; unset or blank, no proxy is trusted.
+     *
+     * @throws \InvalidArgumentException If TRUSTED_PROXIES or CLIENT_IP_HEADER is malformed.
      */
     public static function fromEnvironment(
         string $rootPath,
@@ -138,7 +169,32 @@ class FrameworkConfig
                 : (self::getEnv('MYSQL_PORT') !== null ? (int) self::getEnv('MYSQL_PORT') : null),
             dbDsn: self::getEnv('DB_DSN'),
             systemMasterKey: self::getEnv('SYSTEM_MASTER_KEY'),
+            trustedProxies: self::splitList(self::getEnv('TRUSTED_PROXIES') ?? ''),
+            clientIpHeader: self::splitList(self::getEnv('CLIENT_IP_HEADER') ?? '')[0] ?? null,
         );
+    }
+
+    /**
+     * @return list<string> The non-blank items of a comma-separated value, trimmed.
+     */
+    private static function splitList(string $value): array
+    {
+        $items = array_map(trim(...), explode(',', $value));
+
+        return array_values(array_filter($items, fn (string $item): bool => $item !== ''));
+    }
+
+    private static function parseTrustedProxy(mixed $range): IpRange
+    {
+        if (!is_string($range)) {
+            throw new \InvalidArgumentException('Trusted proxies must be strings.');
+        }
+
+        try {
+            return IpRange::fromString($range);
+        } catch (\InvalidArgumentException $e) {
+            throw new \InvalidArgumentException('Invalid trusted proxy: ' . $e->getMessage(), 0, $e);
+        }
     }
 
     /**
@@ -251,5 +307,18 @@ class FrameworkConfig
     public function getSystemMasterKey(): string
     {
         return $this->systemMasterKey;
+    }
+
+    /**
+     * @return list<IpRange> The reverse proxies whose forwarded client address is believed.
+     */
+    public function getTrustedProxies(): array
+    {
+        return $this->trustedProxies;
+    }
+
+    public function getClientIpHeader(): ?string
+    {
+        return $this->clientIpHeader;
     }
 }

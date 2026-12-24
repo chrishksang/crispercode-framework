@@ -81,12 +81,56 @@ php bin/console schema:sync
 
 ### Environment variables (optional)
 
-If you prefer, you can configure database settings via environment variables:
+If you prefer, you can configure these settings via environment variables:
 
 - `DB_DRIVER`, `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_PORT`
 - `DB_DSN` (overrides the above)
+- `TRUSTED_PROXIES`, `CLIENT_IP_HEADER` (see [Client IP address and trusted proxies](#client-ip-address-and-trusted-proxies))
 
 Legacy `MYSQL_*` variables are also supported.
+
+## Client IP address and trusted proxies
+
+`CrisperCode\Utils\IpAddressHelper` gives the client IP address the framework uses for login rate limiting and stores on remember-me tokens. It is a service: let PHP-DI autowire it from `FrameworkConfig` and inject it where it is needed.
+
+```php
+$ip = $ipAddressHelper->getClientIp($request);
+```
+
+**By default no proxy is trusted.** The client IP is the address of whatever connected to PHP (`REMOTE_ADDR`), and `X-Forwarded-For` and every other forwarded header are ignored, since anyone can send them. An app behind a reverse proxy, a load balancer, a CDN or a tunnel has to say which peers are its proxies:
+
+```php
+new FrameworkConfig(
+    rootPath: ROOT_PATH,
+    trustedProxies: ['172.16.0.0/12', 'fd00::/8'],
+    clientIpHeader: 'Cf-Connecting-Ip',   // optional
+);
+```
+
+`FrameworkConfig::fromEnvironment()` reads the same two settings from `TRUSTED_PROXIES` (comma-separated) and `CLIENT_IP_HEADER`.
+
+- `trustedProxies` is a list of addresses or CIDR ranges, IPv4 or IPv6. List the addresses PHP sees the proxy connect from, which behind Docker is the bridge network and not the CDN's published ranges. A malformed entry throws `InvalidArgumentException` when the config is built. An IPv4-mapped IPv6 peer (`::ffff:172.18.0.5`) is matched as IPv4. An IPv4 range never matches an IPv6 peer or the reverse.
+- `clientIpHeader` names a header in which the proxy sends the client address as a single value, such as `Cf-Connecting-Ip` or `X-Real-IP`. Set it only if the proxy overwrites that header on every request. It is read only when the peer is a trusted proxy; if it is missing, sent more than once, or not exactly one IP address, the peer address is used. `X-Forwarded-For` is not read in this mode.
+- Without `clientIpHeader`, a request from a trusted proxy is resolved from `X-Forwarded-For`, read from the right: entries that are trusted proxies are skipped and the first one that is not is the client. Entries to the left of it were supplied by the client and are never read. An entry that is not a plain IP address (a port, a hostname, an empty item) stops the walk and the peer address is used. If every entry is a trusted proxy, the leftmost is returned.
+
+An address is never discarded for being private or reserved; an entry is judged only by whether it is in `trustedProxies`. Two consequences: a client on a LAN is reported as itself, and a host inside a trusted range can claim any other address inside the trusted ranges through `X-Forwarded-For`. Keep `trustedProxies` as narrow as the proxies themselves if clients share their network.
+
+A request with no peer address, as under the CLI, gives `IpAddressHelper::UNKNOWN_IP` (`0.0.0.0`). Addresses are returned in canonical form, IPv4-mapped IPv6 as IPv4.
+
+`IpAddressHelper::rateLimitKey($ip)` gives the key to count an address under: the address itself for IPv4, and the /64 network for IPv6 (`2001:db8:1:2::/64`), because one IPv6 subscriber can use any address in its /64.
+
+### Upgrading from 0.5
+
+Earlier versions trusted the private IPv4 ranges and Cloudflare's IPv4 ranges without being asked, and took the leftmost `X-Forwarded-For` entry. From 0.6.0 nothing is trusted until it is configured.
+
+**An app behind a proxy that upgrades without setting `trustedProxies` sees every client as the proxy's address.** Nothing fails: the login rate limiter quietly becomes one counter shared by all users, so failed logins by anyone count against everyone and can lock everyone out, and every remember-me token records the proxy's address. Set `trustedProxies` (and `clientIpHeader` if the proxy sends one) in the same deploy as the upgrade.
+
+The other breaking changes:
+
+- `IpAddressHelper::getClientIp()` is an instance method; the helper takes `FrameworkConfig` in its constructor. Replace static calls with an injected `IpAddressHelper`.
+- `AuthMiddleware` takes `IpAddressHelper` as a third constructor argument. Nothing changes for an app that lets the container autowire it.
+- `X-Real-IP` is read only if it is the configured `clientIpHeader`.
+- A private or reserved address in `X-Forwarded-For` is no longer skipped.
 
 ## Diagnostics
 
