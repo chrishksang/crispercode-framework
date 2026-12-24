@@ -111,13 +111,13 @@ The environment is one of `FrameworkConfig::ENVIRONMENTS`, compared exactly:
   what only the live site does, and `isDevelopment()` to decide whether to relax something.
 
 `SessionConfig::configure()` marks the session cookie `Secure` in every environment except `development`, so a browser
-sends it over HTTPS only. Browsers make an exception for `http://localhost` and `http://127.0.0.1`, and for nothing
-else.
+sends it over HTTPS only. Some browsers accept a `Secure` cookie on `http://localhost` or `http://127.0.0.1`; do not
+rely on it.
 
-**A development setup reached over plain HTTP by a LAN address or a custom hostname (`http://192.168.1.20:8080`,
-`http://myapp.test`) must set `ENVIRONMENT=development`.** Otherwise the browser never sends the session cookie back:
-every request starts a new session, so login appears to succeed and the next page is logged out, and every form fails
-its CSRF check.
+**On anything else served over plain HTTP (a LAN address such as `http://192.168.1.20:8080`, a custom hostname such as
+`http://myapp.test`, a browser that makes no exception) set `ENVIRONMENT=development`.** Otherwise the browser never
+sends the session cookie back: every request starts a new session, so login appears to succeed and the next page is
+logged out, and every form fails its CSRF check.
 
 `SessionConfig::IDLE_LIFETIME_SECONDS` is how long an unused session is kept (`session.gc_maxlifetime`). Use it in
 anything that collects expired sessions outside PHP's own garbage collection.
@@ -127,10 +127,18 @@ anything that collects expired sessions outside PHP's own garbage collection.
 - An `ENVIRONMENT` outside the four values above now throws when the config is built. Before, it ran as a
   non-production, non-development environment.
 - The session cookie is `Secure` in `staging` and `test`, where it was not before. Only `development` is exempt; see
-  the note above about plain HTTP on anything other than `localhost`.
-- `staging` now caches compiled templates like `production`: clear the cache directory on deploy.
-- `fromEnvironment()` falls back to `getenv()`, so a variable set only with `putenv()` is now read. `$_ENV` and
-  `$_SERVER` still win when they hold the variable.
+  the note above about plain HTTP.
+- `staging` now caches compiled templates like `production`. It needs a writable cache path (`rootPath/cache` by
+  default), cleared on deploy. With a missing or read-only one every page fails with
+  `Unable to create the cache directory`.
+- `fromEnvironment()` falls back to `getenv()`. A variable present in the process environment, or set with `putenv()`,
+  but absent from `$_ENV` and `$_SERVER` is now read. That holds for every variable, including `ENVIRONMENT`, `DB_*`
+  and `SYSTEM_MASTER_KEY`. An app whose SAPI does not copy the environment into `$_SERVER` may therefore start in a
+  different environment, or connect to a different database, than before: check what the process environment holds
+  before upgrading. `$_ENV` and `$_SERVER` still win when they hold the variable.
+  - Such a variable set to an empty string is read as empty, so an empty `SYSTEM_MASTER_KEY` throws.
+  - A test that calls `putenv('ENVIRONMENT=development')` before building the app through `fromEnvironment()` now gets
+    a development config.
 
 ## Diagnostics
 

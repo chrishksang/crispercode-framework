@@ -47,7 +47,7 @@ class SessionConfig
             'lifetime' => 0, // Session cookie (expires when browser closes)
             'path' => '/',
             'domain' => '', // Current domain
-            'secure' => !$config->isDevelopment(), // HTTPS only, except in development
+            'secure' => !$config->isDevelopment(),
             'httponly' => true, // Prevent JavaScript access
             'samesite' => 'Lax', // CSRF protection
         ]);

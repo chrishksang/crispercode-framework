@@ -397,6 +397,38 @@ class FrameworkConfigTest extends TestCase
         FrameworkConfig::fromEnvironment('/tmp');
     }
 
+    public function testUnsupportedEnvironmentIsNamedAsGiven(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Environment "prod/eu" is not supported.');
+
+        new FrameworkConfig(rootPath: '/tmp', environment: 'prod/eu');
+    }
+
+    public function testFromEnvironmentReadsAnEmptyValueFromGetenvAsEmpty(): void
+    {
+        $savedEnv = $_ENV['SYSTEM_MASTER_KEY'] ?? null;
+        $savedServer = $_SERVER['SYSTEM_MASTER_KEY'] ?? null;
+        $savedProcess = getenv('SYSTEM_MASTER_KEY');
+        unset($_ENV['SYSTEM_MASTER_KEY'], $_SERVER['SYSTEM_MASTER_KEY']);
+        putenv('SYSTEM_MASTER_KEY=');
+
+        try {
+            $this->expectException(\InvalidArgumentException::class);
+            $this->expectExceptionMessage('System master key cannot be an empty string');
+
+            FrameworkConfig::fromEnvironment('/tmp');
+        } finally {
+            if ($savedEnv !== null) {
+                $_ENV['SYSTEM_MASTER_KEY'] = $savedEnv;
+            }
+            if ($savedServer !== null) {
+                $_SERVER['SYSTEM_MASTER_KEY'] = $savedServer;
+            }
+            putenv($savedProcess === false ? 'SYSTEM_MASTER_KEY' : 'SYSTEM_MASTER_KEY=' . $savedProcess);
+        }
+    }
+
     private function setEnvironment(?string $env, ?string $server, ?string $process): void
     {
         unset($_ENV['ENVIRONMENT'], $_SERVER['ENVIRONMENT']);

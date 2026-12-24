@@ -103,7 +103,7 @@ class FrameworkConfig
         if (!in_array($environment, self::ENVIRONMENTS, true)) {
             throw new \InvalidArgumentException(sprintf(
                 'Environment %s is not supported. Use one of: %s.',
-                json_encode($environment, JSON_INVALID_UTF8_SUBSTITUTE),
+                json_encode($environment, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES),
                 implode(', ', self::ENVIRONMENTS)
             ));
         }
@@ -155,11 +155,11 @@ class FrameworkConfig
         string $appName = 'Application',
         ?string $vendorPath = null
     ): self {
+        $environment = self::getEnv('ENVIRONMENT') ?? '';
+
         return new self(
             rootPath: $rootPath,
-            environment: (self::getEnv('ENVIRONMENT') ?? '') === ''
-                ? self::ENVIRONMENT_PRODUCTION
-                : self::getEnv('ENVIRONMENT'),
+            environment: $environment === '' ? self::ENVIRONMENT_PRODUCTION : $environment,
             appName: $appName,
             vendorPath: $vendorPath,
             dbDriver: self::getEnv('DB_DRIVER'),
