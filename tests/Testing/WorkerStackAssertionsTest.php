@@ -39,22 +39,6 @@ class WorkerStackAssertionsTest extends TestCase
 
     private const string RESET_CHECK = 'assertResetRunsInsideErrorMiddleware';
 
-    private string $errorLog;
-    private string $previousErrorLog;
-
-    protected function setUp(): void
-    {
-        // A mis-wired fixture makes CsrfMiddleware report to PHP's error log, which would otherwise be stderr.
-        $this->errorLog = (string) tempnam(sys_get_temp_dir(), 'worker-stack-test-');
-        $this->previousErrorLog = (string) ini_set('error_log', $this->errorLog);
-    }
-
-    protected function tearDown(): void
-    {
-        ini_set('error_log', $this->previousErrorLog);
-        unlink($this->errorLog);
-    }
-
     /**
      * @return array<string, array{string}>
      */
@@ -127,7 +111,7 @@ class WorkerStackAssertionsTest extends TestCase
         self::assertStringContainsString('RequestResetMiddleware', self::failureOf(self::withoutReset(), 'assertAll'));
     }
 
-    public function testFormWithoutCsrfFieldsAfterAFailurePageIsReported(): void
+    public function testFormThatFailsAfterAFailurePageIsReported(): void
     {
         // The unchanged app: no reset middleware, and a worker loop that empties Twig's globals.
         $checks = new WorkerStackAssertions(
@@ -144,11 +128,12 @@ class WorkerStackAssertionsTest extends TestCase
 
         self::assertStringContainsString('"forms work after a failure page is rendered first"', $message);
         self::assertStringContainsString('GET /form in a new session, after a rejected POST', $message);
-        self::assertStringContainsString('answered HTTP 200', $message);
-        self::assertStringContainsString('non-empty "csrf_name" and "csrf_value" hidden inputs', $message);
+        self::assertStringContainsString('answered HTTP 500', $message);
+        self::assertStringContainsString('expected the page with the form (HTTP 200)', $message);
         self::assertStringContainsString('RequestResetMiddleware', $message);
         self::assertStringContainsString("empties Twig's globals", $message);
-        self::assertStringContainsString('On an app that had served nothing this page had them', $message);
+        self::assertStringContainsString('On an app that had served nothing this page was answered', $message);
+        self::assertStringContainsString('CsrfMiddleware', $message);
         self::assertStringNotContainsString('$formUri', $message);
     }
 

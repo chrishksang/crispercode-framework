@@ -36,6 +36,12 @@ final class WorkerStackAssertions
         . ' and Twig cannot add one afterwards. Either the view is not built with TwigFactory or something, such as'
         . " the worker loop, empties Twig's globals." . self::ADD_RESET;
 
+    private const string FAILED_AFTER_FAILURE_PAGE = 'On an app that had served nothing this page was answered'
+        . ' with HTTP 200, so the difference is that the first template rendered was the failure page. The app\'s'
+        . ' log has the exception. If it is CsrfMiddleware\'s, the csrf Twig global was not registered by then,'
+        . ' and Twig cannot add one afterwards: either the view is not built with TwigFactory or something, such'
+        . " as the worker loop, empties Twig's globals." . self::ADD_RESET;
+
     private const string CHECK_FORM_URI = 'Check $formUri: it must be a page that a visitor who is not logged in can'
         . ' GET, answered with HTTP 200 and a form that has the two CSRF hidden inputs.';
 
@@ -380,7 +386,12 @@ final class WorkerStackAssertions
     private function token(ResponseInterface $response, ?string $causeOfEmptyFields = null): array
     {
         if ($response->getStatusCode() !== 200) {
-            throw $this->failure($response, 'the page with the form (HTTP 200)', self::CHECK_FORM_URI);
+            throw $this->failure(
+                $response,
+                'the page with the form (HTTP 200)',
+                self::CHECK_FORM_URI,
+                $causeOfEmptyFields === null ? null : self::FAILED_AFTER_FAILURE_PAGE
+            );
         }
 
         $fields = $this->csrfFields((string) $response->getBody());
@@ -395,11 +406,19 @@ final class WorkerStackAssertions
         return $fields;
     }
 
-    private function failure(ResponseInterface $response, string $expected, string $cause): WorkerStackAssertionFailed
-    {
+    /**
+     * @param string|null $causeOfServerError For a request known to succeed on an app that has served nothing.
+     */
+    private function failure(
+        ResponseInterface $response,
+        string $expected,
+        string $cause,
+        ?string $causeOfServerError = null,
+    ): WorkerStackAssertionFailed {
         $status = $response->getStatusCode();
         if ($status >= 500) {
-            $cause = 'The app failed the request; its log has the exception. If that names a Twig global, a'
+            $cause = $causeOfServerError
+                ?? 'The app failed the request; its log has the exception. If that names a Twig global, a'
                 . ' template was rendered before RequestResetMiddleware first ran: see "Twig globals" in the'
                 . ' framework README.';
         }

@@ -120,6 +120,30 @@ class RequestResetAcrossRequestsTest extends TestCase
         self::assertSame($aliceUserId, (string) $this->harness->get('/whoami', $alice)->getBody());
     }
 
+    public function testCsrfGlobalIsSetOnEveryRequestWhateverWasRenderedFirst(): void
+    {
+        // The first template rendered is the guard's failure page, before CsrfMiddleware has run at all.
+        $rejected = $this->harness->post('/submit');
+        self::assertSame(400, $rejected->getStatusCode(), WorkerModeApp::lastError($this->app));
+        self::assertSame(['csrf_name' => '', 'csrf_value' => ''], WorkerModeApp::csrfFields($rejected));
+
+        $alice = $this->harness->newSessionId();
+        $bob = $this->harness->newSessionId();
+        $aliceToken = $this->issueToken($alice);
+
+        self::assertSame(400, $this->harness->post('/submit', [], $bob)->getStatusCode());
+        self::assertSame('ok', (string) $this->harness->get('/health')->getBody());
+
+        $bobToken = $this->issueToken($bob);
+        self::assertNotSame($aliceToken, $bobToken);
+
+        foreach ([[$alice, $aliceToken], [$bob, $bobToken]] as [$session, $token]) {
+            $saved = $this->harness->post('/submit', $token, $session);
+            self::assertSame(200, $saved->getStatusCode(), WorkerModeApp::lastError($this->app));
+            self::assertSame('saved', (string) $saved->getBody());
+        }
+    }
+
     public function testRequestWithoutAnActiveSessionFailsLoudly(): void
     {
         // What a worker loop that failed to start the session would hand the app.

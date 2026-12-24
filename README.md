@@ -247,7 +247,9 @@ $app->add(RequestResetMiddleware::class);  // runs before Guard
 $app->add(ErrorMiddleware::class);         // outermost
 ```
 
-Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both. The PHPStan rule below reports it added before the guard, or missing; outside the error middleware, only `WorkerStackAssertions` does.
+An app that uses `CsrfMiddleware` has to register it; see "Upgrading to 0.6.0" below.
+
+Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, and when it is missing the only thing that can is `CsrfMiddleware`, once it cannot set its global, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both. The PHPStan rule below reports it added before the guard, or missing; outside the error middleware, only `WorkerStackAssertions` does.
 
 Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions, rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`); otherwise the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
 
@@ -281,7 +283,7 @@ $twig->getEnvironment()->addGlobal('is_admin', false);
 
 `TwigFactory::create()` does this for `csrf`. Code in the worker loop that empties Twig's globals between requests (by resetting the environment's private `globals` property, say) is no longer needed and can be removed.
 
-In an app without the middleware, that code removes the `csrf` global again, and if the view then renders before `CsrfMiddleware` first runs, Twig will not take it. `CsrfMiddleware` reports that as an error on every request, to its logger or to PHP's error log when it was built without one, and lets the request continue, with forms rendered without their CSRF fields.
+In an app without the middleware, that code removes the `csrf` global again, and if the view then renders before `CsrfMiddleware` first runs (the guard's failure page for a form with no token, say), Twig will not take it. `CsrfMiddleware` then throws a `LogicException` that names the cause, on that request and on every later one the worker thread serves that gets past the guard. The same happens when the view was not built with `TwigFactory` and something rendered before `CsrfMiddleware` first ran.
 
 ### Checking the order with PHPStan
 
@@ -296,6 +298,16 @@ parameters:
 ```
 
 It judges an unbroken run of `add()` calls on one app variable, each naming a class or passing a typed variable, and says nothing about wiring it cannot follow (another statement between the calls, conditions, loops, arguments that run code, calls in a trait). The errors are `crispercode.middlewareOrder.resetAfterGuard` and `.resetMissing`, the latter when the framework's or Slim's error middleware follows the guard in the same run. An app that resets the guard some other way puts `// @phpstan-ignore crispercode.middlewareOrder.resetMissing` on the guard's line, since an `ignoreErrors` entry is reported as unmatched wherever the rule does not fire.
+
+### Upgrading to 0.6.0
+
+`RequestResetMiddleware` is now required for an app that uses `CsrfMiddleware`. Up to 0.5.x, when `CsrfMiddleware` could not set the `csrf` Twig global it logged an error and let the request continue, so pages were rendered with forms that had no CSRF fields and every submission was rejected. It now throws a `LogicException` instead: without `RequestResetMiddleware`, the first request that cannot set the global fails with a 500, and so does every later request that worker thread serves, until the thread is restarted. The error middleware answers with `error.twig` (the plain page if that template cannot render without the global), with JSON for a client that expects it, and rethrows in development. Requests the guard rejects never reach `CsrfMiddleware` and are answered as before.
+
+An app with `RequestResetMiddleware` added straight after the guard is not affected: the middleware registers the global before `CsrfMiddleware` runs. Nor is an app whose view comes from `TwigFactory::create()` and whose globals are never emptied, though without the middleware its sessions still share CSRF tokens.
+
+Before deploying, run PHPStan with the rule above: `crispercode.middlewareOrder.resetMissing` reports a stack that has the guard and no `RequestResetMiddleware`. Then remove any worker-loop code that empties Twig's globals.
+
+`CsrfMiddleware`'s constructor no longer takes a logger: it is `__construct(Twig $twig, Guard $guard)`. The failure it used to log is now logged by the error middleware, like any other exception. Autowired, nothing changes; a container definition or a test that passes a third argument has to drop it.
 
 ## Testing an app across requests
 

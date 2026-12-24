@@ -46,17 +46,21 @@ final class WorkerModeApp
 
     /**
      * @param bool $requestReset False leaves RequestResetMiddleware out, as in an app that has not adopted it.
+     * @param string $environment "development" makes ErrorMiddleware rethrow what it catches.
      *
      * @return App<Container>
      */
-    public static function create(bool $requestReset = true, ?LoggerInterface $logger = null): App
-    {
+    public static function create(
+        bool $requestReset = true,
+        ?LoggerInterface $logger = null,
+        string $environment = 'production',
+    ): App {
         $logger ??= new NullLogger();
 
         $container = new Container([
             FrameworkConfig::class => \DI\factory(fn (): FrameworkConfig => new FrameworkConfig(
                 rootPath: __DIR__,
-                environment: 'production',
+                environment: $environment,
                 appName: 'WorkerModeApp',
                 templatesPath: __DIR__ . '/templates/worker-mode',
             )),
