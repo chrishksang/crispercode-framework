@@ -264,7 +264,7 @@ A prefix is compared as written: `/api/` does not match `/apiary`.
 
 `CrisperCode\Service\AuthService` handles logins, sessions, remember-me tokens and login rate limiting; `CrisperCode\Middleware\AuthMiddleware` protects routes with it, redirecting anyone who is not logged in to `/login`.
 
-Parameters that carry a password, a raw token, a key or the text being encrypted are marked `#[\SensitiveParameter]`, so their values stay out of stack traces. PHP does not inherit the attribute: a subclass that overrides one of these methods, or a class that implements `EmailServiceInterface`, must repeat it on its own parameters.
+Parameters that carry secrets are marked `#[\SensitiveParameter]`, which hides the value in that method's own stack frame. A function the value is passed on to may still show it, so keep `zend.exception_ignore_args` on in production. PHP does not inherit the attribute: repeat it when you override one of these methods or implement `EmailServiceInterface`.
 
 ### Upgrading to 0.6.0
 
