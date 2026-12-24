@@ -21,6 +21,7 @@ namespace CrisperCode\Config;
  *             rootPath: ROOT_PATH,
  *             environment: 'production',
  *             appName: 'MyApp',
+ *             baseUrl: 'https://example.com',
  *         );
  *     }),
  *
@@ -58,6 +59,19 @@ class FrameworkConfig
     // Security
     private string $systemMasterKey;
 
+    private ?string $baseUrl;
+
+    private const BASE_URL_MAX_BYTES = 2048;
+
+    // DNS limits: 253 characters for a name, 63 for each label.
+    private const HOST_MAX_LENGTH = 253;
+
+    /**
+     * @param string|null $baseUrl Public URL the app is served from, e.g. https://example.com or
+     *                             https://example.com/app. Null means none is configured.
+     *
+     * @throws \InvalidArgumentException If the system master key is empty or the base URL is not valid.
+     */
     public function __construct(
         string $rootPath,
         string $environment = 'production',
@@ -77,6 +91,7 @@ class FrameworkConfig
         ?int $dbPort = null,
         ?string $dbDsn = null,
         ?string $systemMasterKey = null,
+        ?string $baseUrl = null,
     ) {
         $this->rootPath = rtrim($rootPath, '/');
         $this->environment = $environment;
@@ -110,6 +125,8 @@ class FrameworkConfig
             );
         }
         $this->systemMasterKey = $systemMasterKey ?? '';
+
+        $this->baseUrl = $baseUrl === null ? null : self::normaliseBaseUrl($baseUrl);
     }
 
     /**
@@ -123,6 +140,8 @@ class FrameworkConfig
         string $appName = 'Application',
         ?string $vendorPath = null
     ): self {
+        $baseUrl = self::getEnv('BASE_URL');
+
         return new self(
             rootPath: $rootPath,
             environment: self::getEnv('ENVIRONMENT') ?? 'production',
@@ -138,6 +157,8 @@ class FrameworkConfig
                 : (self::getEnv('MYSQL_PORT') !== null ? (int) self::getEnv('MYSQL_PORT') : null),
             dbDsn: self::getEnv('DB_DSN'),
             systemMasterKey: self::getEnv('SYSTEM_MASTER_KEY'),
+            // An env file that ships `BASE_URL=` means the same as one without the line.
+            baseUrl: $baseUrl === '' ? null : $baseUrl,
         );
     }
 
@@ -251,5 +272,123 @@ class FrameworkConfig
     public function getSystemMasterKey(): string
     {
         return $this->systemMasterKey;
+    }
+
+    public function hasBaseUrl(): bool
+    {
+        return $this->baseUrl !== null;
+    }
+
+    /**
+     * The public URL the app is served from, without a trailing slash.
+     *
+     * There is no fallback in any environment: a URL taken from the request's Host header
+     * would let whoever sent the request choose where emailed links point.
+     *
+     * @throws \LogicException If no base URL is configured.
+     */
+    public function getBaseUrl(): string
+    {
+        if ($this->baseUrl === null) {
+            throw new \LogicException(
+                'No base URL is configured. Set BASE_URL, or pass baseUrl to FrameworkConfig, ' .
+                'to the public URL of the application, for example https://example.com.'
+            );
+        }
+
+        return $this->baseUrl;
+    }
+
+    /**
+     * @throws \InvalidArgumentException If the value is not an absolute http(s) URL made of scheme,
+     *                                   host, optional port and optional path.
+     */
+    private static function normaliseBaseUrl(string $baseUrl): string
+    {
+        $invalid = static fn (string $reason): \InvalidArgumentException => new \InvalidArgumentException(
+            'Base URL ' . $reason . '. Expected an absolute http:// or https:// URL such as ' .
+            'https://example.com or https://example.com/app, or null when none is configured.'
+        );
+
+        if ($baseUrl === '') {
+            throw $invalid('cannot be an empty string');
+        }
+
+        if (strlen($baseUrl) > self::BASE_URL_MAX_BYTES) {
+            throw $invalid('cannot be longer than ' . self::BASE_URL_MAX_BYTES . ' bytes');
+        }
+
+        // parse_url() tolerates these, and browsers read a backslash as a slash.
+        if (preg_match('/[\s\x00-\x1f\x7f\\\\]/', $baseUrl) !== 0) {
+            throw $invalid('cannot contain whitespace, control characters or backslashes');
+        }
+
+        if (str_contains($baseUrl, '?') || str_contains($baseUrl, '#')) {
+            throw $invalid('cannot have a query string or a fragment');
+        }
+
+        if (preg_match('#\Ahttps?://#i', $baseUrl) !== 1) {
+            throw $invalid('must start with http:// or https://');
+        }
+
+        $parts = parse_url($baseUrl);
+        if ($parts === false || !isset($parts['scheme'], $parts['host'])) {
+            throw $invalid('could not be parsed');
+        }
+
+        if (array_key_exists('user', $parts) || array_key_exists('pass', $parts)) {
+            throw $invalid('cannot contain a username or password');
+        }
+
+        $host = strtolower($parts['host']);
+        if (!self::isValidHost($host)) {
+            throw $invalid('must have a valid host');
+        }
+
+        // The port is read from the value itself: parse_url() drops an empty one and rewrites "080" as 80.
+        $authority = substr($baseUrl, strlen($parts['scheme']) + 3);
+        $authority = substr($authority, 0, strcspn($authority, '/'));
+        if (!str_starts_with($authority, $parts['host'])) {
+            throw $invalid('could not be parsed');
+        }
+
+        $port = substr($authority, strlen($parts['host']));
+        if ($port !== '') {
+            if (preg_match('/\A:\d{1,5}\z/', $port) !== 1) {
+                throw $invalid('has a port that is not a number of up to five digits');
+            }
+
+            $number = (int) substr($port, 1);
+            if ($number < 1 || $number > 65535) {
+                throw $invalid('has a port outside 1 to 65535');
+            }
+        }
+
+        $path = rtrim($parts['path'] ?? '', '/');
+        if ($path !== '' && preg_match('#\A(?:/(?!\.{1,2}(?:/|\z))[A-Za-z0-9._~-]+)+\z#', $path) !== 1) {
+            throw $invalid('has a path that is not a plain prefix such as /app');
+        }
+
+        return strtolower($parts['scheme']) . '://' . $host . $port . $path;
+    }
+
+    private static function isValidHost(string $host): bool
+    {
+        if (str_starts_with($host, '[')) {
+            return str_ends_with($host, ']')
+                && filter_var(substr($host, 1, -1), FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false;
+        }
+
+        if (strlen($host) > self::HOST_MAX_LENGTH) {
+            return false;
+        }
+
+        foreach (explode('.', $host) as $label) {
+            if (preg_match('/\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\z/', $label) !== 1) {
+                return false;
+            }
+        }
+
+        return true;
     }
 }
