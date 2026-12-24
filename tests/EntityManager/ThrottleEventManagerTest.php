@@ -13,6 +13,8 @@ use CrisperCode\EntityManager\ThrottleEventManager;
 use MeekroDB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 
 /**
  * Tests for ThrottleEventManager, against a real SQLite database with the
@@ -481,9 +483,9 @@ class ThrottleEventManagerTest extends TestCase
 
         $this->assertTrue($manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A, 5, 60, 3, 30));
 
-        $this->assertCount(6, $statements);
+        $this->assertCount(7, $statements);
         $this->assertSame(
-            "SELECT GET_LOCK(CONCAT('throttle:', SHA1(CONCAT(DATABASE(), ':', ?))), ?)",
+            "SELECT GET_LOCK(CONCAT('throttle:', SHA1(CONCAT(COALESCE(DATABASE(), ''), ':', ?))), ?)",
             $statements[0][0]
         );
         $this->assertSame([self::RESEND, 2], $statements[0][1]);
@@ -492,10 +494,15 @@ class ThrottleEventManagerTest extends TestCase
         }
         $this->assertStringStartsWith('INSERT INTO', $statements[4][0]);
         $this->assertSame(
-            "SELECT RELEASE_LOCK(CONCAT('throttle:', SHA1(CONCAT(DATABASE(), ':', ?))))",
+            "SELECT RELEASE_LOCK(CONCAT('throttle:', SHA1(CONCAT(COALESCE(DATABASE(), ''), ':', ?))))",
             $statements[5][0]
         );
         $this->assertSame([self::RESEND], $statements[5][1]);
+        $this->assertSame(
+            "SELECT IS_USED_LOCK(CONCAT('throttle:', SHA1(CONCAT(COALESCE(DATABASE(), ''), ':', ?)))) = CONNECTION_ID()",
+            $statements[6][0]
+        );
+        $this->assertSame([self::RESEND], $statements[6][1]);
         $this->assertSame(1, (int) $db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
     }
 
@@ -505,9 +512,34 @@ class ThrottleEventManagerTest extends TestCase
 
         $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A, null, 0));
 
-        $this->assertCount(3, $statements);
+        $this->assertCount(4, $statements);
         $this->assertStringStartsWith('SELECT GET_LOCK(', $statements[0][0]);
         $this->assertStringStartsWith('SELECT RELEASE_LOCK(', $statements[2][0]);
+        $this->assertStringStartsWith('SELECT IS_USED_LOCK(', $statements[3][0]);
+    }
+
+    public function testRecordIfAllowedOnMysqlAlsoReleasesHoldsLeftOnTheConnectionByAnEarlierCall(): void
+    {
+        [, $manager, $statements] = $this->createManagerOnPretendMysql('1', 2);
+
+        $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A, null, 0));
+
+        $this->assertSame(
+            ['GET_LOCK', 'COUNT', 'RELEASE_LOCK', 'IS_USED_LOCK', 'RELEASE_LOCK', 'IS_USED_LOCK', 'RELEASE_LOCK',
+                'IS_USED_LOCK'],
+            $this->statementKinds($statements)
+        );
+    }
+
+    public function testRecordIfAllowedOnMysqlGivesUpReleasingAfterAFewAttempts(): void
+    {
+        [, $manager, $statements] = $this->createManagerOnPretendMysql('1', PHP_INT_MAX);
+
+        $this->assertTrue($manager->recordIfAllowed(self::RESEND, self::IP_A));
+
+        $counts = array_count_values($this->statementKinds($statements));
+        $this->assertSame(5, $counts['RELEASE_LOCK']);
+        $this->assertSame(5, $counts['IS_USED_LOCK']);
     }
 
     /**
@@ -524,13 +556,40 @@ class ThrottleEventManagerTest extends TestCase
     #[DataProvider('lockNotObtainedProvider')]
     public function testRecordIfAllowedOnMysqlRefusesWithoutRecordingWhenTheLockIsNotObtained(string $lockResult): void
     {
-        [$db, $manager, $statements] = $this->createManagerOnPretendMysql($lockResult);
+        $logger = new RecordingLogger();
+        [$db, $manager, $statements] = $this->createManagerOnPretendMysql($lockResult, 0, $logger);
 
         $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A));
 
         // Nothing after the failed GET_LOCK: no count, no insert, and no release of a lock not held.
         $this->assertCount(1, $statements);
         $this->assertSame(0, (int) $db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
+
+        $this->assertCount(1, $logger->records);
+        $this->assertSame('warning', $logger->records[0]['level']);
+        $this->assertSame(['kind' => self::RESEND], $logger->records[0]['context']);
+        $logged = json_encode($logger->records);
+        $this->assertStringNotContainsString(self::IP_A, (string) $logged);
+        $this->assertStringNotContainsString(self::SUBJECT_A, (string) $logged);
+        $this->assertStringNotContainsString(hash('sha256', self::SUBJECT_A), (string) $logged);
+    }
+
+    public function testALockNotObtainedIsRefusedWithoutALoggerToo(): void
+    {
+        [, $manager] = $this->createManagerOnPretendMysql('0');
+
+        $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A));
+    }
+
+    public function testNothingIsLoggedWhenTheLockIsObtained(): void
+    {
+        $logger = new RecordingLogger();
+        [, $manager] = $this->createManagerOnPretendMysql('1', 0, $logger);
+
+        $this->assertTrue($manager->recordIfAllowed(self::RESEND, self::IP_A));
+        $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A, null, 1));
+
+        $this->assertSame([], $logger->records);
     }
 
     public function testRecordIfAllowedOnMysqlReleasesTheLockWhenTheCheckThrows(): void
@@ -546,7 +605,7 @@ class ThrottleEventManagerTest extends TestCase
         }
 
         $this->assertInstanceOf(\MeekroDBException::class, $thrown);
-        $this->assertStringStartsWith('SELECT RELEASE_LOCK(', $statements[count($statements) - 1][0]);
+        $this->assertSame(['RELEASE_LOCK', 'IS_USED_LOCK'], array_slice($this->statementKinds($statements), -2));
     }
 
     public function testRecordIfAllowedOnMysqlRefusesToRunInsideATransaction(): void
@@ -563,6 +622,38 @@ class ThrottleEventManagerTest extends TestCase
         } finally {
             $db->rollback();
         }
+    }
+
+    /**
+     * @return array<string, array{\Closure(MeekroDB): mixed}>
+     */
+    public static function transactionStartProvider(): array
+    {
+        return [
+            'started through MeekroDB' => [static fn (MeekroDB $db): mixed => $db->startTransaction()],
+            'a raw BEGIN' => [static fn (MeekroDB $db): mixed => $db->query('BEGIN')],
+        ];
+    }
+
+    /**
+     * @param \Closure(MeekroDB): mixed $begin
+     */
+    #[DataProvider('transactionStartProvider')]
+    public function testRecordIfAllowedRefusesToRunInsideATransactionOnSqliteToo(\Closure $begin): void
+    {
+        $begin($this->db);
+
+        $thrown = null;
+        try {
+            $this->manager->recordIfAllowed(self::RESEND, self::IP_A);
+        } catch (\LogicException $e) {
+            $thrown = $e;
+        }
+        $this->db->query('ROLLBACK');
+
+        $this->assertInstanceOf(\LogicException::class, $thrown);
+        $this->assertSame(0, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A));
     }
 
     public function testRecordIfAllowedOnSqliteTakesNoLock(): void
@@ -805,7 +896,15 @@ class ThrottleEventManagerTest extends TestCase
 
         $this->assertSame(20001, $this->manager->cleanupOldEvents());
 
-        $this->assertCount(3, $statements);
+        // Each batch is picked by its ids first: a delete with the pick as a subquery scans the
+        // whole table on MariaDB 10.8.
+        $this->assertSame(
+            ['SELECT id', 'DELETE', 'SELECT id', 'DELETE', 'SELECT id', 'DELETE'],
+            $this->statementKinds($statements)
+        );
+        foreach ($statements as [$query]) {
+            $this->assertSame(1, preg_match_all('/\b(SELECT|DELETE)\b/', $query));
+        }
         $this->assertSame(2, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
     }
 
@@ -843,14 +942,33 @@ class ThrottleEventManagerTest extends TestCase
     }
 
     /**
+     * @param \ArrayObject<int, array{string, list<mixed>}> $statements
+     * @return list<string> What each statement was, in the order sent.
+     */
+    private function statementKinds(\ArrayObject $statements): array
+    {
+        $kinds = [];
+        foreach ($statements as [$query]) {
+            preg_match('/IS_USED_LOCK|RELEASE_LOCK|GET_LOCK|COUNT|INSERT|DELETE|SELECT id/', $query, $match);
+            $kinds[] = $match[0] ?? $query;
+        }
+
+        return $kinds;
+    }
+
+    /**
      * A manager on SQLite whose connection reports the mysql driver, with GET_LOCK() answering
-     * $lockResult: the locking path cannot otherwise run without a MySQL server. The third item
-     * collects every statement as the manager sent it, as [query, params].
+     * $lockResult: the locking path cannot otherwise run without a MySQL server. IS_USED_LOCK()
+     * reports the connection as still holding the lock for the first $staleHolds checks. The third
+     * item collects every statement as the manager sent it, as [query, params].
      *
      * @return array{MeekroDB, ThrottleEventManager, \ArrayObject<int, array{string, list<mixed>}>}
      */
-    private function createManagerOnPretendMysql(string $lockResult): array
-    {
+    private function createManagerOnPretendMysql(
+        string $lockResult,
+        int $staleHolds = 0,
+        ?LoggerInterface $logger = null
+    ): array {
         $pdo = new class ('sqlite::memory:') extends \PDO {
             public bool $reportMysql = false;
 
@@ -876,8 +994,11 @@ class ThrottleEventManagerTest extends TestCase
 
         /** @var \ArrayObject<int, array{string, list<mixed>}> $statements */
         $statements = new \ArrayObject();
-        $db->addHook('pre_run', function (array $args) use ($lockResult, $statements): ?array {
+        $db->addHook('pre_run', function (array $args) use ($lockResult, $statements, &$staleHolds): ?array {
             $statements[] = [trim((string) $args['query']), array_values($args['params'])];
+            if (str_contains((string) $args['query'], 'IS_USED_LOCK(')) {
+                return [$staleHolds-- > 0 ? 'SELECT 1' : 'SELECT NULL', []];
+            }
             if (str_contains((string) $args['query'], 'GET_LOCK(')) {
                 return ["SELECT {$lockResult}", []];
             }
@@ -885,7 +1006,7 @@ class ThrottleEventManagerTest extends TestCase
             return str_contains((string) $args['query'], 'RELEASE_LOCK(') ? ['SELECT 1', []] : null;
         });
 
-        return [$db, new ThrottleEventManager($db, new EntityFactory($db)), $statements];
+        return [$db, new ThrottleEventManager($db, new EntityFactory($db), $logger), $statements];
     }
 
     /**

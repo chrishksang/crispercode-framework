@@ -6,6 +6,9 @@ namespace CrisperCode\EntityManager;
 
 use CrisperCode\Attribute\EntityManagerAttribute;
 use CrisperCode\Entity\ThrottleEvent;
+use CrisperCode\EntityFactory;
+use MeekroDB;
+use Psr\Log\LoggerInterface;
 
 /**
  * Rate limits for actions other than logging in. Each kind of action is counted on its own: per IP
@@ -36,11 +39,27 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
 
     /**
      * Named locks are server-wide and their names are capped at 64 characters, so the name is a
-     * digest of the database and the kind.
+     * digest of the database and the kind. A connection with no default database must still get a
+     * name: GET_LOCK(NULL) is an error, which would refuse every call.
      */
-    private const LOCK_NAME_SQL = "CONCAT('throttle:', SHA1(CONCAT(DATABASE(), ':', %s)))";
+    private const LOCK_NAME_SQL = "CONCAT('throttle:', SHA1(CONCAT(COALESCE(DATABASE(), ''), ':', %s)))";
 
     private const LOCK_WAIT_SECONDS = 2;
+
+    private const MAX_LOCK_RELEASES = 5;
+
+    private ?LoggerInterface $logger;
+
+    /**
+     * @param LoggerInterface|null $logger Told when a request is refused for want of the lock,
+     *                                     which is otherwise indistinguishable from a reached limit.
+     */
+    public function __construct(MeekroDB $db, EntityFactory $entityFactory, ?LoggerInterface $logger = null)
+    {
+        parent::__construct($db, $entityFactory);
+
+        $this->logger = $logger;
+    }
 
     /**
      * Records the event if every limit allows it. Act only when this returns true.
@@ -48,6 +67,9 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      * Atomic on MySQL and MariaDB, where a per-kind named lock is held around the counts and the
      * insert; a lock not obtained within two seconds is a refusal. On SQLite and PostgreSQL no lock
      * is taken, so requests from separate processes at the same moment can overshoot a limit.
+     *
+     * A transaction is refused on every driver, but one opened implicitly (autocommit off, no
+     * statement run yet) cannot be seen: do not use the manager on such a connection.
      *
      * A refusal is not recorded, so a limit that was reached clears one window after the oldest
      * counted event. That does not stop someone holding a subject or the total at its limit by
@@ -65,7 +87,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      * @param int|null $maxEventsTotal For the kind as a whole; null for no such limit.
      *
      * @throws \InvalidArgumentException If the kind, the IP key or the window is not valid.
-     * @throws \LogicException On MySQL and MariaDB, if called inside a transaction.
+     * @throws \LogicException If called inside a transaction.
      */
     public function recordIfAllowed(
         string $kind,
@@ -240,22 +262,21 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         $cutoff = $this->cutoff($olderThanHours * 3600);
         $deleted = 0;
 
-        // Batched so that a long backlog is never one long-running delete. SQLite builds without
-        // DELETE … LIMIT exist, and MySQL takes neither LIMIT directly in an IN subquery nor a
-        // subquery on the table being deleted from, hence the derived table.
+        // Batched so that a backlog is never one long delete. The ids are read first because
+        // DELETE … LIMIT is not in every SQLite build and the subquery form scans the table on MariaDB 10.8.
         do {
-            $this->db->query(
-                "DELETE FROM throttle_events WHERE id IN (
-                    SELECT id FROM (
-                        SELECT id FROM throttle_events WHERE occurred_at < %s LIMIT %i
-                    ) AS batch
-                )",
+            $ids = $this->db->queryFirstColumn(
+                "SELECT id FROM throttle_events WHERE occurred_at < %s LIMIT %i",
                 $cutoff,
                 self::CLEANUP_BATCH_SIZE
             );
-            $batch = (int) $this->db->affectedRows();
-            $deleted += $batch;
-        } while ($batch === self::CLEANUP_BATCH_SIZE);
+            if ($ids === []) {
+                break;
+            }
+
+            $this->db->query("DELETE FROM throttle_events WHERE id IN %li", $ids);
+            $deleted += (int) $this->db->affectedRows();
+        } while (count($ids) === self::CLEANUP_BATCH_SIZE);
 
         return $deleted;
     }
@@ -316,14 +337,15 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
     private function withKindLock(string $kind, \Closure $body): bool
     {
         $pdo = $this->db->get();
-        if (!$pdo instanceof \PDO || $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME) !== 'mysql') {
-            return $body();
-        }
 
         // Inside a transaction the counts come from its snapshot and the insert stays invisible to
         // other connections after the lock is released, so no limit would hold.
-        if ($pdo->inTransaction()) {
+        if ($pdo instanceof \PDO && $pdo->inTransaction()) {
             throw new \LogicException('ThrottleEventManager::recordIfAllowed() cannot run inside a transaction.');
+        }
+
+        if (!$pdo instanceof \PDO || $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME) !== 'mysql') {
+            return $body();
         }
 
         // 0 is a timeout and NULL an error. Either way the counts cannot be trusted: refuse.
@@ -333,13 +355,24 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
             self::LOCK_WAIT_SECONDS
         );
         if ((string) $obtained !== '1') {
+            $this->logger?->warning('Throttle lock not obtained; the request was refused.', ['kind' => $kind]);
+
             return false;
         }
 
         try {
             return $body();
         } finally {
-            $this->db->queryFirstField('SELECT RELEASE_LOCK(' . self::LOCK_NAME_SQL . ')', $kind);
+            // The server counts re-acquisition. A call that died inside the lock on a connection that
+            // lived on left its hold behind, and one release would leave every other connection refused.
+            $releases = 0;
+            do {
+                $this->db->queryFirstField('SELECT RELEASE_LOCK(' . self::LOCK_NAME_SQL . ')', $kind);
+                $held = $this->db->queryFirstField(
+                    'SELECT IS_USED_LOCK(' . self::LOCK_NAME_SQL . ') = CONNECTION_ID()',
+                    $kind
+                );
+            } while ((string) $held === '1' && ++$releases < self::MAX_LOCK_RELEASES);
         }
     }
 
