@@ -12,10 +12,9 @@ class TwigFactory
 {
     public static function create(FrameworkConfig $config): Twig
     {
-        $cache = false;
-        if ($config->isProduction()) {
-            $cache = $config->getCachePath();
-        }
+        // A compiled copy would hide a template edit in development, and a test run must not need a writable cache
+        $uncached = [FrameworkConfig::ENVIRONMENT_DEVELOPMENT, FrameworkConfig::ENVIRONMENT_TEST];
+        $cache = in_array($config->getEnvironment(), $uncached, true) ? false : $config->getCachePath();
 
         $twig = Twig::create($config->getTemplatesPath(), ['cache' => $cache]);
         $twig->addExtension(new IntlExtension());

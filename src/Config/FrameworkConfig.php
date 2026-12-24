@@ -35,6 +35,25 @@ namespace CrisperCode\Config;
  */
 class FrameworkConfig
 {
+    public const string ENVIRONMENT_PRODUCTION = 'production';
+    public const string ENVIRONMENT_STAGING = 'staging';
+    public const string ENVIRONMENT_TEST = 'test';
+    public const string ENVIRONMENT_DEVELOPMENT = 'development';
+
+    /**
+     * The only values the environment may take, compared exactly.
+     *
+     * Development alone relaxes security: it shows error details and drops the session cookie's Secure flag.
+     *
+     * @var list<string>
+     */
+    public const array ENVIRONMENTS = [
+        self::ENVIRONMENT_PRODUCTION,
+        self::ENVIRONMENT_STAGING,
+        self::ENVIRONMENT_TEST,
+        self::ENVIRONMENT_DEVELOPMENT,
+    ];
+
     private string $rootPath;
     private string $environment;
     private string $appName;
@@ -79,6 +98,15 @@ class FrameworkConfig
         ?string $systemMasterKey = null,
     ) {
         $this->rootPath = rtrim($rootPath, '/');
+
+        // A misspelt environment must stop the app, not run it as some unintended one
+        if (!in_array($environment, self::ENVIRONMENTS, true)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Environment %s is not supported. Use one of: %s.',
+                json_encode($environment, JSON_INVALID_UTF8_SUBSTITUTE),
+                implode(', ', self::ENVIRONMENTS)
+            ));
+        }
         $this->environment = $environment;
         $this->appName = $appName;
 
@@ -116,7 +144,11 @@ class FrameworkConfig
      * Create a configuration instance from environment variables.
      * Useful for quick setup where all config comes from env.
      *
-     * Reads from $_ENV (preferred) with fallback to $_SERVER.
+     * Reads from $_ENV (preferred) with fallback to $_SERVER, then getenv().
+     *
+     * ENVIRONMENT must be one of self::ENVIRONMENTS; unset or empty means production.
+     *
+     * @throws \InvalidArgumentException If ENVIRONMENT holds any other value.
      */
     public static function fromEnvironment(
         string $rootPath,
@@ -125,7 +157,9 @@ class FrameworkConfig
     ): self {
         return new self(
             rootPath: $rootPath,
-            environment: self::getEnv('ENVIRONMENT') ?? 'production',
+            environment: (self::getEnv('ENVIRONMENT') ?? '') === ''
+                ? self::ENVIRONMENT_PRODUCTION
+                : self::getEnv('ENVIRONMENT'),
             appName: $appName,
             vendorPath: $vendorPath,
             dbDriver: self::getEnv('DB_DRIVER'),
@@ -142,15 +176,22 @@ class FrameworkConfig
     }
 
     /**
-     * Get environment variable from $_ENV or $_SERVER.
+     * Get environment variable from $_ENV, $_SERVER or getenv(), in that order.
      *
      * @param string $key Environment variable name.
      * @return string|null The value or null if not set.
      */
     private static function getEnv(string $key): ?string
     {
-        // Prefer $_ENV, fallback to $_SERVER
-        return $_ENV[$key] ?? $_SERVER[$key] ?? null;
+        $value = $_ENV[$key] ?? $_SERVER[$key] ?? null;
+        if ($value !== null) {
+            return $value;
+        }
+
+        // $_ENV is empty unless variables_order has E, and neither superglobal sees putenv()
+        $value = getenv($key);
+
+        return $value === false ? null : $value;
     }
 
     public function getRootPath(): string
@@ -165,12 +206,15 @@ class FrameworkConfig
 
     public function isDevelopment(): bool
     {
-        return $this->environment === 'development';
+        return $this->environment === self::ENVIRONMENT_DEVELOPMENT;
     }
 
+    /**
+     * True for production only, so not for staging. Whether to relax a safeguard is a question for isDevelopment().
+     */
     public function isProduction(): bool
     {
-        return $this->environment === 'production';
+        return $this->environment === self::ENVIRONMENT_PRODUCTION;
     }
 
     public function getAppName(): string

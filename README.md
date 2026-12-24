@@ -88,6 +88,50 @@ If you prefer, you can configure database settings via environment variables:
 
 Legacy `MYSQL_*` variables are also supported.
 
+`FrameworkConfig::fromEnvironment()` reads each variable from `$_ENV`, then `$_SERVER`, then `getenv()`. Read the
+environment from the config it returns (`getEnvironment()`, `isDevelopment()`, `isProduction()`) rather than from
+`getenv('ENVIRONMENT')`, so the app and the framework cannot disagree about it.
+
+### Environments
+
+The environment is one of `FrameworkConfig::ENVIRONMENTS`, compared exactly:
+
+| Value | Session cookie `Secure` | Error details shown | Log level | Compiled templates cached |
+|---|---|---|---|---|
+| `production` | yes | no | info | yes |
+| `staging` | yes | no | info | yes |
+| `test` | yes | no | info | no |
+| `development` | no | yes | debug | no |
+
+- `ENVIRONMENT` unset or empty means `production`.
+- Any other value makes `FrameworkConfig` throw `InvalidArgumentException`, from the constructor and from
+  `fromEnvironment()` alike. That includes another case (`Production`), an abbreviation (`prod`, `dev`), `testing`,
+  and surrounding whitespace.
+- `development` is the only value that relaxes a safeguard. `isProduction()` is true for `production` alone; use it for
+  what only the live site does, and `isDevelopment()` to decide whether to relax something.
+
+`SessionConfig::configure()` marks the session cookie `Secure` in every environment except `development`, so a browser
+sends it over HTTPS only. Browsers make an exception for `http://localhost` and `http://127.0.0.1`, and for nothing
+else.
+
+**A development setup reached over plain HTTP by a LAN address or a custom hostname (`http://192.168.1.20:8080`,
+`http://myapp.test`) must set `ENVIRONMENT=development`.** Otherwise the browser never sends the session cookie back:
+every request starts a new session, so login appears to succeed and the next page is logged out, and every form fails
+its CSRF check.
+
+`SessionConfig::IDLE_LIFETIME_SECONDS` is how long an unused session is kept (`session.gc_maxlifetime`). Use it in
+anything that collects expired sessions outside PHP's own garbage collection.
+
+### Upgrading to 0.6.0
+
+- An `ENVIRONMENT` outside the four values above now throws when the config is built. Before, it ran as a
+  non-production, non-development environment.
+- The session cookie is `Secure` in `staging` and `test`, where it was not before. Only `development` is exempt; see
+  the note above about plain HTTP on anything other than `localhost`.
+- `staging` now caches compiled templates like `production`: clear the cache directory on deploy.
+- `fromEnvironment()` falls back to `getenv()`, so a variable set only with `putenv()` is now read. `$_ENV` and
+  `$_SERVER` still win when they hold the variable.
+
 ## Diagnostics
 
 `CrisperCode\Diagnostics` holds the read-only facts behind an admin status page. Controllers, routes and templates stay in the app.

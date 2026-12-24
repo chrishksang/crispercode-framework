@@ -18,6 +18,11 @@ use CrisperCode\Config\FrameworkConfig;
 class SessionConfig
 {
     /**
+     * How long an unused session is kept, for anything that collects sessions outside PHP's own garbage collection.
+     */
+    public const int IDLE_LIFETIME_SECONDS = 86400;
+
+    /**
      * Initializes a secure PHP session with hardened configuration.
      *
      * This should be called before session_start() in the application bootstrap.
@@ -42,7 +47,7 @@ class SessionConfig
             'lifetime' => 0, // Session cookie (expires when browser closes)
             'path' => '/',
             'domain' => '', // Current domain
-            'secure' => $config->isProduction(), // HTTPS only in production
+            'secure' => !$config->isDevelopment(), // HTTPS only, except in development
             'httponly' => true, // Prevent JavaScript access
             'samesite' => 'Lax', // CSRF protection
         ]);
@@ -51,7 +56,7 @@ class SessionConfig
         session_name($config->getSessionName());
 
         // Configure session garbage collection
-        ini_set('session.gc_maxlifetime', '86400'); // 24 hours
+        ini_set('session.gc_maxlifetime', (string) self::IDLE_LIFETIME_SECONDS);
         ini_set('session.gc_probability', '1');
         ini_set('session.gc_divisor', '100');
     }
