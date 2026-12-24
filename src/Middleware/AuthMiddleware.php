@@ -16,7 +16,6 @@ use Psr\Http\Server\RequestHandlerInterface;
  *
  * If the user is not logged in, attempts remember me authentication.
  * If still not authenticated, redirects to the login page.
- * A session that AuthService::logoutIfEmailUnverified() ends is treated as not authenticated.
  * If authenticated, the User entity is added to the request attributes.
  *
  * @package CrisperCode\Middleware
@@ -46,8 +45,8 @@ class AuthMiddleware
     {
         $user = $this->authService->getUser();
 
-        if ($user instanceof \CrisperCode\Entity\User && $this->authService->logoutIfEmailUnverified()) {
-            // The session's token is revoked and the cookie cleared. A replayed cookie is refused on its own.
+        if ($this->authService->logoutIfEmailUnverified()) {
+            // Remember me is not tried: the logout has just cleared its cookie.
             $user = null;
         } elseif (!$user instanceof \CrisperCode\Entity\User) {
             $userAgent = $request->getHeaderLine('User-Agent');

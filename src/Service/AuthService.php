@@ -81,8 +81,8 @@ class AuthService
     private bool $userLoaded = false;
 
     /**
-     * @param bool $requireVerifiedEmail Refuse users whose email is not verified: at login, at
-     *   remember-me login, and in AuthMiddleware for a session that already exists.
+     * @param bool $requireVerifiedEmail Refuse unverified users at login, at remember-me login and,
+     *   through AuthMiddleware, in existing sessions.
      */
     public function __construct(
         EntityFactory $entityFactory,
@@ -113,7 +113,7 @@ class AuthService
      * @param bool $rememberMe Whether to create a remember me token.
      * @param string|null $userAgent The browser user agent.
      * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int, emailNotVerified?: true}
-     *   emailNotVerified is set only when the password was right and a verified email is required.
+     *   emailNotVerified is set only when the password was right.
      */
     public function attemptLogin(
         string $email,
@@ -164,8 +164,8 @@ class AuthService
             ];
         }
 
-        // Only here, with the password proven, may the answer differ from the one for a wrong password.
-        // Not recorded: counting it would lock the owner out for knowing their password.
+        // Checked after the password, or the answer would reveal that the account exists.
+        // Not recorded as an attempt: it would count towards the owner's lockout.
         if ($this->requireVerifiedEmail && !$user->emailVerified) {
             $this->logger->info('Login refused: email not verified', [
                 'user_id' => $user->id,
@@ -368,9 +368,9 @@ class AuthService
     /**
      * Logs the current user out if a verified email is required and theirs is not verified.
      *
-     * Sends a cookie and a new session ID, so call it before any output, as AuthMiddleware does.
+     * Call it before any output: it sends a cookie and a new session ID.
      *
-     * @return bool True if a login was ended.
+     * @return bool True if the user was logged out.
      */
     public function logoutIfEmailUnverified(): bool
     {
@@ -442,7 +442,7 @@ class AuthService
             return false;
         }
 
-        if ($this->requireVerifiedEmail && $user instanceof User && !$user->emailVerified) {
+        if ($this->requireVerifiedEmail && !$user->emailVerified) {
             $this->rememberTokenManager->revokeToken($parsed['series']);
             $this->sendRememberCookie('', time() - 3600);
             $this->logger->info('Remember me login refused: email not verified', [

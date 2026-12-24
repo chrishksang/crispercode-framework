@@ -24,9 +24,6 @@ use Slim\Psr7\Response;
 use TestDataFactory;
 use Tests\CrisperCode\Fixtures\CookieRecordingAuthService;
 
-/**
- * The option to refuse users whose email is not verified, on real SQLite.
- */
 class AuthServiceRequireVerifiedEmailTest extends TestCase
 {
     private const EMAIL = 'someone@example.com';
@@ -40,12 +37,19 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
     ];
     private const FAILURE = ['success' => false, 'error' => 'Invalid email or password.'];
 
+    private static string $passwordHash;
+
     private MeekroDB $db;
     private EntityFactory $entityFactory;
     private User $user;
 
-    /** @var list<CookieRecordingAuthService> Every service a harness request built, in order. */
-    private array $services = [];
+    /** Built by the most recent harness request. */
+    private CookieRecordingAuthService $lastService;
+
+    public static function setUpBeforeClass(): void
+    {
+        self::$passwordHash = password_hash(self::PASSWORD, PASSWORD_DEFAULT);
+    }
 
     protected function setUp(): void
     {
@@ -60,11 +64,10 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
         $this->db = createTestDatabase();
         seedTestDatabase($this->db);
         $this->entityFactory = new EntityFactory($this->db);
-        $this->services = [];
 
         $this->user = TestDataFactory::createUser($this->db, [
             'email' => self::EMAIL,
-            'password_hash' => password_hash(self::PASSWORD, PASSWORD_DEFAULT),
+            'password_hash' => self::$passwordHash,
         ]);
         $this->assertFalse($this->user->emailVerified);
     }
@@ -80,7 +83,7 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
     public function testByDefaultAnUnverifiedUserLogsIn(): void
     {
-        $authService = $this->authService(null);
+        $authService = $this->authService();
 
         $result = $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP, true);
 
@@ -94,7 +97,7 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
     {
         $this->presentRememberCookie();
 
-        $this->assertTrue($this->authService(null)->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+        $this->assertTrue($this->authService()->attemptRememberMeLogin('Mozilla/5.0', self::IP));
     }
 
     public function testLoginWithTheRightPasswordIsRefusedWithItsOwnResult(): void
@@ -167,7 +170,7 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
         $this->assertNoAuthenticatedSession($authService);
         $this->assertSame(0, $this->tokenCount());
-        $last = $authService->cookies[array_key_last($authService->cookies)];
+        $last = end($authService->cookies);
         $this->assertSame('', $last['value']);
         $this->assertLessThan(time(), $last['expires']);
     }
@@ -203,52 +206,40 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
     {
         $harness = new MultiRequestHarness($this->app(true));
 
-        try {
-            $harness->post('/session');
-            $sessionId = (string) $harness->lastSessionId();
-            $this->assertSame(self::AUTH_KEYS, array_values(array_intersect(
-                self::AUTH_KEYS,
-                array_keys($harness->sessionData($sessionId))
-            )));
-            $this->assertSame(1, $this->tokenCount());
+        $harness->post('/session');
+        $sessionId = (string) $harness->lastSessionId();
+        $this->assertSame([], array_diff(self::AUTH_KEYS, array_keys($harness->sessionData($sessionId))));
+        $this->assertSame(1, $this->tokenCount());
 
-            $response = $harness->get('/me', $sessionId);
+        $response = $harness->get('/me', $sessionId);
 
-            $this->assertSame(302, $response->getStatusCode());
-            $this->assertSame('/login', $response->getHeaderLine('Location'));
-            $session = $harness->sessionData((string) $harness->lastSessionId());
-            $this->assertSame([], array_intersect(self::AUTH_KEYS, array_keys($session)));
-            $this->assertSame('/me', $session['intended_url']);
-            $this->assertSame(0, $this->tokenCount());
-            $cleared = $this->services[array_key_last($this->services)]->cookies;
-            $this->assertSame('', $cleared[array_key_last($cleared)]['value']);
+        $this->assertSame(302, $response->getStatusCode());
+        $this->assertSame('/login', $response->getHeaderLine('Location'));
+        $session = $harness->sessionData((string) $harness->lastSessionId());
+        $this->assertSame([], array_intersect(self::AUTH_KEYS, array_keys($session)));
+        $this->assertSame('/me', $session['intended_url']);
+        $this->assertSame(0, $this->tokenCount());
+        $this->assertSame('', end($this->lastService->cookies)['value']);
 
-            // Verifying afterwards does not bring the ended session back.
-            $this->verifyUser();
-            $this->assertSame(302, $harness->get('/me', (string) $harness->lastSessionId())->getStatusCode());
-        } finally {
-            $harness->close();
-        }
+        // Verifying afterwards does not bring the ended session back.
+        $this->verifyUser();
+        $this->assertSame(302, $harness->get('/me', (string) $harness->lastSessionId())->getStatusCode());
     }
 
     public function testAUserVerifiedBetweenRequestsIsHonouredOnTheNext(): void
     {
         $harness = new MultiRequestHarness($this->app(true));
 
-        try {
-            $harness->post('/session');
-            $sessionId = (string) $harness->lastSessionId();
-            $this->verifyUser();
+        $harness->post('/session');
+        $sessionId = (string) $harness->lastSessionId();
+        $this->verifyUser();
 
-            $response = $harness->get('/me', $sessionId);
+        $response = $harness->get('/me', $sessionId);
 
-            $this->assertSame(200, $response->getStatusCode());
-            $this->assertSame((string) $this->user->id, (string) $response->getBody());
-            $this->assertSame(1, $this->tokenCount());
-            $this->assertSame(200, $harness->get('/me', $sessionId)->getStatusCode());
-        } finally {
-            $harness->close();
-        }
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame((string) $this->user->id, (string) $response->getBody());
+        $this->assertSame(1, $this->tokenCount());
+        $this->assertSame(200, $harness->get('/me', $sessionId)->getStatusCode());
     }
 
     public function testAUserWhoseVerificationIsWithdrawnIsRefusedOnTheNextRequest(): void
@@ -256,69 +247,55 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
         $this->verifyUser();
         $harness = new MultiRequestHarness($this->app(true));
 
-        try {
-            $harness->post('/session');
-            $sessionId = (string) $harness->lastSessionId();
-            $this->assertSame(200, $harness->get('/me', $sessionId)->getStatusCode());
+        $harness->post('/session');
+        $sessionId = (string) $harness->lastSessionId();
+        $this->assertSame(200, $harness->get('/me', $sessionId)->getStatusCode());
 
-            $this->db->query('UPDATE users SET email_verified = 0 WHERE id = %i', $this->user->id);
+        $this->db->query('UPDATE users SET email_verified = 0 WHERE id = %i', $this->user->id);
 
-            $this->assertSame(302, $harness->get('/me', $sessionId)->getStatusCode());
-            $this->assertSame(0, $this->tokenCount());
-        } finally {
-            $harness->close();
-        }
+        $this->assertSame(302, $harness->get('/me', $sessionId)->getStatusCode());
+        $this->assertSame(0, $this->tokenCount());
     }
 
     public function testTheMiddlewareRefusesARememberMeCookieOfAnUnverifiedUser(): void
     {
         $cookie = $this->presentRememberCookie();
-        unset($_COOKIE[RememberTokenManager::COOKIE_NAME]);
         $harness = new MultiRequestHarness($this->app(true));
 
-        try {
-            $request = (new ServerRequestFactory())->createServerRequest('GET', '/me')
-                ->withCookieParams([RememberTokenManager::COOKIE_NAME => $cookie]);
+        $request = (new ServerRequestFactory())->createServerRequest('GET', '/me')
+            ->withCookieParams([RememberTokenManager::COOKIE_NAME => $cookie]);
 
-            $response = $harness->request($request);
+        $response = $harness->request($request);
 
-            $this->assertSame(302, $response->getStatusCode());
-            $session = $harness->sessionData((string) $harness->lastSessionId());
-            $this->assertSame([], array_intersect(self::AUTH_KEYS, array_keys($session)));
-            $this->assertSame(0, $this->tokenCount());
-        } finally {
-            $harness->close();
-        }
+        $this->assertSame(302, $response->getStatusCode());
+        $session = $harness->sessionData((string) $harness->lastSessionId());
+        $this->assertSame([], array_intersect(self::AUTH_KEYS, array_keys($session)));
+        $this->assertSame(0, $this->tokenCount());
     }
 
     public function testByDefaultTheMiddlewareHonoursAnUnverifiedUsersSession(): void
     {
-        $harness = new MultiRequestHarness($this->app(null));
+        $harness = new MultiRequestHarness($this->app());
 
-        try {
-            $harness->post('/session');
+        $harness->post('/session');
 
-            $response = $harness->get('/me', (string) $harness->lastSessionId());
+        $response = $harness->get('/me', (string) $harness->lastSessionId());
 
-            $this->assertSame(200, $response->getStatusCode());
-            $this->assertSame(1, $this->tokenCount());
-        } finally {
-            $harness->close();
-        }
+        $this->assertSame(200, $response->getStatusCode());
+        $this->assertSame(1, $this->tokenCount());
     }
 
     /**
-     * An app with a route that starts a session without checking anything, as an app's own code
-     * might, and a route behind the middleware. Each request gets a new service, as under FPM.
+     * Each request gets a new service, as under FPM. /session uses login(), which does not check.
      */
-    private function app(?bool $requireVerifiedEmail): App
+    private function app(bool ...$requireVerifiedEmail): App
     {
         $app = AppFactory::create();
-        $newAuthService = fn (): CookieRecordingAuthService => $this->services[]
-            = $this->authService($requireVerifiedEmail);
+        $newAuthService = fn (): CookieRecordingAuthService => $this->lastService
+            = $this->authService(...$requireVerifiedEmail);
 
         $app->post('/session', function () use ($newAuthService): ResponseInterface {
-            $newAuthService()->login($this->freshUser(), true, 'Mozilla/5.0', self::IP);
+            $newAuthService()->login($this->user, true, 'Mozilla/5.0', self::IP);
             $_SESSION['auth_encryption_key'] = str_repeat('k', 32);
 
             return new Response();
@@ -336,42 +313,24 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
         return $app;
     }
 
-    /**
-     * @param bool|null $requireVerifiedEmail Null leaves the argument out, as an existing app does.
-     */
-    private function authService(?bool $requireVerifiedEmail): CookieRecordingAuthService
+    /** Called with no argument, it leaves the constructor's default in place. */
+    private function authService(bool ...$requireVerifiedEmail): CookieRecordingAuthService
     {
-        $arguments = [
+        return new CookieRecordingAuthService(
             $this->entityFactory,
             new LoginAttemptManager($this->db, $this->entityFactory),
             new RememberTokenManager($this->db, $this->entityFactory),
             new NullLogger(),
-        ];
-        if ($requireVerifiedEmail !== null) {
-            $arguments[] = $requireVerifiedEmail;
-        }
-
-        return new CookieRecordingAuthService(...$arguments);
-    }
-
-    private function freshUser(): User
-    {
-        $user = $this->entityFactory->findById(User::class, $this->user->id);
-        $this->assertInstanceOf(User::class, $user);
-
-        return $user;
+            ...$requireVerifiedEmail
+        );
     }
 
     private function verifyUser(): void
     {
-        $user = $this->freshUser();
-        $user->markEmailVerified();
-        $user->save();
+        $this->user->markEmailVerified();
+        $this->user->save();
     }
 
-    /**
-     * Issues a remember-me token for the user and puts its cookie in the current request.
-     */
     private function presentRememberCookie(): string
     {
         $issued = (new RememberTokenManager($this->db, $this->entityFactory))

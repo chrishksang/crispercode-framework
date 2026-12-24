@@ -268,7 +268,7 @@ Parameters that carry secrets are marked `#[\SensitiveParameter]`, which hides t
 
 ### Requiring a verified email
 
-By default the framework does not look at `User::$emailVerified`: a user who has not verified their email logs in like any other, and whether to let them is the app's decision. To have the framework refuse them, turn on `requireVerifiedEmail`, an optional constructor argument of `AuthService`. PHP-DI's autowiring leaves optional arguments at their defaults, so set it in the definition:
+By default a user whose email is not verified (`User::$emailVerified`) logs in like any other, and whether to let them is the app's decision. To have the framework refuse them, turn on `requireVerifiedEmail`, the last, optional constructor argument of `AuthService`. PHP-DI's autowiring leaves optional arguments at their defaults, so set it in the definition:
 
 ```php
 use CrisperCode\Service\AuthService;
@@ -277,17 +277,22 @@ AuthService::class => \DI\autowire()
     ->constructorParameter('requireVerifiedEmail', true),
 ```
 
-With `TracedAuthService`, pass it as the last argument, or use `\DI\autowire(TracedAuthService::class)` with the same `constructorParameter()`.
+`TracedAuthService` takes the same argument: use `\DI\autowire(TracedAuthService::class)`.
 
 With the option on:
 
-- `attemptLogin()` refuses an unverified user whose password was right with `['success' => false, 'error' => '...', 'emailNotVerified' => true]`, so the app can offer to resend the verification email. A wrong password gets the usual answer, whether or not the account is verified. The refusal is not recorded as a failed attempt, so it does not count towards the lockout, and it clears no earlier failures.
+- `attemptLogin()` refuses an unverified user whose password was right with `['success' => false, 'error' => '...', 'emailNotVerified' => true]`, so the app can offer to resend the verification email. A wrong password gets the usual answer. The refusal is not recorded as an attempt: it neither counts towards the lockout nor clears earlier failures.
 - `attemptRememberMeLogin()` returns `false` for an unverified user, revokes the token and clears the cookie.
-- `AuthMiddleware` ends a session that belongs to an unverified user, as `logout()` would (the session is emptied except for the CSRF tokens, its remember-me token revoked and the cookie cleared), and redirects to `/login` as for an anonymous visitor. The user is read from the database on each request, so verification takes effect at once in both directions.
+- `AuthMiddleware` logs an unverified user out as `logout()` would (session emptied except for the CSRF tokens, its remember-me token revoked, cookie cleared) and redirects to `/login`. The user is read from the database on each request, so a change to `emailVerified` takes effect at once, in both directions.
 
-An app that did its own verification check after a successful `attemptLogin()` must branch on `emailNotVerified` instead: with the option on, a correct password on an unverified account no longer returns `success`.
+An app that does its own check after a successful `attemptLogin()` must branch on `emailNotVerified` instead.
 
-`login()` does not check: it logs in whichever user the app gives it, and the middleware ends that session at the next request if the user is unverified. Routes outside `AuthMiddleware` that read `getUser()` or `isLoggedIn()` are not checked either; call `AuthService::logoutIfEmailUnverified()` before any output where that matters.
+Two things are the app's to guard:
+
+- **Resending.** Neither the refused login nor `resendVerificationEmail()` is rate limited, and each resend invalidates the link before it. Limit resends, and do not send one automatically on `emailNotVerified`.
+- **Confirming.** If the password was set before the address was verified, do not call `verifyEmail()` on a GET: anyone can register someone else's address, and a click on the emailed link would verify an account that person holds the password to. Have the confirm step ask for the password or set a new one.
+
+`login()` does not check: an unverified user is logged in, and the middleware ends that session at their next request. Routes outside `AuthMiddleware` that read `getUser()` or `isLoggedIn()` are not checked either: there, call `AuthService::logoutIfEmailUnverified()` before any output.
 
 ### Upgrading to 0.6.0
 
