@@ -36,7 +36,7 @@ class BlindIndexService
      * @param string $userContext User-specific context (e.g., user ID) to prevent frequency analysis across users.
      * @return string The hashed term (hex encoded).
      */
-    public function generateHash(string $word, string $userContext): string
+    public function generateHash(#[\SensitiveParameter] string $word, string $userContext): string
     {
         $normalizedWord = $this->normalize($word);
 
@@ -52,7 +52,7 @@ class BlindIndexService
     /**
      * Normalizes a word for consistent hashing.
      */
-    private function normalize(string $word): string
+    private function normalize(#[\SensitiveParameter] string $word): string
     {
         // Lowercase and remove non-alphanumeric characters
         $word = mb_strtolower(trim($word));
@@ -64,7 +64,7 @@ class BlindIndexService
      *
      * @return array<string> Unique tokens
      */
-    public function tokenize(string $text): array
+    public function tokenize(#[\SensitiveParameter] string $text): array
     {
         $text = mb_strtolower($text);
         // Split by non-word characters

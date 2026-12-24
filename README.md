@@ -216,6 +216,8 @@ In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can ne
 
 `CrisperCode\Service\AuthService` handles logins, sessions, remember-me tokens and login rate limiting; `CrisperCode\Middleware\AuthMiddleware` protects routes with it, redirecting anyone who is not logged in to `/login`.
 
+Parameters that carry a password, a raw token, a key or the text being encrypted are marked `#[\SensitiveParameter]`, so their values stay out of stack traces. PHP does not inherit the attribute: a subclass that overrides one of these methods, or a class that implements `EmailServiceInterface`, must repeat it on its own parameters.
+
 ### Requiring a verified email
 
 By default the framework does not look at `User::$emailVerified`: a user who has not verified their email logs in like any other, and whether to let them is the app's decision. To have the framework refuse them, turn on `requireVerifiedEmail`, an optional constructor argument of `AuthService`. PHP-DI's autowiring leaves optional arguments at their defaults, so set it in the definition:
@@ -231,11 +233,20 @@ With `TracedAuthService`, pass it as the last argument, or use `\DI\autowire(Tra
 
 With the option on:
 
-- `attemptLogin()` refuses an unverified user whose password was right with `['success' => false, 'error' => '...', 'emailNotVerified' => true]`, so the app can offer to resend the verification email. A wrong password gets the usual answer, whether or not the account is verified. The refused attempt counts towards the lockout like a failed one.
+- `attemptLogin()` refuses an unverified user whose password was right with `['success' => false, 'error' => '...', 'emailNotVerified' => true]`, so the app can offer to resend the verification email. A wrong password gets the usual answer, whether or not the account is verified. The refusal is not recorded as a failed attempt, so it does not count towards the lockout, and it clears no earlier failures.
 - `attemptRememberMeLogin()` returns `false` for an unverified user, revokes the token and clears the cookie.
-- `AuthMiddleware` ends a session that belongs to an unverified user, as `logout()` would (the session is emptied, its remember-me token revoked and the cookie cleared), and redirects to `/login` as for an anonymous visitor. The user is read from the database on each request, so verification takes effect at once in both directions.
+- `AuthMiddleware` ends a session that belongs to an unverified user, as `logout()` would (the session is emptied except for the CSRF tokens, its remember-me token revoked and the cookie cleared), and redirects to `/login` as for an anonymous visitor. The user is read from the database on each request, so verification takes effect at once in both directions.
+
+An app that did its own verification check after a successful `attemptLogin()` must branch on `emailNotVerified` instead: with the option on, a correct password on an unverified account no longer returns `success`.
 
 `login()` does not check: it logs in whichever user the app gives it, and the middleware ends that session at the next request if the user is unverified. Routes outside `AuthMiddleware` that read `getUser()` or `isLoggedIn()` are not checked either; call `AuthService::logoutIfEmailUnverified()` before any output where that matters.
+
+### Upgrading to 0.6.0
+
+- `AuthService::findUserByEmail()` returns `null`, without a query, for an email that is not valid UTF-8, is longer than 254 characters or contains a control character. `attemptLogin()` treats such an email as invalid credentials: the usual answer, at the usual cost, counted towards the client's lockout.
+- A client address given to `attemptLogin()`, `login()`, `attemptRememberMeLogin()` or `getLockoutSeconds()` that is neither an IP address nor a network key of the form address/prefix length (`2001:db8:1:2::/64`) is recorded as `0.0.0.0`, `AuthService::UNKNOWN_IP_ADDRESS`, and a warning is logged. All such clients share one lockout.
+- A login's attempts are counted under the email the account is stored with, where the database matched the submitted spelling to an account. `attemptLogin()` now looks the user up before it checks the lockout.
+- `AuthService` has a new optional constructor argument, `requireVerifiedEmail`, off by default. Nothing changes until an app turns it on; see "Requiring a verified email". A subclass that overrides the constructor has to pass it on to use it.
 
 ## Running under a long-running worker
 
@@ -362,10 +373,6 @@ The first argument is a factory for the app's real stack, called afresh for each
 `assertAll()` checks that forms still work when the first page the app renders is the guard's failure page, that a token is accepted only in the session it was issued to, that the failure page shows no other session's token, and that the reset middleware runs inside the error middleware. A failed check throws `WorkerStackAssertionFailed`, whose message gives the request, the answer and the likely mistake. The constructor's other arguments, documented on it, are for an app that does not answer a rejected form with a 400, or whose worker loop does more per request.
 
 Not covered: the app's own Twig globals and the logged-in user (test those with the harness directly), and more than one worker thread.
-
-## Upgrading to 0.6.0
-
-- `AuthService` has a new optional constructor argument, `requireVerifiedEmail`, off by default. Nothing changes until an app turns it on; see "Requiring a verified email". A subclass that overrides the constructor has to pass it on to use it.
 
 ## Testing (contributors)
 
