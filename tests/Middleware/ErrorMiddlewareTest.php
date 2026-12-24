@@ -149,6 +149,18 @@ class ErrorMiddlewareTest extends TestCase
 
         $this->assertSame(500, $response->getStatusCode());
         $this->assertStringContainsString('Oops! Something went wrong', (string) $response->getBody());
+        $this->assertStringContainsString('<style>', (string) $response->getBody());
+    }
+
+    public function testPlainHtmlFallbackGivesItsStyleTheNonceOfTheRequest(): void
+    {
+        $view = $this->createStub(Twig::class);
+        $view->method('render')->willThrowException(new RuntimeException('template missing'));
+        $request = $this->request('GET', '/')->withAttribute('csp_nonce', 'bm9uY2U+"');
+
+        $response = $this->handle($request, new RuntimeException('boom'), view: $view);
+
+        $this->assertStringContainsString('<style nonce="bm9uY2U+&quot;">', (string) $response->getBody());
     }
 
     /**

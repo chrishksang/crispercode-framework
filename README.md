@@ -214,7 +214,7 @@ In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can ne
 
 ## Error responses
 
-`CrisperCode\Middleware\ErrorMiddleware` turns what the app throws into a response. Add it last, so that it is the outermost middleware. It renders two templates from the app's template root, each given `title` and `error_code`: `404.twig` for a route that does not exist, and `error.twig` for everything else. If `error.twig` cannot be rendered it falls back to a plain page.
+`CrisperCode\Middleware\ErrorMiddleware` turns what the app throws into a response. Add it last, so that it is the outermost middleware; only `ContentSecurityPolicyMiddleware` (below) goes after it. It renders two templates from the app's template root, each given `title` and `error_code`: `404.twig` for a route that does not exist, and `error.twig` for everything else. If `error.twig` cannot be rendered it falls back to a plain page.
 
 A route that does not exist is answered with 404, and a method the route does not take with 405 and an `Allow` header, in every environment. Any other exception is a 500 in production; in development it is rethrown, so the full error can be seen. Every exception is logged.
 
@@ -228,6 +228,92 @@ ErrorMiddleware::class => \DI\autowire()
 ```
 
 A prefix is compared as written: `/api/` does not match `/apiary`.
+
+## Content Security Policy
+
+`CrisperCode\Middleware\ContentSecurityPolicyMiddleware` sends a `Content-Security-Policy` header on every response that passes through the middleware stack, with a nonce made for that request. The default policy is:
+
+```
+default-src 'self'; script-src 'self' 'nonce-…'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;
+connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'
+```
+
+Under it an inline `<script>` runs only with the nonce, and inline event handlers (`onclick="…"`, htmx's `hx-on`) do not run at all.
+
+### Where it goes
+
+Add it after the error middleware, as the very last `add()`, so that it is the outermost middleware:
+
+```php
+use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
+
+$app->add(CsrfMiddleware::class);
+$app->add(Guard::class);
+$app->add(RequestResetMiddleware::class);
+$app->add(ErrorMiddleware::class);
+$app->add(ContentSecurityPolicyMiddleware::class);  // outermost: runs first, sees every response
+```
+
+`ErrorMiddleware` renders the 404 and error pages itself, after catching what was thrown inside it. A policy middleware added before it would never see those responses, and they would go out without the header. Outside it, the nonce is made before anything else runs, so an error page carries the header and a matching nonce whichever middleware or controller failed.
+
+What does not pass through the middleware gets no header: a response from a middleware added after it, an exception that `ErrorMiddleware` rethrows in development, a health check the front controller answers before running the app, static files, and the web server's own error pages. The PHPStan rule below does not check this middleware's position; a test that requests a 404 and asserts on the header does.
+
+The view has to know the `csp_nonce` global before it first renders. `TwigFactory::create()` registers it; an app that builds its view some other way calls `$twig->getEnvironment()->addGlobal('csp_nonce', '')` there, or the middleware throws a `LogicException` saying so. `csp_nonce` cannot be one of `RequestResetMiddleware`'s `globalDefaults`: that middleware runs inside this one and would replace the nonce.
+
+### In templates and controllers
+
+```twig
+<script nonce="{{ csp_nonce }}">…</script>
+```
+
+A controller reads the same value from the request: `$request->getAttribute(ContentSecurityPolicyMiddleware::REQUEST_ATTRIBUTE)`.
+
+The nonce is 18 random bytes, base64-encoded, made inside the request and never kept on the middleware. The Twig global holds it only while the request is inside the middleware and is an empty string the rest of the time, so a page rendered outside the middleware, or by a worker before its next request gets there, cannot carry the nonce of an earlier request. It renders `nonce=""`, which allows nothing.
+
+A response body stored and sent again keeps the nonce it was rendered with, and the header of the later response has a new one: the inline scripts of a page served by `CacheMiddleware` or any other body cache are blocked. Keep nonce-bearing scripts out of cached pages. The same goes for an HTML fragment fetched into a page (htmx): the page's policy governs it, with the nonce of the page's own response.
+
+### Changing the policy
+
+The policy is a `CrisperCode\Security\ContentSecurityPolicy`, an immutable list of directives and their sources. Start from the defaults and pass the result in the container definitions; PHP-DI's autowiring leaves the optional constructor parameters out, so they are set by name:
+
+```php
+use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
+use CrisperCode\Security\ContentSecurityPolicy;
+
+ContentSecurityPolicyMiddleware::class => \DI\autowire()
+    ->constructorParameter(
+        'policy',
+        ContentSecurityPolicy::defaults()
+            ->withAdded('img-src', 'https:')                            // add sources
+            ->withAdded('connect-src', 'https://mercure.example.com')
+            ->with('font-src', "'self'", 'https://fonts.example.com')   // replace, or add a directive
+            ->without('form-action')                                    // remove
+            ->with('report-uri', '/csp-report')
+    ),
+```
+
+Each source is one argument, and keywords keep their single quotes: `"'self'"`, `'data:'`, `'https://cdn.example.com'`. `new ContentSecurityPolicy(['default-src' => ["'self'"], …])` builds one from an array instead. `withAdded()` only adds to a directive the policy has, since creating one would end its fall back to `default-src`; use `with()` to set a directive whole. `with('upgrade-insecure-requests')` adds a directive that has no value.
+
+A directive name that is not letters, digits and hyphens, and a source that is empty or contains whitespace, `;`, `,`, a control character or anything outside ASCII, throw an `InvalidArgumentException` when the policy is built: no value can end its directive and start another. So does a keyword written without its quotes in a source list (`self` would be read as a host name), and `'none'` next to other sources. Directive names are not checked against a list, so a misspelt one is sent as written and ignored by browsers.
+
+Do not put a nonce in the policy; the middleware refuses one. It adds the request's nonce to `script-src`, and to `script-src-elem` if the policy has it. A policy from which `script-src` was removed is sent without a nonce.
+
+`style-src` gets the nonce only with `->constructorParameter('nonceStyles', true)`. This is a switch because a nonce in `style-src` makes browsers ignore its `'unsafe-inline'`: every `<style>` then needs `nonce="{{ csp_nonce }}"`, and `style="…"` attributes stop applying.
+
+A response that already carries the header keeps it, and the middleware adds nothing: a controller that sets `Content-Security-Policy` owns the policy of that response. Two policies on one response are both enforced, so merging could only narrow the controller's, and overwriting would leave no way to serve one route under a different policy. Such a controller builds its header from the nonce attribute if its page has inline scripts. The check is per header name: a controller's `Content-Security-Policy-Report-Only` goes out alongside the middleware's enforced policy, and the other way round.
+
+### Rolling it out report-only first
+
+```php
+ContentSecurityPolicyMiddleware::class => \DI\autowire()
+    ->constructorParameter('reportOnly', true),
+```
+
+The policy is then sent as `Content-Security-Policy-Report-Only` and no enforcing header is sent: browsers block nothing and report what they would have blocked, to the browser console and to the policy's `report-uri` or `report-to` if it has one. The framework has no endpoint that collects reports, and `report-to` also needs a `Reporting-Endpoints` header the app sends itself. Put nonces on the inline scripts, move inline handlers to `addEventListener`, watch the reports, then remove the switch.
+
+### One owner for the header
+
+Only one place may set the header. A reverse proxy or web server that sets its own `Content-Security-Policy` on these responses either replaces this one, and the nonces in the page then match nothing, or adds a second, and browsers enforce both. Remove it there for everything PHP answers. For what PHP does not answer (static files, the server's error pages) the server is the only place that can set one.
 
 ## Running under a long-running worker
 
@@ -244,7 +330,7 @@ use Slim\Csrf\Guard;
 $app->add(CsrfMiddleware::class);
 $app->add(Guard::class);
 $app->add(RequestResetMiddleware::class);  // runs before Guard
-$app->add(ErrorMiddleware::class);         // outermost
+$app->add(ErrorMiddleware::class);         // outermost, but for ContentSecurityPolicyMiddleware
 ```
 
 Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both. The PHPStan rule below reports it added before the guard, or missing; outside the error middleware, only `WorkerStackAssertions` does.

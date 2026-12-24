@@ -97,7 +97,7 @@ class ErrorMiddleware implements MiddlewareInterface
                 return $this->json($response, 'Method not allowed');
             }
 
-            return $this->renderErrorPage($response, 'Method Not Allowed', 405);
+            return $this->renderErrorPage($request, $response, 'Method Not Allowed', 405);
         }
 
         // In development mode, re-throw to show detailed error
@@ -111,7 +111,7 @@ class ErrorMiddleware implements MiddlewareInterface
         }
 
         // In production, show themed error page
-        return $this->renderErrorPage($response, 'Oops! Something went wrong', 500);
+        return $this->renderErrorPage($request, $response, 'Oops! Something went wrong', 500);
     }
 
     /**
@@ -143,8 +143,12 @@ class ErrorMiddleware implements MiddlewareInterface
         return $response->withHeader('Content-Type', 'application/json');
     }
 
-    private function renderErrorPage(ResponseInterface $response, string $title, int $status): ResponseInterface
-    {
+    private function renderErrorPage(
+        ServerRequestInterface $request,
+        ResponseInterface $response,
+        string $title,
+        int $status
+    ): ResponseInterface {
         try {
             return $this->view->render($response, 'error.twig', [
                 'title' => $title,
@@ -152,17 +156,22 @@ class ErrorMiddleware implements MiddlewareInterface
             ]);
         } catch (\Throwable) {
             // If template rendering fails, return a basic HTML response
-            $response->getBody()->write($this->getFallbackHtml());
+            $nonce = $request->getAttribute(ContentSecurityPolicyMiddleware::REQUEST_ATTRIBUTE);
+            $response->getBody()->write($this->getFallbackHtml(is_string($nonce) ? $nonce : ''));
             return $response;
         }
     }
 
     /**
      * Get fallback HTML if template rendering fails.
+     *
+     * @param string $nonce The request's Content-Security-Policy nonce, empty when it has none.
      */
-    private function getFallbackHtml(): string
+    private function getFallbackHtml(string $nonce): string
     {
         $appName = htmlspecialchars($this->appName, ENT_QUOTES, 'UTF-8');
+        // For a policy whose style-src takes the nonce, under which a bare <style> is not applied.
+        $styleNonce = $nonce === '' ? '' : ' nonce="' . htmlspecialchars($nonce, ENT_QUOTES, 'UTF-8') . '"';
 
         return <<<HTML
 <!DOCTYPE html>
@@ -171,7 +180,7 @@ class ErrorMiddleware implements MiddlewareInterface
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Error - {$appName}</title>
-    <style>
+    <style{$styleNonce}>
         body {
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
             background: #0f0f1a;

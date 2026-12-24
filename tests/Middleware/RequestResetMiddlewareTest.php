@@ -258,6 +258,15 @@ class RequestResetMiddlewareTest extends TestCase
         new RequestResetMiddleware($this->authService, $this->guard, $this->twig, ['csrf' => []]);
     }
 
+    public function testRejectsAnAppDefaultForTheCspNonceGlobal(): void
+    {
+        // It would be set after ContentSecurityPolicyMiddleware, over the nonce the header carries.
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('csp_nonce');
+
+        new RequestResetMiddleware($this->authService, $this->guard, $this->twig, ['csp_nonce' => '']);
+    }
+
     public function testRejectsDefaultsThatAreNotKeyedByGlobalName(): void
     {
         $this->expectException(InvalidArgumentException::class);

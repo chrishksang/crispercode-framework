@@ -6,6 +6,7 @@ namespace Tests\CrisperCode\Fixtures;
 
 use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Entity\User;
+use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
 use CrisperCode\Middleware\CsrfMiddleware;
 use CrisperCode\Middleware\ErrorMiddleware;
 use CrisperCode\Middleware\RequestResetMiddleware;
@@ -20,6 +21,7 @@ use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use RuntimeException;
 use Slim\App;
 use Slim\Csrf\Guard;
 use Slim\Psr7\Factory\ResponseFactory;
@@ -46,10 +48,11 @@ final class WorkerModeApp
 
     /**
      * @param bool $requestReset False leaves RequestResetMiddleware out, as in an app that has not adopted it.
+     * @param bool $csp Adds ContentSecurityPolicyMiddleware outside the error middleware.
      *
      * @return App<Container>
      */
-    public static function create(bool $requestReset = true, ?LoggerInterface $logger = null): App
+    public static function create(bool $requestReset = true, ?LoggerInterface $logger = null, bool $csp = false): App
     {
         $logger ??= new NullLogger();
 
@@ -118,6 +121,9 @@ final class WorkerModeApp
             }
         );
         $app->add(ErrorMiddleware::class);
+        if ($csp) {
+            $app->add(ContentSecurityPolicyMiddleware::class);
+        }
 
         $app->get('/health', function (ResponseInterface $response): ResponseInterface {
             $response->getBody()->write('ok');
@@ -131,6 +137,13 @@ final class WorkerModeApp
 
             return $twig->render($response, 'form.twig');
         });
+        $app->get('/script', fn (ResponseInterface $response, Twig $twig): ResponseInterface =>
+            $twig->render($response, 'script.twig'));
+        $app->get('/boom', fn (): never => throw new RuntimeException('The controller failed.'));
+        $app->get('/boom-middleware', fn (ResponseInterface $response): ResponseInterface => $response)
+            ->add(fn (): never => throw new RuntimeException('A middleware inside the stack failed.'));
+        $app->get('/own-policy', fn (ResponseInterface $response): ResponseInterface =>
+            $response->withHeader('Content-Security-Policy', "default-src 'none'"));
         $app->post('/submit', function (ResponseInterface $response): ResponseInterface {
             $response->getBody()->write('saved');
 

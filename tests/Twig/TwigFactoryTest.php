@@ -34,6 +34,13 @@ class TwigFactoryTest extends TestCase
         self::assertSame('production', $globals['app_environment'] ?? null);
     }
 
+    public function testCspNonceGlobalExistsAndIsEmptyAsSoonAsTheViewIsCreated(): void
+    {
+        $globals = $this->createTwig()->getEnvironment()->getGlobals();
+
+        self::assertSame('', $globals['csp_nonce'] ?? null);
+    }
+
     public function testCsrfGlobalCanBeSetAfterARender(): void
     {
         $twig = $this->createTwig();

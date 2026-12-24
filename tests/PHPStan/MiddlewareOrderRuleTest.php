@@ -93,6 +93,13 @@ class MiddlewareOrderRuleTest extends RuleTestCase
         $this->analyse([__DIR__ . '/data/included-reset-outside-error-middleware.php'], []);
     }
 
+    public function testPolicyMiddlewareAddedAfterTheErrorMiddlewareChangesNothing(): void
+    {
+        $this->analyse([__DIR__ . '/data/policy-outside-error-middleware.php'], [
+            $this->resetMissing(26),
+        ]);
+    }
+
     public function testGuardWithoutResetIsReportedOnlyWhereNothingButPlainAddsStandsBeforeTheErrorMiddleware(): void
     {
         $this->analyse([__DIR__ . '/data/guard-without-reset.php'], [
