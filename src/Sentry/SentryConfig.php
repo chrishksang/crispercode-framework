@@ -72,6 +72,9 @@ final readonly class SentryConfig
             'data_collection' => [
                 'user_info' => false,
                 'cookies' => ['mode' => 'off'],
+                // The SDK's deny list hides a parameter by name (token, key, ...) and sends the
+                // rest, so a secret under any other name would leave with the event's URL.
+                'url_query_params' => ['mode' => 'off'],
                 'http_bodies' => ['incomingRequest'],
                 'gen_ai' => ['inputs' => false, 'outputs' => false],
                 'database_query_data' => false,
