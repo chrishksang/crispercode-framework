@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrisperCode\Console\Command;
 
+use CrisperCode\Cache\DatabaseCacheBackend;
 use CrisperCode\Console\EntityProvider\EntityProviderInterface;
 use CrisperCode\Console\EntityProvider\FrameworkEntityProvider;
 use CrisperCode\Database\SchemaManager;
@@ -33,12 +34,20 @@ class SchemaSyncCommand extends Command
 
     private LoggerInterface $logger;
 
+    private DatabaseCacheBackend $cacheBackend;
+
+    /**
+     * @param DatabaseCacheBackend|null $cacheBackend Backend whose table is created alongside the
+     *        framework's tables. Pass one only if the app uses a subclass with its own table name.
+     */
     public function __construct(
         private MeekroDB $db,
         ?LoggerInterface $logger = null,
+        ?DatabaseCacheBackend $cacheBackend = null,
     ) {
         parent::__construct();
         $this->logger = $logger ?? new NullLogger();
+        $this->cacheBackend = $cacheBackend ?? new DatabaseCacheBackend($db);
         // Framework entities are always included by default
         $this->addEntityProvider(new FrameworkEntityProvider());
     }
@@ -81,7 +90,13 @@ class SchemaSyncCommand extends Command
                 'skip-framework',
                 null,
                 InputOption::VALUE_NONE,
-                'Skip framework entities, only sync app entities'
+                'Skip framework entities and the cache table, only sync app entities'
+            )
+            ->addOption(
+                'with-cache-table',
+                null,
+                InputOption::VALUE_NONE,
+                'Create the cache table even when --skip-framework is given'
             )
             ->addOption(
                 'list',
@@ -109,6 +124,11 @@ Sync multiple specific entities:
 
 Sync only app entities (skip framework):
   <info>php %command.full_name% --skip-framework</info>
+
+A full run also creates the table used by DatabaseCacheBackend if it is missing.
+It is left out with <comment>--skip-framework</comment> or <comment>--entity</comment>. To skip the framework entities
+but still create the cache table:
+  <info>php %command.full_name% --skip-framework --with-cache-table</info>
 HELP
             );
     }
@@ -122,6 +142,7 @@ HELP
         $specificEntities = $input->getOption('entity');
         $skipFramework = (bool) $input->getOption('skip-framework');
         $listOnly = (bool) $input->getOption('list');
+        $withCacheTable = (bool) $input->getOption('with-cache-table');
 
         // Handle --list option (no database connection needed)
         if ($listOnly) {
@@ -172,6 +193,24 @@ HELP
                 $manager->syncTable($entityClass);
             } catch (\Exception $e) {
                 $io->error("Error syncing $entityClass: " . $e->getMessage());
+                $hasErrors = true;
+            }
+        }
+
+        // The cache table is one of the framework's own tables, but it is keyed on
+        // `name` and so cannot be an entity. An --entity filter asks for those entities only.
+        if (empty($specificEntities) && (!$skipFramework || $withCacheTable)) {
+            try {
+                if (!$output->isQuiet()) {
+                    $io->text('Syncing <info>cache table</info>...');
+                }
+                $sql = $this->cacheBackend->createTable($dryRun);
+                if ($dryRun && !$output->isQuiet()) {
+                    $output->writeln("[DRY RUN] Would create cache table if it does not exist:");
+                    $output->writeln("  $sql;", OutputInterface::OUTPUT_RAW);
+                }
+            } catch (\Exception $e) {
+                $io->error('Error creating cache table: ' . $e->getMessage());
                 $hasErrors = true;
             }
         }

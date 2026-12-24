@@ -1,0 +1,210 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Tests\CrisperCode\Middleware;
+
+use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Middleware\ErrorMiddleware;
+use PHPUnit\Framework\TestCase;
+use Psr\Http\Message\ResponseInterface;
+use Psr\Http\Message\ServerRequestInterface;
+use Psr\Http\Server\RequestHandlerInterface;
+use Psr\Log\NullLogger;
+use RuntimeException;
+use Slim\Exception\HttpMethodNotAllowedException;
+use Slim\Exception\HttpNotFoundException;
+use Slim\Psr7\Factory\ResponseFactory;
+use Slim\Psr7\Factory\ServerRequestFactory;
+use Slim\Views\Twig;
+use Throwable;
+
+class ErrorMiddlewareTest extends TestCase
+{
+    public function testPassesAResponseThroughUntouched(): void
+    {
+        $response = (new ResponseFactory())->createResponse(204);
+        $handler = $this->createStub(RequestHandlerInterface::class);
+        $handler->method('handle')->willReturn($response);
+
+        $this->assertSame($response, $this->middleware()->process($this->request('GET', '/'), $handler));
+    }
+
+    public function testNotFoundRendersTheNotFoundPage(): void
+    {
+        $request = $this->request('GET', '/missing');
+
+        $response = $this->handle($request, new HttpNotFoundException($request));
+
+        $this->assertSame(404, $response->getStatusCode());
+        $this->assertSame('rendered 404.twig 404', (string) $response->getBody());
+    }
+
+    public function testNotFoundUnderAJsonPathPrefixIsJson(): void
+    {
+        $request = $this->request('GET', '/api/missing');
+
+        $response = $this->handle($request, new HttpNotFoundException($request), jsonPathPrefixes: ['/api/']);
+
+        $this->assertJsonError(404, 'Not found', $response);
+    }
+
+    public function testAPathThatOnlyResemblesAJsonPrefixGetsThePage(): void
+    {
+        $request = $this->request('GET', '/apiary');
+
+        $response = $this->handle($request, new HttpNotFoundException($request), jsonPathPrefixes: ['/api/']);
+
+        $this->assertSame('rendered 404.twig 404', (string) $response->getBody());
+    }
+
+    public function testNotFoundForAClientThatAsksForJsonIsJson(): void
+    {
+        $request = $this->request('GET', '/missing')->withHeader('Accept', 'application/json');
+
+        $this->assertJsonError(404, 'Not found', $this->handle($request, new HttpNotFoundException($request)));
+    }
+
+    public function testABrowserThatAlsoAcceptsJsonGetsThePage(): void
+    {
+        $request = $this->request('GET', '/missing')
+            ->withHeader('Accept', 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8');
+
+        $response = $this->handle($request, new HttpNotFoundException($request));
+
+        $this->assertSame('rendered 404.twig 404', (string) $response->getBody());
+    }
+
+    public function testMethodNotAllowedIsA405ThatNamesTheAllowedMethods(): void
+    {
+        $request = $this->request('DELETE', '/notes');
+        $exception = (new HttpMethodNotAllowedException($request))->setAllowedMethods(['GET', 'POST']);
+
+        $response = $this->handle($request, $exception);
+
+        $this->assertSame(405, $response->getStatusCode());
+        $this->assertSame('GET, POST', $response->getHeaderLine('Allow'));
+        $this->assertSame('rendered error.twig 405', (string) $response->getBody());
+    }
+
+    public function testMethodNotAllowedIsNotRethrownInDevelopment(): void
+    {
+        $request = $this->request('DELETE', '/notes');
+        $exception = (new HttpMethodNotAllowedException($request))->setAllowedMethods(['GET']);
+
+        $response = $this->handle($request, $exception, environment: 'development');
+
+        $this->assertSame(405, $response->getStatusCode());
+    }
+
+    public function testMethodNotAllowedUnderAJsonPathPrefixIsJson(): void
+    {
+        $request = $this->request('DELETE', '/api/notes');
+        $exception = (new HttpMethodNotAllowedException($request))->setAllowedMethods(['GET']);
+
+        $response = $this->handle($request, $exception, jsonPathPrefixes: ['/api/']);
+
+        $this->assertJsonError(405, 'Method not allowed', $response);
+        $this->assertSame('GET', $response->getHeaderLine('Allow'));
+    }
+
+    public function testAnythingElseRendersTheErrorPageInProduction(): void
+    {
+        $response = $this->handle($this->request('GET', '/'), new RuntimeException('database password is hunter2'));
+
+        $this->assertSame(500, $response->getStatusCode());
+        $this->assertSame('rendered error.twig 500', (string) $response->getBody());
+    }
+
+    public function testAnythingElseUnderAJsonPathPrefixIsJsonThatHidesTheCause(): void
+    {
+        $response = $this->handle(
+            $this->request('GET', '/api/notes'),
+            new RuntimeException('database password is hunter2'),
+            jsonPathPrefixes: ['/api/']
+        );
+
+        $this->assertJsonError(500, 'Internal server error', $response);
+        $this->assertStringNotContainsString('hunter2', (string) $response->getBody());
+    }
+
+    public function testAnythingElseIsRethrownInDevelopment(): void
+    {
+        $exception = new RuntimeException('boom');
+
+        try {
+            $this->handle($this->request('GET', '/api/notes'), $exception, 'development', ['/api/']);
+            $this->fail('Expected the exception to be rethrown.');
+        } catch (RuntimeException $caught) {
+            $this->assertSame($exception, $caught);
+        }
+    }
+
+    public function testFallsBackToPlainHtmlWhenTheErrorPageCannotBeRendered(): void
+    {
+        $view = $this->createStub(Twig::class);
+        $view->method('render')->willThrowException(new RuntimeException('template missing'));
+
+        $response = $this->handle($this->request('GET', '/'), new RuntimeException('boom'), view: $view);
+
+        $this->assertSame(500, $response->getStatusCode());
+        $this->assertStringContainsString('Oops! Something went wrong', (string) $response->getBody());
+    }
+
+    /**
+     * @param list<string> $jsonPathPrefixes
+     */
+    private function handle(
+        ServerRequestInterface $request,
+        Throwable $exception,
+        string $environment = 'production',
+        array $jsonPathPrefixes = [],
+        ?Twig $view = null,
+    ): ResponseInterface {
+        $handler = $this->createStub(RequestHandlerInterface::class);
+        $handler->method('handle')->willThrowException($exception);
+
+        return $this->middleware($environment, $jsonPathPrefixes, $view)->process($request, $handler);
+    }
+
+    /**
+     * @param list<string> $jsonPathPrefixes
+     */
+    private function middleware(
+        string $environment = 'production',
+        array $jsonPathPrefixes = [],
+        ?Twig $view = null,
+    ): ErrorMiddleware {
+        if (!$view instanceof Twig) {
+            // Stands in for the templates: writes which one was asked for, and with which code.
+            $view = $this->createStub(Twig::class);
+            $view->method('render')->willReturnCallback(
+                static function (ResponseInterface $response, string $template, array $data): ResponseInterface {
+                    $response->getBody()->write(sprintf('rendered %s %d', $template, $data['error_code']));
+
+                    return $response;
+                }
+            );
+        }
+
+        return new ErrorMiddleware(
+            new ResponseFactory(),
+            $view,
+            new NullLogger(),
+            new FrameworkConfig(rootPath: sys_get_temp_dir(), environment: $environment, appName: 'Test'),
+            $jsonPathPrefixes,
+        );
+    }
+
+    private function request(string $method, string $path): ServerRequestInterface
+    {
+        return (new ServerRequestFactory())->createServerRequest($method, $path);
+    }
+
+    private function assertJsonError(int $status, string $message, ResponseInterface $response): void
+    {
+        $this->assertSame($status, $response->getStatusCode());
+        $this->assertSame('application/json', $response->getHeaderLine('Content-Type'));
+        $this->assertSame(['error' => $message], json_decode((string) $response->getBody(), true));
+    }
+}
