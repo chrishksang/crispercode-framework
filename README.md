@@ -212,6 +212,149 @@ Everything here reads the SDK's global client and current isolation scope, so no
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 
+## Error responses
+
+`CrisperCode\Middleware\ErrorMiddleware` turns what the app throws into a response. Add it last, so that it is the outermost middleware. It renders two templates from the app's template root, each given `title` and `error_code`: `404.twig` for a route that does not exist, and `error.twig` for everything else. If `error.twig` cannot be rendered it falls back to a plain page.
+
+A route that does not exist is answered with 404, and a method the route does not take with 405 and an `Allow` header, in every environment. Any other exception is a 500 in production; in development it is rethrown, so the full error can be seen. Every exception is logged.
+
+A client that expects JSON gets `{"error": "<message>"}` in place of a page, with the same status. The message is fixed text (`Not found`, `Method not allowed`, `Internal server error`) and never the exception's own. A request counts as expecting JSON when its `Accept` header names `application/json` and not `text/html`, or when its path starts with a prefix the app configures. Browser `fetch()` sends `Accept: */*` unless told otherwise, so an app with JSON routes should name their prefix:
+
+```php
+use CrisperCode\Middleware\ErrorMiddleware;
+
+ErrorMiddleware::class => \DI\autowire()
+    ->constructorParameter('jsonPathPrefixes', ['/api/']),
+```
+
+A prefix is compared as written: `/api/` does not match `/apiary`.
+
+## Running under a long-running worker
+
+Under FrankenPHP worker mode the container is built once and its singletons outlive the request. Three of them hold on to the request they first saw: `Slim\Csrf\Guard` binds its token storage to `$_SESSION` when it is constructed, `AuthService` memoises the logged-in user, and the Twig view keeps the globals it was given. Without a reset, every visitor a worker serves shares one set of CSRF tokens, and a page rendered before the app has set its globals again shows the previous request's.
+
+`CrisperCode\Middleware\RequestResetMiddleware` resets all three at the start of each request. It has to run before the guard and inside the error middleware; Slim runs the middleware added last first, so add it straight after the guard:
+
+```php
+use CrisperCode\Middleware\CsrfMiddleware;
+use CrisperCode\Middleware\ErrorMiddleware;
+use CrisperCode\Middleware\RequestResetMiddleware;
+use Slim\Csrf\Guard;
+
+$app->add(CsrfMiddleware::class);
+$app->add(Guard::class);
+$app->add(RequestResetMiddleware::class);  // runs before Guard
+$app->add(ErrorMiddleware::class);         // outermost
+```
+
+Added before the guard instead, it throws a `LogicException` on the first request the guard lets through. Nothing at runtime notices it outside the error middleware, or missing altogether, so keep a test in the app that drives its real middleware stack: `CrisperCode\Testing\WorkerStackAssertions` (below) checks for both. The PHPStan rule below reports it added before the guard, or missing; outside the error middleware, only `WorkerStackAssertions` does.
+
+Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Twig` definitions, rather than constructing it by hand. The session must be started before the request reaches it (the worker loop's `session_start()`); otherwise the guard throws and the error middleware reports it. Add it outside worker mode too; there it is a few cheap calls.
+
+The page and form controller bases need no wiring: they clear their memoised entity at the start of each `page()`/`form()` call.
+
+### Twig globals
+
+Once Twig has rendered anything it only lets an existing global be updated; adding one throws a `LogicException`. Under a worker the first render can be an error page, before the code that sets a global has run. So at the start of every request the middleware sets `csrf` (field names from the guard, no token) and each global the app declares to its default, which on the first request also registers them. `CsrfMiddleware` and the app's own code then update them with `addGlobal()` as before, with no `try`/`catch` for `LogicException`.
+
+Declare a default for every global the app sets per request, in its container definitions:
+
+```php
+use CrisperCode\Middleware\RequestResetMiddleware;
+
+RequestResetMiddleware::class => \DI\autowire()
+    ->constructorParameter('globalDefaults', [
+        'is_logged_in' => false,
+        'is_admin' => false,
+    ]),
+```
+
+Values can be of any type. Pick defaults that are right for a page rendered before the app's code has run, such as an error page: logged out, not an admin. `csrf` is the framework's and is rejected. A per-request global left out is not reset, and cannot be set at all once something else has rendered first.
+
+Nothing may render a template before the middleware has run once: not while the app boots, and not a middleware added outside it whose failure reaches the error page on the first request. The middleware would then fail every request with a `LogicException` that names the global. To rule that out, also register the globals where the view is built:
+
+```php
+$twig = TwigFactory::create($config);
+$twig->getEnvironment()->addGlobal('is_logged_in', false);
+$twig->getEnvironment()->addGlobal('is_admin', false);
+```
+
+`TwigFactory::create()` does this for `csrf`. Code in the worker loop that empties Twig's globals between requests (by resetting the environment's private `globals` property, say) is no longer needed and can be removed.
+
+In an app without the middleware, that code removes the `csrf` global again, and if the view then renders before `CsrfMiddleware` first runs, Twig will not take it. `CsrfMiddleware` reports that as an error on every request, to its logger or to PHP's error log when it was built without one, and lets the request continue, with forms rendered without their CSRF fields.
+
+### Checking the order with PHPStan
+
+The framework ships a PHPStan rule that reports a `Slim\App` whose `add()` calls put `RequestResetMiddleware` before the guard or leave it out. With `phpstan/extension-installer` it is already enabled; otherwise include it. Either way, analyse the file that holds the `add()` calls:
+
+```neon
+includes:
+    - vendor/crispercode/framework/extension.neon
+parameters:
+    paths:
+        - src/public/index.php
+```
+
+It judges an unbroken run of `add()` calls on one app variable, each naming a class or passing a typed variable, and says nothing about wiring it cannot follow (another statement between the calls, conditions, loops, arguments that run code, calls in a trait). The errors are `crispercode.middlewareOrder.resetAfterGuard` and `.resetMissing`, the latter when the framework's or Slim's error middleware follows the guard in the same run. An app that resets the guard some other way puts `// @phpstan-ignore crispercode.middlewareOrder.resetMissing` on the guard's line, since an `ignoreErrors` entry is reported as unmatched wherever the rule does not fire.
+
+## Testing an app across requests
+
+Under FrankenPHP worker mode the container and the Slim app are built once and then serve many requests, each with its own session. State that a singleton keeps from one request is still there for the next visitor, and a test that builds a fresh app per request cannot see it. `CrisperCode\Testing\MultiRequestHarness` runs several simulated requests through one app instance from plain PHPUnit, starting and closing the session around each as the worker loop does:
+
+```php
+use CrisperCode\Testing\MultiRequestHarness;
+
+$harness = new MultiRequestHarness($app);   // $app: the Slim app, built once
+
+$alice = $harness->newSessionId();
+$bob = $harness->newSessionId();
+
+$form = $harness->get('/login', $alice);
+$response = $harness->post('/login', $fieldsFromAlicesForm, $bob);
+self::assertSame(400, $response->getStatusCode());
+
+$harness->close();
+```
+
+A request with no session ID is a first-time visitor and gets a fresh session; `lastSessionId()` returns it. `sessionData($id)` reads what a session stored, and `request()` takes any PSR-7 request. Sessions are kept in a private temporary directory, no cookies or headers are sent, and session settings and superglobals are put back after each request.
+
+Let the container create services that need an open session (`Slim\Csrf\Guard`, `AuthService`) during a request, as in production. If the app's worker loop does more per request than start and close the session, pass that as the second constructor argument. The harness simulates one worker thread; it does not replace a smoke test against the real server.
+
+Limits to know about:
+
+- Output must be buffered, as PHPUnit does during a test. PHP refuses to change session settings once output has been sent, so a request made after that throws a `RuntimeException` naming where the output started. What the app prints during a request is held until the request's state has been put back and then passed on, so under PHPUnit it reaches the test's output as usual.
+- `session.use_strict_mode` is off during a request so that the IDs you choose work. In production, with strict mode on, a cookie naming an unknown ID is replaced by a new one; here it is accepted. An ID that is not a valid session ID, given or in the request's own cookie, throws `InvalidArgumentException`.
+- After `session_destroy()`, a `session_start()` in the same request gets a new ID. PHP does the same with strict mode on, as `SessionConfig` sets it; with strict mode off PHP would reuse the ID from the cookie.
+- `$_FILES` is empty. PHP accepts only files it received itself (`is_uploaded_file()`, `move_uploaded_file()`), so an upload can be simulated only as PSR-7 uploaded files on a request given to `request()`.
+- `$_SERVER` describes the request (method, URI, server params, and its headers as `HTTP_*`, `CONTENT_TYPE` and `CONTENT_LENGTH`) on top of what the test process already had there, such as the environment and `REQUEST_TIME`. There is no `HTTP_COOKIE`; cookies are in `$_COOKIE`. `$_REQUEST` is `$_GET` overlaid with `$_POST`.
+- A `session.save_handler` other than `files`, or a handler installed with `session_set_save_handler()`, is used as it is, and what it stores is not cleaned up.
+
+### Checking the app's own stack
+
+`CrisperCode\Testing\WorkerStackAssertions` sends the app's real middleware stack the request sequences that show up mistakes in the wiring described under "Running under a long-running worker". One test is enough:
+
+```php
+public function testStackKeepsSessionsApartUnderAWorker(): void
+{
+    // The checks throw instead of asserting, so PHPUnit would call this test risky.
+    $this->expectNotToPerformAssertions();
+
+    $checks = new WorkerStackAssertions(
+        static fn (): App => buildApp(),   // container, middleware and routes exactly as index.php builds them
+        formUri: '/login',                 // a page any visitor can open, with a CSRF-protected form
+        postUri: '/login',                 // where that form posts to
+    );
+
+    $checks->assertAll();
+}
+```
+
+The first argument is a factory for the app's real stack, called afresh for each check; a copy of the `add()` calls kept in the test says nothing about `index.php`. For most apps that means first moving the container, the middleware and the routes out of the front controller into a function that both call, leaving behind the session configuration, `session_start()` and the worker loop.
+
+`assertAll()` checks that forms still work when the first page the app renders is the guard's failure page, that a token is accepted only in the session it was issued to, that the failure page shows no other session's token, and that the reset middleware runs inside the error middleware. A failed check throws `WorkerStackAssertionFailed`, whose message gives the request, the answer and the likely mistake. The constructor's other arguments, documented on it, are for an app that does not answer a rejected form with a 400, or whose worker loop does more per request.
+
+Not covered: the app's own Twig globals and the logged-in user (test those with the harness directly), and more than one worker thread.
+
 ## Testing (contributors)
 
 ```bash

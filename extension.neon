@@ -1,0 +1,13 @@
+services:
+    -
+        class: CrisperCode\PHPStan\MiddlewareAddCollector
+        tags:
+            - phpstan.collector
+    -
+        class: CrisperCode\PHPStan\MiddlewareStatementCollector
+        tags:
+            - phpstan.collector
+    -
+        class: CrisperCode\PHPStan\MiddlewareOrderRule
+        tags:
+            - phpstan.rules.rule

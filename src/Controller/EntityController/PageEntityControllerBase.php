@@ -82,6 +82,9 @@ abstract class PageEntityControllerBase extends EntityControllerBase implements 
      */
     public function page(Request $request, Response $response): Response
     {
+        // Controllers outlive the request under a long-running worker: drop the previous request's entity.
+        $this->entity = null;
+
         $entity = $this->getPageEntity($request);
 
         if (!$entity instanceof EntityInterface) {

@@ -1,0 +1,7 @@
+<h1>{{ title }}</h1>
+<p>{{ error_code }}</p>
+<p>admin: {{ is_admin ? 'yes' : 'no' }}</p>
+<form method="post" action="/search">
+    <input type="hidden" name="{{ csrf.keys.name }}" value="{{ csrf.name }}">
+    <input type="hidden" name="{{ csrf.keys.value }}" value="{{ csrf.value }}">
+</form>
