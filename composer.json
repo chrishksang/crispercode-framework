@@ -13,7 +13,7 @@
         "php-di/slim-bridge": "^3.4",
         "twig/twig": "^3.31.1",
         "twig/intl-extra": "^3.26",
-        "sergeytsalkov/meekrodb": "^3.1",
+        "sergeytsalkov/meekrodb": "^3.1.6",
         "monolog/monolog": "^3.9",
         "guzzlehttp/guzzle": "^7.15.2",
         "guzzlehttp/psr7": "^2.12.3",
