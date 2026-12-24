@@ -72,6 +72,8 @@ class IpRangeTest extends TestCase
             'negative prefix' => ['10.0.0.0/-1'],
             'non-numeric prefix' => ['10.0.0.0/eight'],
             'netmask instead of prefix' => ['10.0.0.0/255.0.0.0'],
+            'prefix with a leading zero' => ['10.0.0.0/08'],
+            'IPv6 prefix with a leading zero' => ['2001:db8::/032'],
             'two slashes' => ['10.0.0.0/8/8'],
             'surrounding whitespace' => [' 10.0.0.0/8'],
             'IPv4-mapped range wider than IPv4' => ['::ffff:10.0.0.0/8'],

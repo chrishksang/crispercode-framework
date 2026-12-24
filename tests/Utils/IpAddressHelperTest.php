@@ -191,9 +191,6 @@ class IpAddressHelperTest extends TestCase
             'single header: ignored from an untrusted peer' => [
                 self::DOCKER, 'Cf-Connecting-Ip', '198.51.100.7', ['Cf-Connecting-Ip' => '6.6.6.6'], '198.51.100.7',
             ],
-            'single header: ignored when no proxy is trusted' => [
-                [], 'Cf-Connecting-Ip', '172.18.0.1', ['Cf-Connecting-Ip' => '6.6.6.6'], '172.18.0.1',
-            ],
             'single header: invalid value' => [
                 self::DOCKER, 'Cf-Connecting-Ip', '172.18.0.1', ['Cf-Connecting-Ip' => 'garbage'], '172.18.0.1',
             ],
@@ -230,6 +227,22 @@ class IpAddressHelperTest extends TestCase
         ];
     }
 
+    public function testSingleHeaderValueIsTrimmed(): void
+    {
+        // A mock, because slim/psr7 trims header values itself and would hide a missing trim here.
+        $request = $this->createMock(ServerRequestInterface::class);
+        $request->method('getServerParams')->willReturn(['REMOTE_ADDR' => '172.18.0.1']);
+        $request->method('getHeader')->with('Cf-Connecting-Ip')->willReturn(["  203.0.113.9\t"]);
+
+        $helper = new IpAddressHelper(new FrameworkConfig(
+            rootPath: '/tmp',
+            trustedProxies: self::DOCKER,
+            clientIpHeader: 'Cf-Connecting-Ip',
+        ));
+
+        $this->assertSame('203.0.113.9', $helper->getClientIp($request));
+    }
+
     #[DataProvider('rateLimitKeyCases')]
     public function testRateLimitKey(string $ip, string $expected): void
     {
@@ -250,7 +263,9 @@ class IpAddressHelperTest extends TestCase
             'IPv6 written in full' => ['2001:0DB8:0001:0002:0000:0000:0000:0001', '2001:db8:1:2::/64'],
             'IPv6 loopback' => ['::1', '::/64'],
             'unknown-address placeholder' => ['0.0.0.0', '0.0.0.0'],
-            'not an address: unchanged' => ['garbage', 'garbage'],
+            'not an address' => ['garbage', '0.0.0.0'],
+            'empty string' => ['', '0.0.0.0'],
+            'address with a port' => ['203.0.113.9:4711', '0.0.0.0'],
         ];
     }
 

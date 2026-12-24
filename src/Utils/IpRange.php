@@ -45,7 +45,7 @@ final class IpRange implements \Stringable
         $prefixLength = $bits;
 
         if (isset($parts[1])) {
-            if (!ctype_digit($parts[1]) || strlen($parts[1]) > 3 || (int) $parts[1] > $bits) {
+            if (preg_match('/^(0|[1-9][0-9]{0,2})$/D', $parts[1]) !== 1 || (int) $parts[1] > $bits) {
                 throw new \InvalidArgumentException(
                     sprintf('"%s" has an invalid prefix length; expected 0 to %d.', $range, $bits)
                 );

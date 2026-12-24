@@ -32,7 +32,7 @@ use Psr\Http\Message\ServerRequestInterface;
 class IpAddressHelper
 {
     /**
-     * Returned when the request has no usable peer address, as under the CLI.
+     * Returned when the request has no peer IP address, as under the CLI or behind a unix socket.
      */
     public const UNKNOWN_IP = '0.0.0.0';
 
@@ -80,7 +80,8 @@ class IpAddressHelper
      *
      * An IPv4 address is its own key. An IPv6 address is keyed on its /64 network
      * (`2001:db8:1:2::/64`), since one subscriber normally holds at least a whole /64 and
-     * can pick any address in it. A string that is not an IP address is returned unchanged.
+     * can pick any address in it. A string that is not an IP address gives UNKNOWN_IP, so the
+     * key is always short enough for a column sized for an address.
      *
      * @param string $ip An IP address, as returned by getClientIp().
      * @return string The rate-limit key.
@@ -90,7 +91,7 @@ class IpAddressHelper
         $address = IpRange::pack($ip);
 
         if ($address === null) {
-            return $ip;
+            return self::UNKNOWN_IP;
         }
 
         if (strlen($address) === 4) {

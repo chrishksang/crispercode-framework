@@ -88,7 +88,15 @@ class FrameworkConfigClientIpTest extends TestCase
     {
         $this->expectException(\InvalidArgumentException::class);
 
-        new FrameworkConfig(rootPath: '/tmp', clientIpHeader: $name);
+        new FrameworkConfig(rootPath: '/tmp', trustedProxies: ['172.16.0.0/12'], clientIpHeader: $name);
+    }
+
+    public function testConstructorRejectsClientIpHeaderWithoutTrustedProxies(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('trusted proxies');
+
+        new FrameworkConfig(rootPath: '/tmp', clientIpHeader: 'Cf-Connecting-Ip');
     }
 
     public function testFromEnvironmentTrustsNoProxyWhenUnset(): void
@@ -122,6 +130,35 @@ class FrameworkConfigClientIpTest extends TestCase
 
         $this->assertSame([], $config->getTrustedProxies());
         $this->assertNull($config->getClientIpHeader());
+    }
+
+    public function testFromEnvironmentRejectsClientIpHeaderWithoutTrustedProxies(): void
+    {
+        $_ENV['CLIENT_IP_HEADER'] = 'Cf-Connecting-Ip';
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('trusted proxies');
+
+        FrameworkConfig::fromEnvironment('/tmp');
+    }
+
+    public function testFromEnvironmentTreatsBlankClientIpHeaderAsUnset(): void
+    {
+        $_ENV['TRUSTED_PROXIES'] = '172.16.0.0/12';
+        $_ENV['CLIENT_IP_HEADER'] = "  \t ";
+
+        $this->assertNull(FrameworkConfig::fromEnvironment('/tmp')->getClientIpHeader());
+    }
+
+    public function testFromEnvironmentDoesNotSplitClientIpHeaderOnCommas(): void
+    {
+        $_ENV['TRUSTED_PROXIES'] = '172.16.0.0/12';
+        $_ENV['CLIENT_IP_HEADER'] = 'Cf-Connecting-Ip, X-Real-IP';
+
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Cf-Connecting-Ip, X-Real-IP');
+
+        FrameworkConfig::fromEnvironment('/tmp');
     }
 
     public function testFromEnvironmentRejectsMalformedTrustedProxy(): void
