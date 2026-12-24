@@ -54,10 +54,15 @@ class AuthService
     private const EMAIL_MAX_LENGTH = 254;
 
     /**
-     * Stored in place of a client address that is not an IP address, which the ip_address columns
-     * may not hold. Every such client shares it, and so shares one lockout.
+     * Stored in place of a client address the ip_address columns may not hold: one that is neither
+     * an IP address nor a network key. Every such client shares it, and so shares one lockout.
      */
-    private const UNKNOWN_IP_ADDRESS = '0.0.0.0';
+    public const UNKNOWN_IP_ADDRESS = '0.0.0.0';
+
+    /**
+     * Length of the ip_address columns. Keep in step with LoginAttempt and RememberToken.
+     */
+    private const IP_ADDRESS_MAX_LENGTH = 45;
 
     private EntityFactory $entityFactory;
     private LoginAttemptManager $loginAttemptManager;
@@ -109,15 +114,8 @@ class AuthService
         bool $rememberMe = false,
         ?string $userAgent = null
     ): array {
-        $email = strtolower(trim($email));
-        $ipAddress = self::storableIpAddress($ipAddress);
-
-        // Such an address is no account's, so it goes down the unknown-email path under a stand-in,
-        // still verifying a password and still counting against the client.
-        $emailIsStorable = self::isStorableEmail($email);
-        if (!$emailIsStorable) {
-            $email = self::unstorableEmailStandIn($email);
-        }
+        $ipAddress = $this->storableIpAddress($ipAddress);
+        [$email, $user] = $this->resolveLoginEmail($email);
 
         // Check rate limiting
         $lockoutSeconds = $this->loginAttemptManager->getLockoutSecondsRemaining($email, $ipAddress);
@@ -134,9 +132,6 @@ class AuthService
                 'lockoutSeconds' => $lockoutSeconds,
             ];
         }
-
-        // Find user
-        $user = $emailIsStorable ? $this->findUserByEmail($email) : null;
 
         // Use timing-safe comparison to prevent user enumeration
         // Always verify against a dummy hash even if user not found
@@ -218,7 +213,7 @@ class AuthService
         ?string $userAgent = null,
         ?string $ipAddress = null
     ): void {
-        $ipAddress = $ipAddress !== null ? self::storableIpAddress($ipAddress) : null;
+        $ipAddress = $ipAddress !== null ? $this->storableIpAddress($ipAddress) : null;
         $earlierSeries = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
 
         try {
@@ -366,7 +361,7 @@ class AuthService
             return false;
         }
 
-        $ipAddress = $ipAddress !== null ? self::storableIpAddress($ipAddress) : null;
+        $ipAddress = $ipAddress !== null ? $this->storableIpAddress($ipAddress) : null;
 
         $result = $this->rememberTokenManager->validateAndRotateToken(
             $parsed['series'],
@@ -595,15 +590,33 @@ class AuthService
      */
     public function getLockoutSeconds(string $email, string $ipAddress): int
     {
-        $email = strtolower(trim($email));
-        if (!self::isStorableEmail($email)) {
-            $email = self::unstorableEmailStandIn($email);
-        }
+        [$email] = $this->resolveLoginEmail($email);
 
         return $this->loginAttemptManager->getLockoutSecondsRemaining(
             $email,
-            self::storableIpAddress($ipAddress)
+            $this->storableIpAddress($ipAddress)
         );
+    }
+
+    /**
+     * Works out which email a login's attempts are counted under, and the account if there is one.
+     *
+     * An account's attempts go under the address it is stored with, which the database may match
+     * to other spellings; otherwise guesses could be spread across those. An email that cannot be
+     * stored is no account's: it is not looked up, and is counted under a stand-in.
+     *
+     * @return array{string, User|null}
+     */
+    private function resolveLoginEmail(string $email): array
+    {
+        $email = strtolower(trim($email));
+        if (!self::isStorableEmail($email)) {
+            return [self::unstorableEmailStandIn($email), null];
+        }
+
+        $user = $this->findUserByEmail($email);
+
+        return [$user instanceof User ? strtolower(trim($user->email)) : $email, $user];
     }
 
     /**
@@ -618,19 +631,56 @@ class AuthService
     }
 
     /**
-     * The value failed attempts are recorded under for an email that cannot be stored.
+     * The value attempts are recorded under for an email that cannot be stored.
      *
      * Derived from the email so that repeats of one value lock out as any email would, while
-     * different values stay apart. It has no "@", so it is never an account's address.
+     * different values stay apart. Matching an address someone chose would take a hash preimage.
      */
     private static function unstorableEmailStandIn(string $email): string
     {
         return 'unstorable:' . substr(hash('sha256', $email), 0, 32);
     }
 
-    private static function storableIpAddress(string $ipAddress): string
+    /**
+     * Replacing the value is logged, without the value: the lockout it then shares is not obvious.
+     */
+    private function storableIpAddress(string $ipAddress): string
     {
-        return filter_var($ipAddress, FILTER_VALIDATE_IP) !== false ? $ipAddress : self::UNKNOWN_IP_ADDRESS;
+        if (self::isIpAddressOrNetworkKey($ipAddress)) {
+            return $ipAddress;
+        }
+
+        $this->logger->warning('Client address is not an IP address or network key; placeholder recorded', [
+            'length' => strlen($ipAddress),
+            'recorded_as' => self::UNKNOWN_IP_ADDRESS,
+        ]);
+
+        return self::UNKNOWN_IP_ADDRESS;
+    }
+
+    /**
+     * Accepts an IP address, or one followed by "/" and a prefix length: the form an app counts a
+     * whole network under, such as an IPv6 /64.
+     */
+    private static function isIpAddressOrNetworkKey(string $value): bool
+    {
+        if (strlen($value) > self::IP_ADDRESS_MAX_LENGTH) {
+            return false;
+        }
+
+        if (filter_var($value, FILTER_VALIDATE_IP) !== false) {
+            return true;
+        }
+
+        if (preg_match('/\A(.+)\/(0|[1-9][0-9]{0,2})\z/', $value, $matches) !== 1) {
+            return false;
+        }
+
+        if (filter_var($matches[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false) {
+            return (int) $matches[2] <= 32;
+        }
+
+        return filter_var($matches[1], FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) !== false && (int) $matches[2] <= 128;
     }
 
     /**
