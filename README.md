@@ -236,6 +236,37 @@ Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Tw
 
 The page and form controller bases need no wiring: they clear their memoised entity at the start of each `page()`/`form()` call.
 
+### Database connections
+
+A worker thread keeps one MeekroDB, and so one connection, for every request it serves. Once the server has closed that connection (a restart, a `KILL`, `wait_timeout`) every query on it fails with "2006 MySQL server has gone away", and MeekroDB itself only replaces a connection after four idle hours. `CrisperCode\Database\DatabaseReconnector` drops the connection between requests instead, so that the next query opens a new one. It does so when a query failed because the connection was gone (MySQL/MariaDB errors 2006, 2013, 1053 and 1927), and when the connection has gone five seconds without a query, since nothing short of a query can tell whether an idle connection is still alive. An in-memory SQLite database is never dropped for being idle, because it lives and dies with its connection.
+
+Construct it once per worker, as a container singleton, so that it registers its MeekroDB hooks once and sees every query on that connection. PHP-DI autowires it from the app's `MeekroDB` and `Psr\Log\LoggerInterface` definitions. Then call `beforeRequest()` in the worker loop before the app handles each request:
+
+```php
+use CrisperCode\Database\DatabaseReconnector;
+
+$handler = static function () use ($app, $container): void {
+    $container->get(DatabaseReconnector::class)->beforeRequest();
+    session_start();
+
+    try {
+        $app->run();
+    } finally {
+        session_write_close();
+    }
+};
+
+while (frankenphp_handle_request($handler)) {
+    gc_collect_cycles();
+}
+```
+
+Call it only there, at the boundary between two requests: whatever transaction the connection had open ends with it. Within a request nothing changes. A failed query is not retried, its exception is thrown, and the rest of the request stays on the dead connection, so a transaction that lost its connection cannot carry on with half of it committed on a new one.
+
+What still fails is the request in flight when the connection is lost. When the server closes the connection between two requests, the next request on that thread fails too if it arrives less than five seconds after the thread's last query. Either happens once per worker thread, and the request after it gets a new connection. A lost connection is logged as a warning with the driver's code and message; an idle one is logged at debug level.
+
+A liveness probe may recover within its own request: when its query fails it calls `dropLostConnection()` and, if that returns `true`, runs the query once more. That is safe for a single read outside any transaction, and for nothing else.
+
 ### Twig globals
 
 Once Twig has rendered anything it only lets an existing global be updated; adding one throws a `LogicException`. Under a worker the first render can be an error page, before the code that sets a global has run. So at the start of every request the middleware sets `csrf` (field names from the guard, no token) and each global the app declares to its default, which on the first request also registers them. `CsrfMiddleware` and the app's own code then update them with `addGlobal()` as before, with no `try`/`catch` for `LogicException`.
