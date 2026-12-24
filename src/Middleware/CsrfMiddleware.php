@@ -48,7 +48,7 @@ class CsrfMiddleware
                 'value' => $value
             ]);
         } catch (LogicException $e) {
-            // Not caught and logged: the page would render with forms that cannot be submitted.
+            // Twig's own message names neither the cause nor the way out.
             throw new LogicException(self::GLOBAL_NOT_SET, 0, $e);
         }
 

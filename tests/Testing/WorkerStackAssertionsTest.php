@@ -6,6 +6,7 @@ namespace Tests\CrisperCode\Testing;
 
 use Closure;
 use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Middleware\CsrfMiddleware;
 use CrisperCode\Middleware\RequestResetMiddleware;
 use CrisperCode\Testing\WorkerStackAssertionFailed;
 use CrisperCode\Testing\WorkerStackAssertions;
@@ -134,6 +135,53 @@ class WorkerStackAssertionsTest extends TestCase
         self::assertStringContainsString("empties Twig's globals", $message);
         self::assertStringContainsString('On an app that had served nothing this page was answered', $message);
         self::assertStringContainsString('CsrfMiddleware', $message);
+        self::assertStringNotContainsString('$formUri', $message);
+    }
+
+    public function testFormWithoutCsrfFieldsAfterAFailurePageIsReported(): void
+    {
+        // An app with a csrf middleware of its own that carries on when Twig refuses the global.
+        $checks = new WorkerStackAssertions(
+            static function (): App {
+                $app = WorkerModeApp::create(requestReset: false);
+                $container = self::container($app);
+                // As a value: PHP-DI would take a bare closure for the entry's factory.
+                $container->set(CsrfMiddleware::class, \DI\value(static function (
+                    ServerRequestInterface $request,
+                    RequestHandlerInterface $handler
+                ) use ($container): ResponseInterface {
+                    $guard = $container->get(Guard::class);
+                    try {
+                        $container->get(Twig::class)->getEnvironment()->addGlobal('csrf', [
+                            'keys' => ['name' => $guard->getTokenNameKey(), 'value' => $guard->getTokenValueKey()],
+                            'name' => $request->getAttribute($guard->getTokenNameKey()),
+                            'value' => $request->getAttribute($guard->getTokenValueKey()),
+                        ]);
+                    } catch (LogicException) {
+                    }
+
+                    return $handler->handle($request);
+                }));
+
+                return $app;
+            },
+            '/form',
+            '/submit',
+            beforeRequest: static function (App $app): void {
+                $globals = new ReflectionProperty(Environment::class, 'globals');
+                $globals->setValue($app->getContainer()?->get(Twig::class)->getEnvironment(), []);
+            }
+        );
+
+        $message = self::failureOf($checks, 'assertFormsWorkAfterFailurePageFirst');
+
+        self::assertStringContainsString('"forms work after a failure page is rendered first"', $message);
+        self::assertStringContainsString('GET /form in a new session, after a rejected POST', $message);
+        self::assertStringContainsString('answered HTTP 200', $message);
+        self::assertStringContainsString('non-empty "csrf_name" and "csrf_value" hidden inputs', $message);
+        self::assertStringContainsString('RequestResetMiddleware', $message);
+        self::assertStringContainsString("empties Twig's globals", $message);
+        self::assertStringContainsString('On an app that had served nothing this page had them', $message);
         self::assertStringNotContainsString('$formUri', $message);
     }
 

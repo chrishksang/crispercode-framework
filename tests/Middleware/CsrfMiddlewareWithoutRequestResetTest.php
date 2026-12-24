@@ -89,7 +89,8 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
         $app = WorkerModeApp::create(requestReset: false);
         $harness = $this->harness($app, emptyGlobalsEachRequest: true);
 
-        // CsrfMiddleware runs before anything renders, which registers the global for good.
+        // The thread's first render comes in a request CsrfMiddleware has already run in, so Twig starts
+        // with the global and emptying the unresolved ones afterwards no longer removes it.
         $form = $harness->get('/form');
         self::assertSame(200, $form->getStatusCode(), WorkerModeApp::lastError($app));
         self::assertNotSame('', WorkerModeApp::csrfFields($form)['csrf_value'] ?? '');
@@ -99,6 +100,22 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
         $form = $harness->get('/form');
         self::assertSame(200, $form->getStatusCode(), WorkerModeApp::lastError($app));
         self::assertNotSame('', WorkerModeApp::csrfFields($form)['csrf_value'] ?? '');
+    }
+
+    public function testAnEarlierRequestThatRenderedNothingDoesNotKeepTheGlobalRegistered(): void
+    {
+        $app = WorkerModeApp::create(requestReset: false);
+        $harness = $this->harness($app, emptyGlobalsEachRequest: true);
+
+        // CsrfMiddleware runs and sets the global, but nothing renders: the loop empties it again.
+        self::assertSame(200, $harness->get('/health')->getStatusCode(), WorkerModeApp::lastError($app));
+        // The first render, in a request that does not get as far as CsrfMiddleware.
+        self::assertSame(400, $harness->post('/submit')->getStatusCode(), WorkerModeApp::lastError($app));
+
+        $response = $harness->get('/form');
+
+        self::assertSame(500, $response->getStatusCode());
+        self::assertStringContainsString('The csrf Twig global could not be set', WorkerModeApp::lastError($app));
     }
 
     public function testViewRenderedWithoutTheGlobalBeforeTheFirstRequestFailsEveryRequestPastTheGuard(): void
@@ -133,7 +150,8 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
     public function testErrorPageFallsBackToPlainHtmlWhenItsTemplateNeedsTheMissingGlobal(): void
     {
         $app = WorkerModeApp::create(requestReset: false);
-        // With strict variables, error.twig cannot print the csrf fields it has no global for.
+        // With strict variables, error.twig cannot print the csrf fields it has no global for. Its other
+        // global, is_admin, stays registered, so csrf is all the template lacks.
         self::twig($app)->getEnvironment()->enableStrictVariables();
         self::renderWithoutCsrfGlobal($app);
         $harness = $this->harness($app);
@@ -144,6 +162,21 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
         self::assertSame(500, $response->getStatusCode());
         self::assertStringContainsString('<title>Error - WorkerModeApp</title>', (string) $response->getBody());
         self::assertStringNotContainsString('<form', (string) $response->getBody());
+    }
+
+    public function testStrictErrorPageRendersWhenOnlyTheCsrfGlobalIsRegistered(): void
+    {
+        $app = WorkerModeApp::create(requestReset: false);
+        $environment = self::twig($app)->getEnvironment();
+        $environment->enableStrictVariables();
+        $environment->addGlobal('is_admin', false);
+        $harness = $this->harness($app);
+
+        // A method the route does not take: the error middleware renders error.twig for it.
+        $response = $harness->get('/submit');
+
+        self::assertSame(405, $response->getStatusCode());
+        self::assertStringContainsString('<h1>Method Not Allowed</h1>', (string) $response->getBody());
     }
 
     public function testJsonClientIsAnsweredInJson(): void
@@ -188,12 +221,14 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
 
     /**
      * Leaves the view as one that was not built with TwigFactory and rendered while the app booted.
+     * The app's own global is registered, as where such an app builds its view.
      *
      * @param App<Container> $app
      */
     private static function renderWithoutCsrfGlobal(App $app): void
     {
         self::emptyGlobals($app);
+        self::twig($app)->getEnvironment()->addGlobal('is_admin', false);
         self::twig($app)->getEnvironment()->createTemplate('boot')->render();
     }
 

@@ -122,6 +122,25 @@ class CsrfMiddlewareTest extends TestCase
         }
     }
 
+    public function testLogicExceptionFromTheRestOfTheStackIsPassedOnUnchanged(): void
+    {
+        $this->guardMock->method('getTokenNameKey')->willReturn('csrf_name');
+        $this->guardMock->method('getTokenValueKey')->willReturn('csrf_value');
+        $request = $this->createMock(ServerRequestInterface::class);
+        $thrown = new \LogicException('x');
+        $handler = $this->createMock(RequestHandlerInterface::class);
+        $handler->method('handle')->willThrowException($thrown);
+
+        $middleware = new CsrfMiddleware($this->twigMock, $this->guardMock);
+
+        try {
+            $middleware($request, $handler);
+            $this->fail('The handler\'s exception was swallowed.');
+        } catch (\LogicException $e) {
+            $this->assertSame($thrown, $e);
+        }
+    }
+
     public function testConstructorTakesTheViewAndTheGuardOnly(): void
     {
         $constructor = new \ReflectionMethod(CsrfMiddleware::class, '__construct');
