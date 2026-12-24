@@ -32,6 +32,11 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
     private const TOKEN_EXPIRY_DAYS = 30;
 
     /**
+     * Length of the user_agent column, in characters. Keep in step with RememberToken::$userAgent.
+     */
+    private const USER_AGENT_MAX_LENGTH = 500;
+
+    /**
      * Key for the token hash HMAC.
      *
      * Not secret - it is domain separation, keeping this hash independent of the
@@ -87,7 +92,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
         $rememberToken->tokenHash = self::hashToken($token);
         $rememberToken->setCreatedAtNow();
         $rememberToken->setExpiresIn(self::TOKEN_EXPIRY_DAYS);
-        $rememberToken->userAgent = $userAgent !== null ? substr($userAgent, 0, 500) : null;
+        $rememberToken->userAgent = $userAgent !== null ? self::storableUserAgent($userAgent) : null;
         $rememberToken->ipAddress = $ipAddress;
 
         // Encrypt and store the encryption key if provided
@@ -166,7 +171,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
         }
 
         if ($userAgent !== null) {
-            $rememberToken->userAgent = substr($userAgent, 0, 500);
+            $rememberToken->userAgent = self::storableUserAgent($userAgent);
         }
         if ($ipAddress !== null) {
             $rememberToken->ipAddress = $ipAddress;
@@ -179,6 +184,17 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
             'newToken' => $newToken,
             'encryptionKey' => $encryptionKey,
         ];
+    }
+
+    /**
+     * Makes a User-Agent header fit the user_agent column.
+     *
+     * The header is whatever bytes the client sent. A utf8mb4 VARCHAR counts characters and refuses
+     * invalid UTF-8, so the value is made valid first and then cut by character, never by byte.
+     */
+    private static function storableUserAgent(string $userAgent): string
+    {
+        return mb_substr(mb_scrub($userAgent, 'UTF-8'), 0, self::USER_AGENT_MAX_LENGTH, 'UTF-8');
     }
 
     /**
