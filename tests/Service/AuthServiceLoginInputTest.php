@@ -23,24 +23,25 @@ use Tests\CrisperCode\Fixtures\RecordingLogger;
 class AuthServiceLoginInputTest extends TestCase
 {
     private const EMAIL = 'someone@example.com';
+    /** Resolved to EMAIL by the lookup, as MariaDB's collation would; SQLite compares bytes. */
+    private const EMAIL_VARIANT = 'sómeone@example.com';
     private const PASSWORD = 'correct-password';
     private const IP = '203.0.113.10';
     private const FAILURE = ['success' => false, 'error' => 'Invalid email or password.'];
+
+    private static string $passwordHash;
 
     private MeekroDB $db;
     private RecordingLogger $logger;
     private CookieRecordingAuthService $authService;
 
-    /** @var list<array<string, mixed>> Criteria of every user lookup. */
+    /** @var list<array<string, mixed>> */
     private array $lookups = [];
 
-    /**
-     * Emails the lookup resolves to another stored address, as a case- and accent-insensitive
-     * collation on the users table would. SQLite compares bytes and cannot produce such a match.
-     *
-     * @var array<string, string>
-     */
-    private array $collationEqual = [];
+    public static function setUpBeforeClass(): void
+    {
+        self::$passwordHash = password_hash(self::PASSWORD, PASSWORD_DEFAULT);
+    }
 
     protected function setUp(): void
     {
@@ -55,17 +56,14 @@ class AuthServiceLoginInputTest extends TestCase
         $this->db = createTestDatabase();
         seedTestDatabase($this->db);
         $this->logger = new RecordingLogger();
-        $this->lookups = [];
-        $this->collationEqual = [];
 
-        $lookups = &$this->lookups;
-        $collationEqual = &$this->collationEqual;
-        $entityFactory = new class ($this->db, $lookups, $collationEqual) extends EntityFactory {
+        $collationEqual = [self::EMAIL_VARIANT => self::EMAIL];
+        $entityFactory = new class ($this->db, $this->lookups, $collationEqual) extends EntityFactory {
             /**
              * @param list<array<string, mixed>> $lookups
              * @param array<string, string> $collationEqual
              */
-            public function __construct(MeekroDB $db, private array &$lookups, private array &$collationEqual)
+            public function __construct(MeekroDB $db, private array &$lookups, private readonly array $collationEqual)
             {
                 parent::__construct($db);
             }
@@ -90,12 +88,13 @@ class AuthServiceLoginInputTest extends TestCase
 
         TestDataFactory::createUser($this->db, [
             'email' => self::EMAIL,
-            'password_hash' => password_hash(self::PASSWORD, PASSWORD_DEFAULT),
+            'password_hash' => self::$passwordHash,
         ]);
     }
 
     protected function tearDown(): void
     {
+        unset($_COOKIE[RememberTokenManager::COOKIE_NAME]);
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_destroy();
         }
@@ -124,7 +123,7 @@ class AuthServiceLoginInputTest extends TestCase
         $this->assertSame(self::FAILURE, $result);
         $this->assertFalse($this->authService->isLoggedIn());
         $this->assertSame([], $this->authService->cookies);
-        $this->assertSame([], $this->lookups, 'No user may be looked up for such an address.');
+        $this->assertSame([], $this->lookups);
     }
 
     #[DataProvider('unstorableEmails')]
@@ -156,36 +155,16 @@ class AuthServiceLoginInputTest extends TestCase
 
     public function testAnUnstorableEmailCostsOnePasswordVerificationLikeAnyOtherFailure(): void
     {
-        $entityFactory = new EntityFactory($this->db);
-        $authService = new class (
-            $entityFactory,
-            new LoginAttemptManager($this->db, $entityFactory),
-            new RememberTokenManager($this->db, $entityFactory),
-            $this->logger
-        ) extends AuthService {
-            /** @var list<string> */
-            public array $verifiedAgainst = [];
+        $this->authService->attemptLogin('nobody@example.com', self::PASSWORD, self::IP);
+        $this->authService->attemptLogin(self::paddedAccountEmail(), self::PASSWORD, self::IP);
 
-            public function verifyPassword(#[\SensitiveParameter] string $password, #[\SensitiveParameter] string $hash): bool
-            {
-                $this->verifiedAgainst[] = $hash;
-
-                return parent::verifyPassword($password, $hash);
-            }
-        };
-
-        $authService->attemptLogin('nobody@example.com', self::PASSWORD, self::IP);
-        $authService->attemptLogin(self::paddedAccountEmail(), self::PASSWORD, self::IP);
-
-        $this->assertCount(2, $authService->verifiedAgainst);
-        $this->assertSame($authService->verifiedAgainst[0], $authService->verifiedAgainst[1]);
+        $this->assertCount(2, $this->authService->verifiedAgainst);
+        $this->assertSame($this->authService->verifiedAgainst[0], $this->authService->verifiedAgainst[1]);
     }
 
     public function testAPaddedVariantOfAnAccountsAddressDoesNotCountAgainstTheAccount(): void
     {
-        for ($i = 1; $i <= 10; $i++) {
-            $this->authService->attemptLogin(self::paddedAccountEmail(), 'wrong-password', "198.51.100.{$i}");
-        }
+        $this->failFromTenAddresses(self::paddedAccountEmail());
 
         $this->assertSame(
             0,
@@ -210,9 +189,7 @@ class AuthServiceLoginInputTest extends TestCase
 
     public function testDifferentUnstorableEmailsDoNotLockEachOtherOut(): void
     {
-        for ($i = 1; $i <= 10; $i++) {
-            $this->authService->attemptLogin("first\x00@example.com", 'wrong-password', "198.51.100.{$i}");
-        }
+        $this->failFromTenAddresses("first\x00@example.com");
 
         $this->assertGreaterThan(0, $this->authService->getLockoutSeconds("first\x00@example.com", self::IP));
         $this->assertSame(0, $this->authService->getLockoutSeconds("second\x00@example.com", self::IP));
@@ -267,8 +244,10 @@ class AuthServiceLoginInputTest extends TestCase
         $result = $this->authService->attemptLogin(self::EMAIL, 'wrong-password', $ip);
 
         $this->assertSame(self::FAILURE, $result);
-        $stored = $this->db->queryFirstField('SELECT ip_address FROM login_attempts');
-        $this->assertNotFalse(filter_var($stored, FILTER_VALIDATE_IP));
+        $this->assertSame(
+            AuthService::UNKNOWN_IP_ADDRESS,
+            $this->db->queryFirstField('SELECT ip_address FROM login_attempts')
+        );
         $this->assertGreaterThan(0, $this->failuresUntilLockedOut(self::EMAIL, $ip));
     }
 
@@ -280,45 +259,24 @@ class AuthServiceLoginInputTest extends TestCase
         $this->assertTrue($result['success']);
         foreach (['login_attempts', 'remember_tokens'] as $table) {
             $stored = $this->db->queryFirstField('SELECT ip_address FROM %b', $table);
-            $this->assertNotFalse(filter_var($stored, FILTER_VALIDATE_IP), $table);
+            $this->assertSame(AuthService::UNKNOWN_IP_ADDRESS, $stored, $table);
         }
     }
 
     #[DataProvider('unstorableIpAddresses')]
     public function testLoginAndRememberMeLoginStoreAPlaceholderForSomethingThatIsNotAnIpAddress(string $ip): void
     {
-        $user = $this->authService->findUserByEmail(self::EMAIL);
-        $this->assertNotNull($user);
-
-        $this->authService->login($user, true, 'Mozilla/5.0', $ip);
-        $this->assertSame(
-            AuthService::UNKNOWN_IP_ADDRESS,
-            $this->db->queryFirstField('SELECT ip_address FROM remember_tokens')
-        );
-
-        $this->db->query('UPDATE remember_tokens SET ip_address = %s', '203.0.113.10');
-        $_COOKIE[RememberTokenManager::COOKIE_NAME] = $this->authService->cookies[0]['value'];
-        try {
-            $this->assertTrue($this->authService->attemptRememberMeLogin('Mozilla/5.0', $ip));
-        } finally {
-            unset($_COOKIE[RememberTokenManager::COOKIE_NAME]);
-        }
-        $this->assertSame(
-            AuthService::UNKNOWN_IP_ADDRESS,
-            $this->db->queryFirstField('SELECT ip_address FROM remember_tokens')
-        );
+        $this->assertRememberTokenStores(AuthService::UNKNOWN_IP_ADDRESS, $ip);
     }
 
     public function testValidIpAddressesAreStoredAsGiven(): void
     {
-        foreach (['203.0.113.10', '2001:db8::1', '::ffff:203.0.113.10'] as $ip) {
+        $ips = ['203.0.113.10', '2001:db8::1', '::ffff:203.0.113.10'];
+        foreach ($ips as $ip) {
             $this->authService->attemptLogin('nobody@example.com', 'wrong-password', $ip);
         }
 
-        $this->assertSame(
-            ['203.0.113.10', '2001:db8::1', '::ffff:203.0.113.10'],
-            $this->db->queryFirstColumn('SELECT ip_address FROM login_attempts ORDER BY id')
-        );
+        $this->assertSame($ips, $this->db->queryFirstColumn('SELECT ip_address FROM login_attempts ORDER BY id'));
         $this->assertSame([], $this->placeholderWarnings());
     }
 
@@ -340,19 +298,7 @@ class AuthServiceLoginInputTest extends TestCase
         $this->assertSame(self::FAILURE, $this->authService->attemptLogin(self::EMAIL, 'wrong-password', $key));
         $this->assertSame($key, $this->db->queryFirstField('SELECT ip_address FROM login_attempts'));
 
-        $user = $this->authService->findUserByEmail(self::EMAIL);
-        $this->assertNotNull($user);
-        $this->authService->login($user, true, 'Mozilla/5.0', $key);
-        $this->assertSame($key, $this->db->queryFirstField('SELECT ip_address FROM remember_tokens'));
-
-        $this->db->query('UPDATE remember_tokens SET ip_address = %s', '203.0.113.99');
-        $_COOKIE[RememberTokenManager::COOKIE_NAME] = $this->authService->cookies[0]['value'];
-        try {
-            $this->assertTrue($this->authService->attemptRememberMeLogin('Mozilla/5.0', $key));
-        } finally {
-            unset($_COOKIE[RememberTokenManager::COOKIE_NAME]);
-        }
-        $this->assertSame($key, $this->db->queryFirstField('SELECT ip_address FROM remember_tokens'));
+        $this->assertRememberTokenStores($key, $key);
         $this->assertSame([], $this->placeholderWarnings());
     }
 
@@ -423,17 +369,14 @@ class AuthServiceLoginInputTest extends TestCase
 
     public function testAVariantTheLookupResolvesToAnAccountIsCountedUnderTheAccountsAddress(): void
     {
-        $variant = 'sómeone@example.com';
-        $this->collationEqual[$variant] = self::EMAIL;
-
         for ($i = 1; $i <= 10; $i++) {
-            $result = $this->authService->attemptLogin($variant, 'wrong-password', "198.51.100.{$i}");
+            $result = $this->authService->attemptLogin(self::EMAIL_VARIANT, 'wrong-password', "198.51.100.{$i}");
             $this->assertSame(self::FAILURE, $result);
         }
 
         $this->assertSame([self::EMAIL], $this->db->queryFirstColumn('SELECT DISTINCT email FROM login_attempts'));
         $this->assertGreaterThan(0, $this->authService->getLockoutSeconds(self::EMAIL, self::IP));
-        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds($variant, self::IP));
+        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds(self::EMAIL_VARIANT, self::IP));
 
         $blocked = $this->authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP);
         $this->assertFalse($blocked['success']);
@@ -442,14 +385,9 @@ class AuthServiceLoginInputTest extends TestCase
 
     public function testFailuresOnTheAccountsAddressLockOutAVariantOfIt(): void
     {
-        $variant = 'sómeone@example.com';
-        $this->collationEqual[$variant] = self::EMAIL;
+        $this->failFromTenAddresses(self::EMAIL);
 
-        for ($i = 1; $i <= 10; $i++) {
-            $this->authService->attemptLogin(self::EMAIL, 'wrong-password', "198.51.100.{$i}");
-        }
-
-        $blocked = $this->authService->attemptLogin($variant, self::PASSWORD, self::IP);
+        $blocked = $this->authService->attemptLogin(self::EMAIL_VARIANT, self::PASSWORD, self::IP);
 
         $this->assertFalse($blocked['success']);
         $this->assertGreaterThan(0, $blocked['lockoutSeconds'] ?? 0);
@@ -458,11 +396,9 @@ class AuthServiceLoginInputTest extends TestCase
 
     public function testASuccessfulLoginThroughAVariantClearsTheAccountsFailuresFromThatAddress(): void
     {
-        $variant = 'sómeone@example.com';
-        $this->collationEqual[$variant] = self::EMAIL;
         $this->authService->attemptLogin(self::EMAIL, 'wrong-password', self::IP);
 
-        $this->assertTrue($this->authService->attemptLogin($variant, self::PASSWORD, self::IP)['success']);
+        $this->assertTrue($this->authService->attemptLogin(self::EMAIL_VARIANT, self::PASSWORD, self::IP)['success']);
 
         $this->assertSame(
             [['email' => self::EMAIL, 'successful' => 1]],
@@ -475,9 +411,7 @@ class AuthServiceLoginInputTest extends TestCase
 
     public function testAnUnknownEmailIsStillCountedUnderItself(): void
     {
-        for ($i = 1; $i <= 10; $i++) {
-            $this->authService->attemptLogin('nobody@example.com', 'wrong-password', "198.51.100.{$i}");
-        }
+        $this->failFromTenAddresses('nobody@example.com');
 
         $this->assertSame(
             ['nobody@example.com'],
@@ -494,36 +428,18 @@ class AuthServiceLoginInputTest extends TestCase
                 TestDataFactory::createLoginAttempt($this->db, ['email' => $email, 'ip_address' => "198.51.100.{$i}"]);
             }
         }
-        $entityFactory = new EntityFactory($this->db);
-        $authService = new class (
-            $entityFactory,
-            new LoginAttemptManager($this->db, $entityFactory),
-            new RememberTokenManager($this->db, $entityFactory),
-            $this->logger
-        ) extends AuthService {
-            public int $verifications = 0;
 
-            public function verifyPassword(
-                #[\SensitiveParameter] string $password,
-                #[\SensitiveParameter] string $hash
-            ): bool {
-                $this->verifications++;
-
-                return parent::verifyPassword($password, $hash);
-            }
-        };
-
-        $known = $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP);
-        $unknown = $authService->attemptLogin('nobody@example.com', self::PASSWORD, self::IP);
+        $known = $this->authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP);
+        $unknown = $this->authService->attemptLogin('nobody@example.com', self::PASSWORD, self::IP);
 
         $this->assertSame(array_keys($known), array_keys($unknown));
         $this->assertSame(['success', 'error', 'lockoutSeconds'], array_keys($known));
         $this->assertSame($known['error'], $unknown['error']);
-        $this->assertSame(0, $authService->verifications);
+        $this->assertSame([], $this->authService->verifiedAgainst);
     }
 
     /**
-     * @return list<array<array-key, mixed>> The context of each warning about a replaced client address.
+     * @return list<array<array-key, mixed>>
      */
     private function placeholderWarnings(): array
     {
@@ -537,9 +453,14 @@ class AuthServiceLoginInputTest extends TestCase
         return $contexts;
     }
 
-    /**
-     * Fails logins until one is blocked, so the lockout is shown to apply to the value as submitted.
-     */
+    /** Ten failures lock an email out everywhere, and no single address. */
+    private function failFromTenAddresses(string $email): void
+    {
+        for ($i = 1; $i <= 10; $i++) {
+            $this->authService->attemptLogin($email, 'wrong-password', "198.51.100.{$i}");
+        }
+    }
+
     private function failuresUntilLockedOut(string $email, string $ip): int
     {
         for ($i = 1; $i <= 6; $i++) {
@@ -550,6 +471,20 @@ class AuthServiceLoginInputTest extends TestCase
         }
 
         return 0;
+    }
+
+    private function assertRememberTokenStores(string $expected, string $ip): void
+    {
+        $user = $this->authService->findUserByEmail(self::EMAIL);
+        $this->assertNotNull($user);
+
+        $this->authService->login($user, true, 'Mozilla/5.0', $ip);
+        $this->assertSame($expected, $this->db->queryFirstField('SELECT ip_address FROM remember_tokens'));
+
+        $this->db->query('UPDATE remember_tokens SET ip_address = %s', '203.0.113.99');
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = $this->authService->cookies[0]['value'];
+        $this->assertTrue($this->authService->attemptRememberMeLogin('Mozilla/5.0', $ip));
+        $this->assertSame($expected, $this->db->queryFirstField('SELECT ip_address FROM remember_tokens'));
     }
 
     /**

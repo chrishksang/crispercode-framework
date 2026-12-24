@@ -19,14 +19,11 @@ use CrisperCode\Service\EncryptionService;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
-use ReflectionMethod;
+use ReflectionParameter;
+use RuntimeException;
 use SensitiveParameter;
 use SensitiveParameterValue;
-use Tests\CrisperCode\Fixtures\CookieRecordingAuthService;
 
-/**
- * Parameters that carry a password, a raw token or a key must not show their value in a stack trace.
- */
 class SensitiveParametersTest extends TestCase
 {
     /**
@@ -73,8 +70,9 @@ class SensitiveParametersTest extends TestCase
             [FrameworkConfig::class, '__construct', 'dbPassword'],
             [FrameworkConfig::class, '__construct', 'dbDsn'],
             [FrameworkConfig::class, '__construct', 'systemMasterKey'],
+            [FrameworkConfig::class, '__construct', 'baseUrl'],
+            [FrameworkConfig::class, 'normaliseBaseUrl', 'baseUrl'],
             [SesEmailService::class, '__construct', 'secretAccessKey'],
-            [CookieRecordingAuthService::class, 'sendRememberCookie', 'value'],
         ];
 
         foreach ($parameters as [$class, $method, $parameter]) {
@@ -88,64 +86,39 @@ class SensitiveParametersTest extends TestCase
     #[DataProvider('sensitiveParameters')]
     public function testParameterIsMarkedSensitive(string $class, string $method, string $parameter): void
     {
-        foreach ((new ReflectionMethod($class, $method))->getParameters() as $reflected) {
-            if ($reflected->getName() === $parameter) {
-                $this->assertCount(1, $reflected->getAttributes(SensitiveParameter::class));
+        $reflected = new ReflectionParameter([$class, $method], $parameter);
 
-                return;
-            }
-        }
-
-        $this->fail("{$class}::{$method}() has no parameter \${$parameter}.");
+        $this->assertCount(1, $reflected->getAttributes(SensitiveParameter::class));
     }
 
     public function testATraceThroughAFailingLoginDoesNotHoldThePassword(): void
     {
-        if (!isSQLiteAvailable()) {
-            $this->markTestSkipped('SQLite PDO extension not available');
-        }
-
         $password = 'trace-must-not-hold-this';
 
-        // With arguments left out of traces there would be nothing to inspect, and with string
-        // arguments cut short the trace would not hold the password whether or not it is marked.
-        $settings = ['zend.exception_ignore_args' => '0', 'zend.exception_string_param_max_len' => '1000000'];
-        $previous = [];
-        foreach ($settings as $name => $value) {
-            $previous[$name] = ini_set($name, $value);
-            if ($previous[$name] === false) {
-                $this->markTestSkipped("{$name} cannot be changed here");
-            }
-        }
+        $loginAttempts = $this->createStub(LoginAttemptManager::class);
+        $loginAttempts->method('getLockoutSecondsRemaining')
+            ->willReturnCallback(static fn () => throw new RuntimeException('database gone'));
 
-        if (session_status() === PHP_SESSION_ACTIVE) {
-            session_destroy();
-        }
+        // Otherwise a trace may omit arguments or cut them short, and pass with the parameter unmarked.
+        $ignoreArgs = ini_set('zend.exception_ignore_args', '0');
+        $maxLength = ini_set('zend.exception_string_param_max_len', '1000000');
 
         $thrown = null;
         $traceAsString = '';
         try {
-            $db = createTestDatabase();
-            seedTestDatabase($db);
-            $entityFactory = new EntityFactory($db);
-            $authService = new CookieRecordingAuthService(
-                $entityFactory,
-                new LoginAttemptManager($db, $entityFactory),
-                new RememberTokenManager($db, $entityFactory),
+            $authService = new AuthService(
+                $this->createStub(EntityFactory::class),
+                $loginAttempts,
+                $this->createStub(RememberTokenManager::class),
                 new NullLogger()
             );
-            $db->query('DROP TABLE login_attempts');
-
-            try {
-                $authService->attemptLogin('someone@example.com', $password, '203.0.113.10');
-            } catch (\Throwable $thrown) {
-                // Rendered here because the length limit applies when the string is built.
-                $traceAsString = $thrown->getTraceAsString();
-            }
+            $authService->attemptLogin('someone@example.com', $password, '203.0.113.10');
+        } catch (RuntimeException $thrown) {
+            // Rendered here because the length limit applies when the string is built.
+            $traceAsString = $thrown->getTraceAsString();
         } finally {
-            foreach ($previous as $name => $value) {
-                ini_set($name, $value);
-            }
+            ini_set('zend.exception_ignore_args', $ignoreArgs);
+            ini_set('zend.exception_string_param_max_len', $maxLength);
             if (session_status() === PHP_SESSION_ACTIVE) {
                 session_destroy();
             }
@@ -161,7 +134,6 @@ class SensitiveParametersTest extends TestCase
         $this->assertCount(1, $frames);
         $this->assertSame('someone@example.com', $frames[0]['args'][0]);
         $this->assertInstanceOf(SensitiveParameterValue::class, $frames[0]['args'][1]);
-        $this->assertStringNotContainsString($password, print_r($frames, true));
         $this->assertStringContainsString('someone@example.com', $traceAsString);
         $this->assertStringNotContainsString($password, $traceAsString);
     }
