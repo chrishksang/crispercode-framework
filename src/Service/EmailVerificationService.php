@@ -118,7 +118,7 @@ class EmailVerificationService
      * @param string $validator The validator from the verification URL.
      * @return User|null The verified user, or null if verification failed.
      */
-    public function verifyEmail(string $selector, string $validator): ?User
+    public function verifyEmail(string $selector, #[\SensitiveParameter] string $validator): ?User
     {
         // Validate token
         $token = $this->tokenManager->validateToken($selector, $validator);
@@ -219,7 +219,7 @@ class EmailVerificationService
      * @param string $verificationUrl The verification URL.
      * @return string Plain text email content.
      */
-    private function renderTextEmail(string $verificationUrl): string
+    private function renderTextEmail(#[\SensitiveParameter] string $verificationUrl): string
     {
         return <<<TEXT
 Welcome to {$this->appName}!

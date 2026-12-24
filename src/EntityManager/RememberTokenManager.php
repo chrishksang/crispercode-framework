@@ -79,7 +79,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
         int $userId,
         ?string $userAgent = null,
         ?string $ipAddress = null,
-        ?string $encryptionKey = null
+        #[\SensitiveParameter] ?string $encryptionKey = null
     ): array {
         // Generate cryptographically secure random values
         $series = bin2hex(random_bytes(32));
@@ -121,7 +121,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
      */
     public function validateAndRotateToken(
         string $series,
-        string $token,
+        #[\SensitiveParameter] string $token,
         ?string $userAgent = null,
         ?string $ipAddress = null
     ): ?array {
@@ -208,7 +208,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
      * @param string $token The raw token from the cookie.
      * @return string The hex-encoded hash to store in token_hash.
      */
-    public static function hashToken(string $token): string
+    public static function hashToken(#[\SensitiveParameter] string $token): string
     {
         return hash_hmac('sha256', $token, self::TOKEN_HASH_KEY);
     }
@@ -225,7 +225,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
      * @param string $storedHash The hash stored in token_hash.
      * @return bool True if the token matches.
      */
-    private function verifyTokenHash(string $token, string $storedHash): bool
+    private function verifyTokenHash(#[\SensitiveParameter] string $token, string $storedHash): bool
     {
         $legacy = str_starts_with($storedHash, '$');
 
@@ -320,7 +320,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
      * @param string $token The token value.
      * @return string The formatted cookie value.
      */
-    public static function formatCookieValue(string $series, string $token): string
+    public static function formatCookieValue(string $series, #[\SensitiveParameter] string $token): string
     {
         return base64_encode($series . ':' . $token);
     }
@@ -331,7 +331,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
      * @param string $cookieValue The raw cookie value.
      * @return array{series: string, token: string}|null Parsed values or null if invalid.
      */
-    public static function parseCookieValue(string $cookieValue): ?array
+    public static function parseCookieValue(#[\SensitiveParameter] string $cookieValue): ?array
     {
         $decoded = base64_decode($cookieValue, true);
         if ($decoded === false) {
@@ -359,7 +359,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
      * @param string $token The raw token to derive the key from.
      * @return string The encrypted data with IV prepended.
      */
-    private function encryptWithToken(string $data, string $token): string
+    private function encryptWithToken(#[\SensitiveParameter] string $data, #[\SensitiveParameter] string $token): string
     {
         $key = hash('sha256', $token, true);
         $iv = random_bytes(16);
@@ -382,7 +382,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
      * @param string $token The raw token to derive the key from.
      * @return string|null The decrypted data, or null if decryption fails.
      */
-    private function decryptWithToken(string $encryptedData, string $token): ?string
+    private function decryptWithToken(string $encryptedData, #[\SensitiveParameter] string $token): ?string
     {
         // Minimum size: 16 bytes (IV) + at least 1 byte of encrypted data
         $minEncryptedSize = 17;

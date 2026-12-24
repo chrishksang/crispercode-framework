@@ -51,7 +51,7 @@ class SesEmailService implements EmailServiceInterface
     public function __construct(
         string $region,
         string $accessKeyId,
-        string $secretAccessKey,
+        #[\SensitiveParameter] string $secretAccessKey,
         string $fromEmail,
         string $fromName,
         LoggerInterface $logger
