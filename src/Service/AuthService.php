@@ -48,6 +48,17 @@ class AuthService
      */
     private const SESSION_TIMEOUT_SECONDS = 86400;
 
+    /**
+     * The longest an email address can be, in characters. Inside the 255 of the email columns.
+     */
+    private const EMAIL_MAX_LENGTH = 254;
+
+    /**
+     * Stored in place of a client address that is not an IP address, which the ip_address columns
+     * may not hold. Every such client shares it, and so shares one lockout.
+     */
+    private const UNKNOWN_IP_ADDRESS = '0.0.0.0';
+
     private EntityFactory $entityFactory;
     private LoginAttemptManager $loginAttemptManager;
     private RememberTokenManager $rememberTokenManager;
@@ -99,6 +110,14 @@ class AuthService
         ?string $userAgent = null
     ): array {
         $email = strtolower(trim($email));
+        $ipAddress = self::storableIpAddress($ipAddress);
+
+        // Such an address is no account's, so it goes down the unknown-email path under a stand-in,
+        // still verifying a password and still counting against the client.
+        $emailIsStorable = self::isStorableEmail($email);
+        if (!$emailIsStorable) {
+            $email = self::unstorableEmailStandIn($email);
+        }
 
         // Check rate limiting
         $lockoutSeconds = $this->loginAttemptManager->getLockoutSecondsRemaining($email, $ipAddress);
@@ -117,7 +136,7 @@ class AuthService
         }
 
         // Find user
-        $user = $this->findUserByEmail($email);
+        $user = $emailIsStorable ? $this->findUserByEmail($email) : null;
 
         // Use timing-safe comparison to prevent user enumeration
         // Always verify against a dummy hash even if user not found
@@ -199,6 +218,7 @@ class AuthService
         ?string $userAgent = null,
         ?string $ipAddress = null
     ): void {
+        $ipAddress = $ipAddress !== null ? self::storableIpAddress($ipAddress) : null;
         $earlierSeries = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
 
         try {
@@ -345,6 +365,8 @@ class AuthService
         if ($parsed === null) {
             return false;
         }
+
+        $ipAddress = $ipAddress !== null ? self::storableIpAddress($ipAddress) : null;
 
         $result = $this->rememberTokenManager->validateAndRotateToken(
             $parsed['series'],
@@ -556,7 +578,12 @@ class AuthService
      */
     public function findUserByEmail(string $email): ?User
     {
-        return $this->entityFactory->findOneBy(User::class, ['email' => strtolower(trim($email))]);
+        $email = strtolower(trim($email));
+        if (!self::isStorableEmail($email)) {
+            return null;
+        }
+
+        return $this->entityFactory->findOneBy(User::class, ['email' => $email]);
     }
 
     /**
@@ -568,7 +595,42 @@ class AuthService
      */
     public function getLockoutSeconds(string $email, string $ipAddress): int
     {
-        return $this->loginAttemptManager->getLockoutSecondsRemaining($email, $ipAddress);
+        $email = strtolower(trim($email));
+        if (!self::isStorableEmail($email)) {
+            $email = self::unstorableEmailStandIn($email);
+        }
+
+        return $this->loginAttemptManager->getLockoutSecondsRemaining(
+            $email,
+            self::storableIpAddress($ipAddress)
+        );
+    }
+
+    /**
+     * Whether the email columns can hold the value: a utf8mb4 VARCHAR refuses invalid UTF-8 and
+     * anything over its length. Control characters are refused too, as no address has them.
+     */
+    private static function isStorableEmail(string $email): bool
+    {
+        return mb_check_encoding($email, 'UTF-8')
+            && mb_strlen($email, 'UTF-8') <= self::EMAIL_MAX_LENGTH
+            && preg_match('/\p{Cc}/u', $email) !== 1;
+    }
+
+    /**
+     * The value failed attempts are recorded under for an email that cannot be stored.
+     *
+     * Derived from the email so that repeats of one value lock out as any email would, while
+     * different values stay apart. It has no "@", so it is never an account's address.
+     */
+    private static function unstorableEmailStandIn(string $email): string
+    {
+        return 'unstorable:' . substr(hash('sha256', $email), 0, 32);
+    }
+
+    private static function storableIpAddress(string $ipAddress): string
+    {
+        return filter_var($ipAddress, FILTER_VALIDATE_IP) !== false ? $ipAddress : self::UNKNOWN_IP_ADDRESS;
     }
 
     /**
