@@ -23,6 +23,9 @@ use Slim\Views\Twig;
  * a 405 with an Allow header, in every environment. Anything else is a 500 in
  * production and is rethrown in development, so the full error can be seen.
  *
+ * A 404 or 405 is logged as a notice, anything else as an error with its
+ * trace. Neither record holds the host or the query string.
+ *
  * A request gets JSON when its path starts with one of the configured
  * prefixes, or when its Accept header names application/json and not
  * text/html. The JSON body is {"error": "<message>"} and never carries the
@@ -65,15 +68,7 @@ class ErrorMiddleware implements MiddlewareInterface
      */
     private function handleException(ServerRequestInterface $request, \Throwable $exception): ResponseInterface
     {
-        // Always log the error
-        $this->logger->error('Unhandled exception', [
-            'message' => $exception->getMessage(),
-            'file' => $exception->getFile(),
-            'line' => $exception->getLine(),
-            'trace' => $exception->getTraceAsString(),
-            'uri' => (string) $request->getUri(),
-            'method' => $request->getMethod(),
-        ]);
+        $this->log($request, $exception);
 
         $wantsJson = $this->wantsJson($request);
 
@@ -112,6 +107,38 @@ class ErrorMiddleware implements MiddlewareInterface
 
         // In production, show themed error page
         return $this->renderErrorPage($response, 'Oops! Something went wrong', 500);
+    }
+
+    /**
+     * Only the path of the URL is logged: a query string carries tokens and search terms, and the
+     * log is read by more people, and kept for longer, than the request was meant for.
+     */
+    private function log(ServerRequestInterface $request, \Throwable $exception): void
+    {
+        $where = [
+            'path' => $request->getUri()->getPath(),
+            'method' => $request->getMethod(),
+        ];
+
+        // The client's mistake and routine: nothing to alert on, and the trace would add little.
+        if ($exception instanceof HttpNotFoundException) {
+            $this->logger->notice('Route not found', ['status' => 404] + $where);
+
+            return;
+        }
+
+        if ($exception instanceof HttpMethodNotAllowedException) {
+            $this->logger->notice('Method not allowed', ['status' => 405] + $where);
+
+            return;
+        }
+
+        $this->logger->error('Unhandled exception', [
+            'message' => $exception->getMessage(),
+            'file' => $exception->getFile(),
+            'line' => $exception->getLine(),
+            'trace' => $exception->getTraceAsString(),
+        ] + $where);
     }
 
     /**
