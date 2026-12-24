@@ -23,8 +23,9 @@ use Slim\Views\Twig;
  * a 405 with an Allow header, in every environment. Anything else is a 500 in
  * production and is rethrown in development, so the full error can be seen.
  *
- * A 404 or 405 is logged as a notice, anything else as an error with its
- * trace. Neither record holds the host or the query string.
+ * A 404 or 405 is logged as a notice with where it was thrown, anything else
+ * as an error with its trace. Neither record holds the host or the query
+ * string.
  *
  * A request gets JSON when its path starts with one of the configured
  * prefixes, or when its Accept header names application/json and not
@@ -115,28 +116,32 @@ class ErrorMiddleware implements MiddlewareInterface
      */
     private function log(ServerRequestInterface $request, \Throwable $exception): void
     {
+        $thrownAt = [
+            'file' => $exception->getFile(),
+            'line' => $exception->getLine(),
+        ];
         $where = [
             'path' => $request->getUri()->getPath(),
             'method' => $request->getMethod(),
         ];
 
-        // The client's mistake and routine: nothing to alert on, and the trace would add little.
+        // Routine, so not an error. A controller throws these too, for a record that is missing:
+        // file and line find that throw, without a message or trace that may quote the request.
         if ($exception instanceof HttpNotFoundException) {
-            $this->logger->notice('Route not found', ['status' => 404] + $where);
+            $this->logger->notice('Not found', ['status' => 404] + $thrownAt + $where);
 
             return;
         }
 
         if ($exception instanceof HttpMethodNotAllowedException) {
-            $this->logger->notice('Method not allowed', ['status' => 405] + $where);
+            $this->logger->notice('Method not allowed', ['status' => 405] + $thrownAt + $where);
 
             return;
         }
 
         $this->logger->error('Unhandled exception', [
             'message' => $exception->getMessage(),
-            'file' => $exception->getFile(),
-            'line' => $exception->getLine(),
+        ] + $thrownAt + [
             'trace' => $exception->getTraceAsString(),
         ] + $where);
     }

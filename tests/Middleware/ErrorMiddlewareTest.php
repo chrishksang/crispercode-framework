@@ -28,6 +28,12 @@ use Throwable;
 
 class ErrorMiddlewareTest extends TestCase
 {
+    // Unlikely to occur in a checkout path, which the logged file and trace do contain.
+    private const HOST = 'leak-check-4d81.example.test';
+    private const QUERY_SECRET = 'q9Zx3kV7pLm2';
+    private const QUERY = 'selector=' . self::QUERY_SECRET . '&x=1';
+    private const REFERER_SECRET = 'Rf8wN4tYc6Jd';
+
     public function testPassesAResponseThroughUntouched(): void
     {
         $response = (new ResponseFactory())->createResponse(204);
@@ -182,11 +188,10 @@ class ErrorMiddlewareTest extends TestCase
         $formatter->includeStacktraces();
         $written = $formatter->format($records[0]);
 
-        $this->assertStringNotContainsString('SECRET', $written);
-        $this->assertStringNotContainsString('token', $written);
-        $this->assertStringNotContainsString('?', $written);
-        $this->assertStringNotContainsString('notes.example.test', $written);
-        $this->assertStringNotContainsString('https', $written);
+        $this->assertStringNotContainsString(self::QUERY_SECRET, $written);
+        $this->assertStringNotContainsString(self::QUERY, $written);
+        $this->assertStringNotContainsString(self::REFERER_SECRET, $written);
+        $this->assertStringNotContainsString(self::HOST, $written);
 
         $this->assertSame('/a/b', $records[0]->context['path']);
         $this->assertSame('PUT', $records[0]->context['method']);
@@ -213,11 +218,11 @@ class ErrorMiddlewareTest extends TestCase
         }
 
         $this->assertSame(Level::Notice, $record->level);
-        $this->assertSame($case === 'not found' ? 'Route not found' : 'Method not allowed', $record->message);
-        $this->assertSame(
-            ['status' => $case === 'not found' ? 404 : 405, 'path' => '/a/b', 'method' => 'PUT'],
-            $record->context
-        );
+        $this->assertSame($case === 'not found' ? 'Not found' : 'Method not allowed', $record->message);
+        $this->assertSame(['status', 'file', 'line', 'path', 'method'], array_keys($record->context));
+        $this->assertSame($case === 'not found' ? 404 : 405, $record->context['status']);
+        $this->assertSame(__FILE__, $record->context['file']);
+        $this->assertIsInt($record->context['line']);
     }
 
     /**
@@ -225,7 +230,8 @@ class ErrorMiddlewareTest extends TestCase
      */
     private function recordsFor(string $case, string $environment): array
     {
-        $request = $this->request('PUT', 'https://notes.example.test/a/b?token=SECRET&x=1');
+        $request = $this->request('PUT', 'https://' . self::HOST . '/a/b?' . self::QUERY)
+            ->withHeader('Referer', 'https://' . self::HOST . '/search?q=' . self::REFERER_SECRET);
         $exception = match ($case) {
             'not found' => new HttpNotFoundException($request),
             'method not allowed' => (new HttpMethodNotAllowedException($request))->setAllowedMethods(['GET']),

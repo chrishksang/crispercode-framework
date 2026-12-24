@@ -66,9 +66,8 @@ final readonly class SentryConfig
             'dsn' => $this->dsn,
             'traces_sample_rate' => $this->tracesSampleRate,
             'environment' => $environment,
-            // The SDK's defaults collect IPs, cookies, headers, bodies and query
-            // data. This is what it collected before data_collection replaced
-            // send_default_pii: request bodies only, sensitive names filtered.
+            // Whatever is left out here is collected: the SDK's defaults are on. Headers and
+            // stack-frame variables are left on, filtered by the SDK's deny list of names.
             'data_collection' => [
                 'user_info' => false,
                 'cookies' => ['mode' => 'off'],
