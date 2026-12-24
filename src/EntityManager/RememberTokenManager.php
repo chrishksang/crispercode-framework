@@ -225,8 +225,10 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
      * @param string $storedHash The hash stored in token_hash.
      * @return bool True if the token matches.
      */
-    private function verifyTokenHash(#[\SensitiveParameter] string $token, string $storedHash): bool
-    {
+    private function verifyTokenHash(
+        #[\SensitiveParameter] string $token,
+        #[\SensitiveParameter] string $storedHash
+    ): bool {
         $legacy = str_starts_with($storedHash, '$');
 
         $startedAt = hrtime(true);

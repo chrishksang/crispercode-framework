@@ -79,8 +79,12 @@ class SesEmailService implements EmailServiceInterface
      * @param string|null $textBody Plain text content (optional).
      * @return bool True if email was sent successfully.
      */
-    public function send(string $to, string $subject, string $htmlBody, ?string $textBody = null): bool
-    {
+    public function send(
+        string $to,
+        string $subject,
+        #[\SensitiveParameter] string $htmlBody,
+        #[\SensitiveParameter] ?string $textBody = null
+    ): bool {
         $body = [
             'Html' => [
                 'Charset' => 'UTF-8',
