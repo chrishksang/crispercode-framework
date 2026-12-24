@@ -212,6 +212,31 @@ Everything here reads the SDK's global client and current isolation scope, so no
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 
+## Authentication
+
+`CrisperCode\Service\AuthService` handles logins, sessions, remember-me tokens and login rate limiting; `CrisperCode\Middleware\AuthMiddleware` protects routes with it, redirecting anyone who is not logged in to `/login`.
+
+### Requiring a verified email
+
+By default the framework does not look at `User::$emailVerified`: a user who has not verified their email logs in like any other, and whether to let them is the app's decision. To have the framework refuse them, turn on `requireVerifiedEmail`, an optional constructor argument of `AuthService`. PHP-DI's autowiring leaves optional arguments at their defaults, so set it in the definition:
+
+```php
+use CrisperCode\Service\AuthService;
+
+AuthService::class => \DI\autowire()
+    ->constructorParameter('requireVerifiedEmail', true),
+```
+
+With `TracedAuthService`, pass it as the last argument, or use `\DI\autowire(TracedAuthService::class)` with the same `constructorParameter()`.
+
+With the option on:
+
+- `attemptLogin()` refuses an unverified user whose password was right with `['success' => false, 'error' => '...', 'emailNotVerified' => true]`, so the app can offer to resend the verification email. A wrong password gets the usual answer, whether or not the account is verified. The refused attempt counts towards the lockout like a failed one.
+- `attemptRememberMeLogin()` returns `false` for an unverified user, revokes the token and clears the cookie.
+- `AuthMiddleware` ends a session that belongs to an unverified user, as `logout()` would (the session is emptied, its remember-me token revoked and the cookie cleared), and redirects to `/login` as for an anonymous visitor. The user is read from the database on each request, so verification takes effect at once in both directions.
+
+`login()` does not check: it logs in whichever user the app gives it, and the middleware ends that session at the next request if the user is unverified. Routes outside `AuthMiddleware` that read `getUser()` or `isLoggedIn()` are not checked either; call `AuthService::logoutIfEmailUnverified()` before any output where that matters.
+
 ## Running under a long-running worker
 
 Under FrankenPHP worker mode the container is built once and its singletons outlive the request. Three of them hold on to the request they first saw: `Slim\Csrf\Guard` binds its token storage to `$_SESSION` when it is constructed, `AuthService` memoises the logged-in user, and the Twig view keeps the globals it was given. Without a reset, every visitor a worker serves shares one set of CSRF tokens, and a page rendered before the app has set its globals again shows the previous request's.
@@ -337,6 +362,10 @@ The first argument is a factory for the app's real stack, called afresh for each
 `assertAll()` checks that forms still work when the first page the app renders is the guard's failure page, that a token is accepted only in the session it was issued to, that the failure page shows no other session's token, and that the reset middleware runs inside the error middleware. A failed check throws `WorkerStackAssertionFailed`, whose message gives the request, the answer and the likely mistake. The constructor's other arguments, documented on it, are for an app that does not answer a rejected form with a 400, or whose worker loop does more per request.
 
 Not covered: the app's own Twig globals and the logged-in user (test those with the harness directly), and more than one worker thread.
+
+## Upgrading to 0.6.0
+
+- `AuthService` has a new optional constructor argument, `requireVerifiedEmail`, off by default. Nothing changes until an app turns it on; see "Requiring a verified email". A subclass that overrides the constructor has to pass it on to use it.
 
 ## Testing (contributors)
 
