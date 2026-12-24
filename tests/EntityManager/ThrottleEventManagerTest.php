@@ -339,7 +339,7 @@ class ThrottleEventManagerTest extends TestCase
 
         // So refused requests cannot keep either limit from running out: once the old events have
         // left the window, the next request is allowed.
-        $this->db->query('UPDATE throttle_events SET occurred_at = %s', date('Y-m-d H:i:s', time() - 61 * 60));
+        $this->db->query('UPDATE throttle_events SET occurred_at = %s', gmdate('Y-m-d H:i:s', time() - 61 * 60));
 
         $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_B, self::SUBJECT_A));
     }
@@ -357,7 +357,7 @@ class ThrottleEventManagerTest extends TestCase
         $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', self::SUBJECT_B, 10, 60, 3));
 
         // The window applies to both counts.
-        $this->db->query('UPDATE throttle_events SET occurred_at = %s', date('Y-m-d H:i:s', time() - 20 * 60));
+        $this->db->query('UPDATE throttle_events SET occurred_at = %s', gmdate('Y-m-d H:i:s', time() - 20 * 60));
         $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', self::SUBJECT_A, 10, 60, 3));
         $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', self::SUBJECT_A, 10, 15, 3));
     }
@@ -413,6 +413,481 @@ class ThrottleEventManagerTest extends TestCase
         $this->manager->isAllowed($kind, self::IP_A);
     }
 
+    public function testTheKindCountCoversEveryIpAndSubjectOfThatKindOnly(): void
+    {
+        $this->insertEvents(self::RESEND, self::IP_A, 2, 5, self::SUBJECT_A);
+        $this->insertEvents(self::RESEND, self::IP_B, 3);
+        $this->insertEvents(self::RESEND, self::IP_B, 4, 61 * 60);
+        $this->insertEvents(ThrottleEventManager::KIND_REGISTRATION, self::IP_A, 7);
+
+        $this->assertSame(5, $this->manager->getRecentCountForKind(self::RESEND));
+        $this->assertSame(9, $this->manager->getRecentCountForKind(self::RESEND, 120));
+        $this->assertSame(0, $this->manager->getRecentCountForKind('password_reset'));
+        $this->assertTrue($this->manager->isAllowedForKind(self::RESEND, 6));
+        $this->assertFalse($this->manager->isAllowedForKind(self::RESEND, 5));
+        $this->assertFalse($this->manager->isAllowedForKind(self::RESEND, 9, 120));
+    }
+
+    public function testRecordIfAllowedEnforcesTheSiteWideLimitAcrossIpsAndSubjects(): void
+    {
+        $results = [];
+        for ($i = 0; $i < 5; $i++) {
+            $results[] = $this->manager->recordIfAllowed(
+                self::RESEND,
+                "192.0.2.{$i}",
+                "user{$i}@example.com",
+                5,
+                60,
+                3,
+                3
+            );
+        }
+
+        $this->assertSame([true, true, true, false, false], $results);
+        $this->assertSame(3, $this->manager->getRecentCountForKind(self::RESEND));
+        // Another kind has its own total, and no total is enforced unless one is given.
+        $this->assertTrue(
+            $this->manager->recordIfAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A, null, 5, 60, null, 3)
+        );
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A));
+    }
+
+    public function testARequestRefusedForItsIpOrSubjectIsNotCountedAgainstTheSiteWideLimit(): void
+    {
+        $this->insertEvents(self::RESEND, self::IP_A, 2, 5, self::SUBJECT_A);
+        $statements = $this->logStatements($this->db);
+
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_B, 2, 60, 2, 3));
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, self::IP_B, self::SUBJECT_A, 2, 60, 2, 3));
+
+        // Refused at the first count that failed: one query for the IP, two for the subject.
+        $this->assertCount(3, $statements);
+        $this->assertSame(2, $this->manager->getRecentCountForKind(self::RESEND));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_B, self::SUBJECT_B, 2, 60, 2, 3));
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', 'new@example.com', 2, 60, 2, 3));
+    }
+
+    public function testSchemaSyncCreatesTheKindAndTimeIndex(): void
+    {
+        $this->assertSame(
+            ['kind', 'occurred_at'],
+            $this->db->queryFirstColumn('SELECT name FROM pragma_index_info(%s)', 'idx_throttle_event_kind_time')
+        );
+    }
+
+    public function testRecordIfAllowedOnMysqlHoldsAPerKindLockAroundTheCheckAndTheInsert(): void
+    {
+        [$db, $manager, $statements] = $this->createManagerOnPretendMysql('1');
+
+        $this->assertTrue($manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A, 5, 60, 3, 30));
+
+        $this->assertCount(6, $statements);
+        $this->assertSame(
+            "SELECT GET_LOCK(CONCAT('throttle:', SHA1(CONCAT(DATABASE(), ':', ?))), ?)",
+            $statements[0][0]
+        );
+        $this->assertSame([self::RESEND, 2], $statements[0][1]);
+        foreach ([1, 2, 3] as $i) {
+            $this->assertStringStartsWith('SELECT COUNT(*) FROM throttle_events', $statements[$i][0]);
+        }
+        $this->assertStringStartsWith('INSERT INTO', $statements[4][0]);
+        $this->assertSame(
+            "SELECT RELEASE_LOCK(CONCAT('throttle:', SHA1(CONCAT(DATABASE(), ':', ?))))",
+            $statements[5][0]
+        );
+        $this->assertSame([self::RESEND], $statements[5][1]);
+        $this->assertSame(1, (int) $db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
+    }
+
+    public function testRecordIfAllowedOnMysqlReleasesTheLockAfterARefusal(): void
+    {
+        [, $manager, $statements] = $this->createManagerOnPretendMysql('1');
+
+        $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A, null, 0));
+
+        $this->assertCount(3, $statements);
+        $this->assertStringStartsWith('SELECT GET_LOCK(', $statements[0][0]);
+        $this->assertStringStartsWith('SELECT RELEASE_LOCK(', $statements[2][0]);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function lockNotObtainedProvider(): array
+    {
+        return [
+            'timed out' => ['0'],
+            'error' => ['NULL'],
+        ];
+    }
+
+    #[DataProvider('lockNotObtainedProvider')]
+    public function testRecordIfAllowedOnMysqlRefusesWithoutRecordingWhenTheLockIsNotObtained(string $lockResult): void
+    {
+        [$db, $manager, $statements] = $this->createManagerOnPretendMysql($lockResult);
+
+        $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A));
+
+        // Nothing after the failed GET_LOCK: no count, no insert, and no release of a lock not held.
+        $this->assertCount(1, $statements);
+        $this->assertSame(0, (int) $db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
+    }
+
+    public function testRecordIfAllowedOnMysqlReleasesTheLockWhenTheCheckThrows(): void
+    {
+        [$db, $manager, $statements] = $this->createManagerOnPretendMysql('1');
+        $db->query('DROP TABLE throttle_events');
+
+        $thrown = null;
+        try {
+            $manager->recordIfAllowed(self::RESEND, self::IP_A);
+        } catch (\Throwable $e) {
+            $thrown = $e;
+        }
+
+        $this->assertInstanceOf(\MeekroDBException::class, $thrown);
+        $this->assertStringStartsWith('SELECT RELEASE_LOCK(', $statements[count($statements) - 1][0]);
+    }
+
+    public function testRecordIfAllowedOnMysqlRefusesToRunInsideATransaction(): void
+    {
+        [$db, $manager, $statements] = $this->createManagerOnPretendMysql('1');
+        $db->startTransaction();
+        $sent = count($statements);
+
+        try {
+            $manager->recordIfAllowed(self::RESEND, self::IP_A);
+            $this->fail('Expected a LogicException.');
+        } catch (\LogicException) {
+            $this->assertCount($sent, $statements);
+        } finally {
+            $db->rollback();
+        }
+    }
+
+    public function testRecordIfAllowedOnSqliteTakesNoLock(): void
+    {
+        $statements = $this->logStatements($this->db);
+
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A));
+
+        foreach ($statements as [$query]) {
+            $this->assertStringNotContainsString('_LOCK', $query);
+        }
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function invalidWindowProvider(): array
+    {
+        return [
+            'zero' => [0],
+            'negative' => [-1],
+            'over a year' => [525601],
+            'overflowing' => [PHP_INT_MAX],
+        ];
+    }
+
+    #[DataProvider('invalidWindowProvider')]
+    public function testAWindowOutsideOneMinuteToOneYearIsRejectedByEveryMethodThatTakesOne(int $minutes): void
+    {
+        $calls = [
+            fn (): mixed => $this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A, 5, $minutes),
+            fn (): mixed => $this->manager->getRecentCount(self::RESEND, self::IP_A, $minutes),
+            fn (): mixed => $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A, $minutes),
+            fn (): mixed => $this->manager->getRecentCountForSubject(self::RESEND, '', $minutes),
+            fn (): mixed => $this->manager->getRecentCountForKind(self::RESEND, $minutes),
+            fn (): mixed => $this->manager->isAllowed(self::RESEND, self::IP_A, 5, $minutes),
+            fn (): mixed => $this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A, 5, $minutes),
+            fn (): mixed => $this->manager->isAllowedForKind(self::RESEND, 5, $minutes),
+        ];
+
+        foreach ($calls as $i => $call) {
+            try {
+                $call();
+                $this->fail("Call {$i} accepted a window of {$minutes} minutes.");
+            } catch (\InvalidArgumentException) {
+            }
+        }
+
+        $this->assertSame(0, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
+    }
+
+    public function testTheShortestAndLongestWindowsAreAccepted(): void
+    {
+        $this->insertEvents(self::RESEND, self::IP_A, 1, 30);
+        $this->insertEvents(self::RESEND, self::IP_A, 1, 364 * 86400);
+
+        $this->assertSame(1, $this->manager->getRecentCount(self::RESEND, self::IP_A, 1));
+        $this->assertSame(2, $this->manager->getRecentCount(self::RESEND, self::IP_A, 525600));
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function invalidIpKeyProvider(): array
+    {
+        return [
+            'empty' => [''],
+            'too long for the column' => [str_repeat('a', 46)],
+            'space' => ['203.0.113.10 '],
+            'line break' => ["203.0.113.10\n"],
+            'not ASCII' => ["203.0.113.1\u{0660}"],
+        ];
+    }
+
+    #[DataProvider('invalidIpKeyProvider')]
+    public function testAnIpKeyTheColumnCouldNotStoreAndCompareExactlyIsRejectedBeforeAnyQuery(string $ipKey): void
+    {
+        $statements = $this->logStatements($this->db);
+        $calls = [
+            fn (): mixed => $this->manager->recordIfAllowed(self::RESEND, $ipKey, self::SUBJECT_A),
+            fn (): mixed => $this->manager->recordEvent(self::RESEND, $ipKey),
+            fn (): mixed => $this->manager->getRecentCount(self::RESEND, $ipKey),
+            fn (): mixed => $this->manager->isAllowed(self::RESEND, $ipKey),
+        ];
+
+        foreach ($calls as $i => $call) {
+            try {
+                $call();
+                $this->fail("Call {$i} accepted the IP key.");
+            } catch (\InvalidArgumentException) {
+            }
+        }
+
+        $this->assertCount(0, $statements);
+    }
+
+    public function testANetworkKeyAndTheLongestIpKeyAreAccepted(): void
+    {
+        $network = '2001:db8:1:2::/64';
+        $longest = str_repeat('f', 45);
+
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, $network, null, 1));
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, $network, null, 1));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, $longest, null, 1));
+        $this->assertSame(1, $this->manager->getRecentCount(self::RESEND, $longest));
+    }
+
+    /**
+     * @return array<string, array{string|null}>
+     */
+    public static function noSubjectProvider(): array
+    {
+        return [
+            'null' => [null],
+            'empty' => [''],
+            'whitespace' => [" \t "],
+        ];
+    }
+
+    #[DataProvider('noSubjectProvider')]
+    public function testRecordIfAllowedAppliesNoSubjectLimitToAMissingOrBlankSubject(?string $subject): void
+    {
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, $subject, 5, 60, 0));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, $subject, 5, 60, 1));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, $subject, 5, 60, 1));
+
+        $this->assertSame(
+            [null, null, null],
+            $this->db->queryFirstColumn('SELECT subject FROM throttle_events ORDER BY id')
+        );
+    }
+
+    public function testAnEventExactlyOneWindowOldIsNotCounted(): void
+    {
+        $counts = $this->atOneSecond(function (int $now): array {
+            $this->db->query('DELETE FROM throttle_events');
+            foreach ([3600, 3599] as $age) {
+                $this->db->insert('throttle_events', [
+                    'kind' => self::RESEND,
+                    'ip_address' => self::IP_A,
+                    'subject' => hash('sha256', self::SUBJECT_A),
+                    'occurred_at' => gmdate('Y-m-d H:i:s', $now - $age),
+                ]);
+            }
+
+            return [
+                $this->manager->getRecentCount(self::RESEND, self::IP_A),
+                $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A),
+                $this->manager->getRecentCountForKind(self::RESEND),
+            ];
+        });
+
+        $this->assertSame([1, 1, 1], $counts);
+    }
+
+    public function testCleanupKeepsAnEventExactlyAtTheCutoffAndRemovesOneASecondOlder(): void
+    {
+        $remaining = $this->atOneSecond(function (int $now): array {
+            $this->db->query('DELETE FROM throttle_events');
+            foreach ([7201, 7200] as $age) {
+                $this->db->insert('throttle_events', [
+                    'kind' => self::RESEND,
+                    'ip_address' => self::IP_A,
+                    'occurred_at' => gmdate('Y-m-d H:i:s', $now - $age),
+                ]);
+            }
+
+            return [
+                $this->manager->cleanupOldEvents(2),
+                $this->db->queryFirstColumn('SELECT occurred_at FROM throttle_events'),
+                gmdate('Y-m-d H:i:s', $now - 7200),
+            ];
+        });
+
+        $this->assertSame(1, $remaining[0]);
+        $this->assertSame([$remaining[2]], $remaining[1]);
+    }
+
+    public function testEventsAreStoredAndCountedInUtcWhateverTheDefaultTimezone(): void
+    {
+        $timezone = date_default_timezone_get();
+        date_default_timezone_set('Asia/Tokyo');
+
+        try {
+            $this->manager->recordEvent(self::RESEND, self::IP_A, self::SUBJECT_A);
+            $stored = (string) $this->db->queryFirstField('SELECT occurred_at FROM throttle_events');
+            $this->insertEvents(self::RESEND, self::IP_A, 1, 59 * 60, self::SUBJECT_A);
+            $this->insertEvents(self::RESEND, self::IP_A, 1, 61 * 60, self::SUBJECT_A);
+
+            $this->assertEqualsWithDelta(time(), strtotime($stored . ' UTC'), 5);
+            $this->assertSame(2, $this->manager->getRecentCount(self::RESEND, self::IP_A));
+            $this->assertSame(2, $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A));
+            $this->assertSame(2, $this->manager->getRecentCountForKind(self::RESEND));
+            $this->insertEvents(self::RESEND, self::IP_A, 1, 2 * 3600 + 60);
+            $this->assertSame(1, $this->manager->cleanupOldEvents(2));
+        } finally {
+            date_default_timezone_set($timezone);
+        }
+    }
+
+    /**
+     * @return array<string, array{int}>
+     */
+    public static function invalidCleanupAgeProvider(): array
+    {
+        return [
+            'zero' => [0],
+            'negative' => [-1],
+            'over a year' => [8761],
+            'overflowing' => [PHP_INT_MAX],
+        ];
+    }
+
+    #[DataProvider('invalidCleanupAgeProvider')]
+    public function testCleanupRejectsAnAgeOutsideOneHourToOneYearAndDeletesNothing(int $hours): void
+    {
+        $this->insertEvents(self::RESEND, self::IP_A, 2);
+        $this->insertEvents(self::RESEND, self::IP_A, 2, 400 * 86400);
+
+        try {
+            $this->manager->cleanupOldEvents($hours);
+            $this->fail('Expected an InvalidArgumentException.');
+        } catch (\InvalidArgumentException) {
+            $this->assertSame(4, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
+        }
+    }
+
+    public function testCleanupDeletesInBoundedBatchesAndReturnsTheTotal(): void
+    {
+        $this->db->query(
+            'INSERT INTO throttle_events (kind, ip_address, occurred_at)
+             WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20001)
+             SELECT %s, %s, %s FROM n',
+            self::RESEND,
+            self::IP_A,
+            gmdate('Y-m-d H:i:s', time() - 25 * 3600)
+        );
+        $this->insertEvents(self::RESEND, self::IP_A, 2);
+        $statements = $this->logStatements($this->db);
+
+        $this->assertSame(20001, $this->manager->cleanupOldEvents());
+
+        $this->assertCount(3, $statements);
+        $this->assertSame(2, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
+    }
+
+    /**
+     * Runs $read until it starts and ends within one clock second, so a row can sit exactly on a cutoff.
+     *
+     * @template T
+     * @param \Closure(int): T $read
+     * @return T
+     */
+    private function atOneSecond(\Closure $read): mixed
+    {
+        do {
+            $now = time();
+            $result = $read($now);
+        } while (time() !== $now);
+
+        return $result;
+    }
+
+    /**
+     * Records every statement sent to $db from now on, as [query, params].
+     *
+     * @return \ArrayObject<int, array{string, list<mixed>}>
+     */
+    private function logStatements(MeekroDB $db): \ArrayObject
+    {
+        /** @var \ArrayObject<int, array{string, list<mixed>}> $statements */
+        $statements = new \ArrayObject();
+        $db->addHook('pre_run', function (array $args) use ($statements): void {
+            $statements[] = [trim((string) $args['query']), array_values($args['params'])];
+        });
+
+        return $statements;
+    }
+
+    /**
+     * A manager on SQLite whose connection reports the mysql driver, with GET_LOCK() answering
+     * $lockResult: the locking path cannot otherwise run without a MySQL server. The third item
+     * collects every statement as the manager sent it, as [query, params].
+     *
+     * @return array{MeekroDB, ThrottleEventManager, \ArrayObject<int, array{string, list<mixed>}>}
+     */
+    private function createManagerOnPretendMysql(string $lockResult): array
+    {
+        $pdo = new class ('sqlite::memory:') extends \PDO {
+            public bool $reportMysql = false;
+
+            public function getAttribute(int $attribute): mixed
+            {
+                return $this->reportMysql && $attribute === \PDO::ATTR_DRIVER_NAME
+                    ? 'mysql'
+                    : parent::getAttribute($attribute);
+            }
+        };
+        $pdo->setAttribute(\PDO::ATTR_STRINGIFY_FETCHES, true);
+
+        $db = new MeekroDB('sqlite::memory:', '', '');
+        $db->internal_pdo = $pdo;
+        $db->db_type = 'sqlite';
+        // An idle connection is replaced on the next query, which would discard the stand-in.
+        $db->reconnect_after = 0;
+
+        $schemaManager = new SchemaManager($db);
+        $schemaManager->setQuiet(true);
+        $schemaManager->syncTable(ThrottleEvent::class);
+        $pdo->reportMysql = true;
+
+        /** @var \ArrayObject<int, array{string, list<mixed>}> $statements */
+        $statements = new \ArrayObject();
+        $db->addHook('pre_run', function (array $args) use ($lockResult, $statements): ?array {
+            $statements[] = [trim((string) $args['query']), array_values($args['params'])];
+            if (str_contains((string) $args['query'], 'GET_LOCK(')) {
+                return ["SELECT {$lockResult}", []];
+            }
+
+            return str_contains((string) $args['query'], 'RELEASE_LOCK(') ? ['SELECT 1', []] : null;
+        });
+
+        return [$db, new ThrottleEventManager($db, new EntityFactory($db)), $statements];
+    }
+
     /**
      * Inserts events directly, so their age can be chosen without sleeping.
      */
@@ -428,7 +903,7 @@ class ThrottleEventManagerTest extends TestCase
                 'kind' => $kind,
                 'ip_address' => $ipAddress,
                 'subject' => $subject === null ? null : hash('sha256', $subject),
-                'occurred_at' => date('Y-m-d H:i:s', time() - $secondsAgo),
+                'occurred_at' => gmdate('Y-m-d H:i:s', time() - $secondsAgo),
             ]);
         }
     }

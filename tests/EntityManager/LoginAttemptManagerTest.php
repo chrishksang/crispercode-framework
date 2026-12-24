@@ -329,7 +329,7 @@ class LoginAttemptManagerTest extends TestCase
 
     public function testLegacyRegistrationCountStillCountsEveryAttemptFromTheIp(): void
     {
-        // Unchanged for apps still calling it: successes and failures both count, as before.
+        // Deprecated but still called by apps: successes and failures both count.
         $this->insertAttempts(self::EMAIL_A, self::IP_A, 3, 5, true);
         $this->insertAttempts(self::EMAIL_B, self::IP_A, 2);
         $this->insertAttempts(self::EMAIL_B, self::IP_A, 4, 2 * 3600);

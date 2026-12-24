@@ -355,6 +355,45 @@ The first argument is a factory for the app's real stack, called afresh for each
 
 Not covered: the app's own Twig globals and the logged-in user (test those with the harness directly), and more than one worker thread.
 
+## Rate limits that are not logins
+
+`ThrottleEventManager` limits actions such as registering or asking for a verification email again. Login lockout stays in `LoginAttemptManager` and its own table, so neither can use up or trip the other. Each kind of action is counted three ways: per IP key, per subject (what the action is aimed at, usually the email address a message would go to) and in total.
+
+Call `recordIfAllowed()` before acting, and act only when it returns `true`:
+
+```php
+use CrisperCode\EntityManager\ThrottleEventManager;
+
+// The caller chooses what to count by. A client owns a whole IPv6 /64, so count by the network.
+$ipKey = '2001:db8:1:2::/64';
+
+$allowed = $throttleEvents->recordIfAllowed(
+    ThrottleEventManager::KIND_REGISTRATION,
+    $ipKey,
+    $email,
+    maxEvents: 5,            // from this IP key
+    minutes: 60,
+    maxEventsPerSubject: 3,  // for this address, from anywhere
+    maxEventsTotal: 30       // for the whole site
+);
+
+if (!$allowed) {
+    // Answer as the app answers any refused request; nothing was recorded.
+}
+```
+
+- The kind is one of the `KIND_*` constants or the app's own (`a-z`, `0-9`, `_`, `.`, `-`; up to 32 characters). The IP key is 1 to 45 printable ASCII characters without spaces. The window is 1 to 525600 minutes.
+- The limits are checked in the order IP key, subject, total, and a refused request is not recorded. A limit that was reached therefore clears one window after the oldest counted event, but someone who takes each place as it frees can still hold a subject or the total at its limit.
+- Subjects are trimmed and lower-cased, nothing more: `user+tag@` addresses and provider-specific equivalents count as different subjects. They are stored as an unkeyed SHA-256 digest, which anyone who can read the table can test guessed addresses against. Pass your own keyed digest as the subject to prevent that.
+- Atomicity: on MySQL and MariaDB the check and the insert run under a per-kind named lock (`GET_LOCK`), so simultaneous requests cannot overshoot a limit; a request that cannot get the lock within two seconds is refused. On SQLite and PostgreSQL no lock is taken, and requests arriving at the same moment in separate processes can overshoot. Inside a transaction the counts would miss other requests' events, so there `recordIfAllowed()` throws a `LogicException` on MySQL and MariaDB. `isAllowed()`, `isAllowedForSubject()`, `isAllowedForKind()` and `recordEvent()` are separate steps and never atomic together.
+- Nothing calls `ThrottleEventManager::cleanupOldEvents()` or `LoginAttemptManager::cleanupOldAttempts()`. Schedule both (cron or a queue job), with an age at least as long as the longest window the app checks, or the tables grow for ever.
+
+### Upgrading to 0.6.0
+
+Run `schema:sync` before deploying app code that calls `ThrottleEventManager`: every method of it reads or writes the new `throttle_events` table. The sync creates that table with its indexes and adds the index `idx_login_attempt_ip_time` to `login_attempts`. Logging in does not need the sync to have run.
+
+`LoginAttemptManager::isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated: they count login attempts, not registrations. Use `recordIfAllowed()` with `KIND_REGISTRATION`.
+
 ## Testing (contributors)
 
 ```bash
