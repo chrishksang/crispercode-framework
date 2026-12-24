@@ -93,7 +93,7 @@ class AuthService
      */
     public function attemptLogin(
         string $email,
-        string $password,
+        #[\SensitiveParameter] string $password,
         string $ipAddress,
         bool $rememberMe = false,
         ?string $userAgent = null
@@ -235,7 +235,7 @@ class AuthService
         bool $rememberMe,
         ?string $userAgent,
         ?string $ipAddress,
-        ?string $encryptionKey
+        #[\SensitiveParameter] ?string $encryptionKey
     ): ?array {
         $tokenData = null;
         if ($rememberMe) {
@@ -531,7 +531,7 @@ class AuthService
      * @param string $password The plain text password.
      * @return string The hashed password.
      */
-    public function hashPassword(string $password): string
+    public function hashPassword(#[\SensitiveParameter] string $password): string
     {
         return password_hash($password, PASSWORD_DEFAULT);
     }
@@ -543,7 +543,7 @@ class AuthService
      * @param string $hash The stored hash.
      * @return bool True if password matches.
      */
-    public function verifyPassword(string $password, string $hash): bool
+    public function verifyPassword(#[\SensitiveParameter] string $password, #[\SensitiveParameter] string $hash): bool
     {
         return password_verify($password, $hash);
     }
@@ -584,7 +584,7 @@ class AuthService
      * @param int $userId The user's ID.
      * @return string The derived binary key.
      */
-    private function deriveEncryptionKey(string $password, int $userId): string
+    private function deriveEncryptionKey(#[\SensitiveParameter] string $password, int $userId): string
     {
         return hash_pbkdf2('sha256', $password, (string) $userId, 100000, 32, true);
     }
@@ -594,7 +594,7 @@ class AuthService
      *
      * Best effort: the credentials were valid, so a failed save must not fail the login.
      */
-    private function upgradePasswordHash(User $user, string $password): void
+    private function upgradePasswordHash(User $user, #[\SensitiveParameter] string $password): void
     {
         $previousHash = $user->passwordHash;
 
@@ -613,7 +613,7 @@ class AuthService
     /**
      * An empty value with a past expiry removes the cookie.
      */
-    protected function sendRememberCookie(string $value, int $expires): void
+    protected function sendRememberCookie(#[\SensitiveParameter] string $value, int $expires): void
     {
         setcookie(
             RememberTokenManager::COOKIE_NAME,

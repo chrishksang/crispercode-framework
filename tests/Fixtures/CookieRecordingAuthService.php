@@ -18,7 +18,7 @@ final class CookieRecordingAuthService extends AuthService
     /** Thrown in place of sending, as a warnings-to-exceptions handler would once headers are sent. */
     public ?\Throwable $cookieFailure = null;
 
-    protected function sendRememberCookie(string $value, int $expires): void
+    protected function sendRememberCookie(#[\SensitiveParameter] string $value, int $expires): void
     {
         if ($this->cookieFailure instanceof \Throwable) {
             throw $this->cookieFailure;

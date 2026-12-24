@@ -260,6 +260,12 @@ ErrorMiddleware::class => \DI\autowire()
 
 A prefix is compared as written: `/api/` does not match `/apiary`.
 
+## Authentication
+
+`CrisperCode\Service\AuthService` handles logins, sessions, remember-me tokens and login rate limiting; `CrisperCode\Middleware\AuthMiddleware` protects routes with it, redirecting anyone who is not logged in to `/login`.
+
+Parameters that carry secrets are marked `#[\SensitiveParameter]`, which hides the value in that method's own stack frame. A function the value is passed on to may still show it, so keep `zend.exception_ignore_args` on in production. PHP does not inherit the attribute: repeat it when you override one of these methods or implement `EmailServiceInterface`.
+
 ## Running under a long-running worker
 
 Under FrankenPHP worker mode the container is built once and its singletons outlive the request. Three of them hold on to the request they first saw: `Slim\Csrf\Guard` binds its token storage to `$_SESSION` when it is constructed, `AuthService` memoises the logged-in user, and the Twig view keeps the globals it was given. Without a reset, every visitor a worker serves shares one set of CSRF tokens, and a page rendered before the app has set its globals again shows the previous request's.
