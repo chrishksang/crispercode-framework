@@ -124,17 +124,24 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
         $this->assertSame(self::FAILURE, $authService->attemptLogin('nobody@example.com', self::PASSWORD, self::IP));
     }
 
-    public function testRefusedLoginsCountTowardsTheLockout(): void
+    public function testARefusalWithTheRightPasswordIsNotRecordedAsAnAttempt(): void
     {
         $authService = $this->authService(true);
+        $authService->attemptLogin(self::EMAIL, 'wrong-password', self::IP);
+        $authService->attemptLogin(self::EMAIL, 'wrong-password', self::IP);
 
-        for ($i = 1; $i <= 5; $i++) {
-            $this->assertTrue($authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP)['emailNotVerified']);
+        for ($i = 1; $i <= 6; $i++) {
+            $result = $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP);
+            $this->assertTrue($result['emailNotVerified'] ?? false, "Attempt {$i} was not refused as unverified.");
         }
 
-        $blocked = $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP);
-        $this->assertGreaterThan(0, $blocked['lockoutSeconds'] ?? 0);
-        $this->assertArrayNotHasKey('emailNotVerified', $blocked);
+        $this->assertSame(
+            ['0', '0'],
+            array_map(strval(...), $this->db->queryFirstColumn('SELECT successful FROM login_attempts'))
+        );
+
+        $this->verifyUser();
+        $this->assertTrue($authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP)['success']);
     }
 
     public function testAVerifiedUserLogsInWithTheOptionOn(): void

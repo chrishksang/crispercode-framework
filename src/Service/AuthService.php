@@ -165,8 +165,8 @@ class AuthService
         }
 
         // Only here, with the password proven, may the answer differ from the one for a wrong password.
+        // Not recorded: counting it would lock the owner out for knowing their password.
         if ($this->requireVerifiedEmail && !$user->emailVerified) {
-            $this->loginAttemptManager->recordAttempt($email, $ipAddress, false);
             $this->logger->info('Login refused: email not verified', [
                 'user_id' => $user->id,
                 'ip' => $ipAddress,

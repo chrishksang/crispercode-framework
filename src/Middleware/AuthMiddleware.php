@@ -47,7 +47,7 @@ class AuthMiddleware
         $user = $this->authService->getUser();
 
         if ($user instanceof \CrisperCode\Entity\User && $this->authService->logoutIfEmailUnverified()) {
-            // The cookie this request carries was revoked with the login, so remember me is not tried.
+            // The session's token is revoked and the cookie cleared. A replayed cookie is refused on its own.
             $user = null;
         } elseif (!$user instanceof \CrisperCode\Entity\User) {
             $userAgent = $request->getHeaderLine('User-Agent');
