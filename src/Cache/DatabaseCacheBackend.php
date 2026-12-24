@@ -71,4 +71,52 @@ class DatabaseCacheBackend implements CacheBackendInterface
     {
         $this->db->query('DELETE FROM %l WHERE `name` LIKE %ss', $this->table, $name);
     }
+
+    /**
+     * Creates the cache table if it does not exist yet.
+     *
+     * The table is keyed on `name`, so it cannot be described as an entity
+     * (entities always get an auto-increment `id`) and SchemaManager cannot
+     * create it. The statement is idempotent and never alters an existing
+     * table.
+     *
+     * @param bool $dryRun When true, the statement is built but not executed.
+     * @return string The CREATE TABLE statement.
+     *
+     * @throws \RuntimeException If the database connection is not initialized.
+     */
+    public function createTable(bool $dryRun = false): string
+    {
+        $pdo = $this->db->get();
+        if ($pdo === null) {
+            throw new \RuntimeException('Database connection not initialized');
+        }
+        $driver = $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
+
+        // PostgreSQL quotes identifiers with double quotes; MySQL and SQLite accept backticks.
+        $q = $driver === 'pgsql' ? '"' : '`';
+        $table = $q . str_replace($q, $q . $q, $this->table) . $q;
+
+        [$valueType, $expiresType, $tableOptions] = match ($driver) {
+            'sqlite' => ['TEXT', 'INTEGER', ''],
+            // BIGINT, as a 32-bit INTEGER cannot hold expiry timestamps past 2038.
+            'pgsql' => ['TEXT', 'BIGINT', ''],
+            default => ['LONGTEXT', 'INT', ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'],
+        };
+
+        $sql = <<<SQL
+CREATE TABLE IF NOT EXISTS $table (
+    {$q}name{$q} VARCHAR(255) NOT NULL,
+    {$q}value{$q} $valueType NOT NULL,
+    {$q}expires{$q} $expiresType NOT NULL,
+    PRIMARY KEY ({$q}name{$q})
+)$tableOptions
+SQL;
+
+        if (!$dryRun) {
+            $this->db->query($sql);
+        }
+
+        return $sql;
+    }
 }
