@@ -217,6 +217,147 @@ class AuthServiceLoginFailureTest extends TestCase
         $this->assertSame(1, $this->tokenCount());
     }
 
+    public function testLoginClearsTheSessionWhenItThrowsAfterTheSessionIsMarkedLoggedIn(): void
+    {
+        $authService = $this->authService();
+        $authService->cookieFailure = new RuntimeException('headers already sent');
+
+        try {
+            $authService->login($this->user, true, 'Mozilla/5.0', self::IP);
+            $this->fail('The login was expected to throw.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('headers already sent', $e->getMessage());
+        }
+
+        $this->assertNoAuthenticatedSession($authService);
+        $this->assertSame(0, $this->tokenCount());
+    }
+
+    public function testAFailedLoginClearsAnEarlierLoginInTheSameSession(): void
+    {
+        $other = TestDataFactory::createUser($this->db, [
+            'email' => 'other@example.com',
+            'password_hash' => password_hash('other-password', PASSWORD_DEFAULT),
+        ]);
+        $authService = $this->authService();
+        $authService->login($other);
+        $this->assertTrue($authService->isLoggedIn());
+        $this->db->query('DROP TABLE remember_tokens');
+
+        try {
+            $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP, true, 'Mozilla/5.0');
+            $this->fail('The login was expected to throw.');
+        } catch (\Throwable) {
+            // Expected: the insert has no table to go to.
+        }
+
+        $this->assertNoAuthenticatedSession($authService);
+    }
+
+    public function testAFailedLoginRevokesAnEarlierLoginsTokenAsWellAsItsOwn(): void
+    {
+        $other = TestDataFactory::createUser($this->db, [
+            'email' => 'other@example.com',
+            'password_hash' => password_hash('other-password', PASSWORD_DEFAULT),
+        ]);
+        $authService = $this->authService($this->loggerFailingOn('Login successful'));
+        $authService->login($other, true, 'Mozilla/5.0', self::IP);
+        $this->assertSame(1, $this->tokenCount());
+
+        try {
+            $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP, true, 'Mozilla/5.0');
+            $this->fail('The login was expected to throw.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('log failed', $e->getMessage());
+        }
+
+        $this->assertNoAuthenticatedSession($authService);
+        $this->assertSame(0, $this->tokenCount(), 'The earlier cookie would log the browser straight back in.');
+    }
+
+    public function testAnErrorThrownDuringLoginIsCleanedUpLikeAnException(): void
+    {
+        $authService = $this->authService($this->loggerFailingOn('Login successful', new \TypeError('not an exception')));
+
+        try {
+            $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP, true, 'Mozilla/5.0');
+            $this->fail('The login was expected to throw.');
+        } catch (\TypeError $e) {
+            $this->assertSame('not an exception', $e->getMessage());
+        }
+
+        $this->assertNoAuthenticatedSession($authService);
+        $this->assertSame([], $authService->cookies);
+        $this->assertSame(0, $this->tokenCount());
+    }
+
+    public function testAFailingCleanupDoesNotReplaceTheLoginsOwnException(): void
+    {
+        // With the table gone by the time the login fails, revoking its token fails as well.
+        $logger = $this->loggerFailingOn(
+            'Login successful',
+            new RuntimeException('log failed'),
+            fn () => $this->db->query('DROP TABLE remember_tokens')
+        );
+        $authService = $this->authService($logger);
+
+        try {
+            $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP, true, 'Mozilla/5.0');
+            $this->fail('The login was expected to throw.');
+        } catch (\Throwable $e) {
+            $this->assertSame('log failed', $e->getMessage());
+        }
+
+        $this->assertNoAuthenticatedSession($authService);
+        $this->assertSame([], $authService->cookies);
+    }
+
+    public function testRememberMeLoginForAUserThatNoLongerExistsRevokesTheTokenAndClearsTheCookie(): void
+    {
+        $manager = new RememberTokenManager($this->db, $this->entityFactory);
+        $issued = $manager->createToken($this->user->id, 'Mozilla/5.0', self::IP);
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = RememberTokenManager::formatCookieValue(
+            $issued['series'],
+            $issued['token']
+        );
+        $this->db->query('DELETE FROM users WHERE id = %i', $this->user->id);
+        $authService = $this->authService();
+
+        $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+
+        $this->assertNoAuthenticatedSession($authService);
+        $this->assertSame(0, $this->tokenCount());
+        $last = $authService->cookies[array_key_last($authService->cookies)];
+        $this->assertSame('', $last['value']);
+        $this->assertLessThan(time(), $last['expires']);
+    }
+
+    public function testRememberMeLoginLeavesNoAuthenticatedSessionWhenItThrowsAfterTheSessionIsSet(): void
+    {
+        $manager = new RememberTokenManager($this->db, $this->entityFactory);
+        $issued = $manager->createToken($this->user->id, 'Mozilla/5.0', self::IP, str_repeat('k', 32));
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = RememberTokenManager::formatCookieValue(
+            $issued['series'],
+            $issued['token']
+        );
+        $authService = $this->authService($this->loggerFailingOn('Remember me login successful'));
+
+        try {
+            $authService->attemptRememberMeLogin('Mozilla/5.0', self::IP);
+            $this->fail('The remember-me login was expected to throw.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('log failed', $e->getMessage());
+        }
+
+        $this->assertNoAuthenticatedSession($authService);
+
+        // The cookie already sent stays good: the token was valid and the device keeps its login.
+        $this->assertCount(1, $authService->cookies);
+        $parsed = RememberTokenManager::parseCookieValue($authService->cookies[0]['value']);
+        $this->assertNotNull($parsed);
+        $this->assertNotNull($manager->validateAndRotateToken($parsed['series'], $parsed['token']));
+    }
+
     private function authService(?LoggerInterface $logger = null): CookieRecordingAuthService
     {
         return new CookieRecordingAuthService(
@@ -227,11 +368,22 @@ class AuthServiceLoginFailureTest extends TestCase
         );
     }
 
-    private function loggerFailingOn(string $failingMessage): LoggerInterface
-    {
-        return new class ($failingMessage) extends AbstractLogger {
-            public function __construct(private readonly string $failingMessage)
-            {
+    /**
+     * @param (\Closure(): mixed)|null $beforeFailing Run just before the failure is thrown.
+     */
+    private function loggerFailingOn(
+        string $failingMessage,
+        ?\Throwable $failure = null,
+        ?\Closure $beforeFailing = null
+    ): LoggerInterface {
+        $failure ??= new RuntimeException('log failed');
+
+        return new class ($failingMessage, $failure, $beforeFailing) extends AbstractLogger {
+            public function __construct(
+                private readonly string $failingMessage,
+                private readonly \Throwable $failure,
+                private readonly ?\Closure $beforeFailing
+            ) {
             }
 
             /**
@@ -240,7 +392,11 @@ class AuthServiceLoginFailureTest extends TestCase
             public function log($level, string|\Stringable $message, array $context = []): void
             {
                 if ((string) $message === $this->failingMessage) {
-                    throw new RuntimeException('log failed');
+                    if ($this->beforeFailing instanceof \Closure) {
+                        ($this->beforeFailing)();
+                    }
+
+                    throw $this->failure;
                 }
             }
         };

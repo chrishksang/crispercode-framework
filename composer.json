@@ -5,6 +5,7 @@
     "license": "MIT",
     "require": {
         "php": "^8.4",
+        "ext-mbstring": "*",
         "slim/slim": "^4.15.2",
         "slim/twig-view": "^3.4",
         "slim/csrf": "^1.5",

@@ -152,6 +152,7 @@ class AuthService
         }
 
         $encryptionKey = $this->deriveEncryptionKey($password, $user->id);
+        $earlierSeries = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
 
         try {
             $tokenData = $this->startSession($user, $rememberMe, $userAgent, $ipAddress, $encryptionKey);
@@ -171,7 +172,7 @@ class AuthService
                 );
             }
         } catch (\Throwable $e) {
-            $this->abandonLogin();
+            $this->abandonLogin($earlierSeries);
 
             throw $e;
         }
@@ -198,6 +199,8 @@ class AuthService
         ?string $userAgent = null,
         ?string $ipAddress = null
     ): void {
+        $earlierSeries = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
+
         try {
             $tokenData = $this->startSession(
                 $user,
@@ -214,17 +217,16 @@ class AuthService
                 );
             }
         } catch (\Throwable $e) {
-            $this->abandonLogin();
+            $this->abandonLogin($earlierSeries);
 
             throw $e;
         }
     }
 
     /**
-     * Stores the remember me token, if one is wanted, and then marks the session as logged in.
-     *
-     * The token comes first because storing it is the step that can fail. The caller sends the
-     * cookie as its last step, and must call abandonLogin() if this or anything after it throws.
+     * The token is stored before the session is touched because storing it is the step that can
+     * fail. The caller sends the cookie as its last step, and must call abandonLogin() if this or
+     * anything after it throws.
      *
      * @return array{series: string, token: string, expires: int}|null The token to send, if one was created.
      */
@@ -256,16 +258,29 @@ class AuthService
     }
 
     /**
-     * Takes a login that threw part-way back out of the session.
-     *
-     * Removes any login the session held, including an earlier one: the caller asked for a
-     * different login and did not get it. The session's token is revoked with it: a new one's
-     * cookie was never sent, and an earlier one's would log the browser straight back in.
+     * Fails closed: an earlier login in the session goes too. Both tokens are revoked, the new one
+     * because its cookie was never sent, the earlier one because its cookie would log back in.
      */
-    private function abandonLogin(): void
+    private function abandonLogin(?string $earlierSeries): void
     {
-        $series = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
+        $seriesToRevoke = array_unique(array_filter(
+            [$earlierSeries, $_SESSION[self::SESSION_SERIES_KEY] ?? null],
+            is_string(...)
+        ));
 
+        $this->clearLogin();
+
+        foreach ($seriesToRevoke as $series) {
+            try {
+                $this->rememberTokenManager->revokeToken($series);
+            } catch (\Throwable) {
+                // The login's own exception is the one to report.
+            }
+        }
+    }
+
+    private function clearLogin(): void
+    {
         unset(
             $_SESSION[self::SESSION_USER_ID_KEY],
             $_SESSION[self::SESSION_CREATED_AT_KEY],
@@ -274,14 +289,6 @@ class AuthService
         );
         $this->currentUser = null;
         $this->userLoaded = true;
-
-        if (is_string($series)) {
-            try {
-                $this->rememberTokenManager->revokeToken($series);
-            } catch (\Throwable) {
-                // The login's own exception is the one to report.
-            }
-        }
     }
 
     /**
@@ -369,27 +376,34 @@ class AuthService
             return false;
         }
 
-        // Set up session
-        $_SESSION[self::SESSION_USER_ID_KEY] = $user->id;
-        $_SESSION[self::SESSION_CREATED_AT_KEY] = time();
-        $_SESSION[self::SESSION_SERIES_KEY] = $parsed['series'];
+        try {
+            // Set up session
+            $_SESSION[self::SESSION_USER_ID_KEY] = $user->id;
+            $_SESSION[self::SESSION_CREATED_AT_KEY] = time();
+            $_SESSION[self::SESSION_SERIES_KEY] = $parsed['series'];
 
-        // Restore encryption key if available; never keep a key left behind by an earlier login
-        if ($result['encryptionKey'] !== null) {
-            $_SESSION[self::SESSION_ENCRYPTION_KEY] = $result['encryptionKey'];
-        } else {
-            unset($_SESSION[self::SESSION_ENCRYPTION_KEY]);
+            // Restore encryption key if available; never keep a key left behind by an earlier login
+            if ($result['encryptionKey'] !== null) {
+                $_SESSION[self::SESSION_ENCRYPTION_KEY] = $result['encryptionKey'];
+            } else {
+                unset($_SESSION[self::SESSION_ENCRYPTION_KEY]);
+            }
+
+            $this->currentUser = $user;
+            $this->userLoaded = true;
+
+            session_regenerate_id(true);
+
+            $this->logger->info('Remember me login successful', [
+                'user_id' => $user->id,
+                'ip' => $ipAddress,
+            ]);
+        } catch (\Throwable $e) {
+            // The token stays: it was valid and its rotated cookie has already been sent.
+            $this->clearLogin();
+
+            throw $e;
         }
-
-        $this->currentUser = $user;
-        $this->userLoaded = true;
-
-        session_regenerate_id(true);
-
-        $this->logger->info('Remember me login successful', [
-            'user_id' => $user->id,
-            'ip' => $ipAddress,
-        ]);
 
         return true;
     }
@@ -597,10 +611,7 @@ class AuthService
     }
 
     /**
-     * Sends the remember me cookie; an empty value with a past expiry removes it.
-     *
-     * @param string $value The cookie value.
-     * @param int $expires Expiry as a Unix timestamp.
+     * An empty value with a past expiry removes the cookie.
      */
     protected function sendRememberCookie(string $value, int $expires): void
     {
