@@ -151,18 +151,30 @@ class AuthService
             $this->upgradePasswordHash($user, $password);
         }
 
-        // Derive and store encryption key from password
         $encryptionKey = $this->deriveEncryptionKey($password, $user->id);
-        $_SESSION[self::SESSION_ENCRYPTION_KEY] = $encryptionKey;
 
-        $this->login($user, $rememberMe, $userAgent, $ipAddress);
+        try {
+            $tokenData = $this->startSession($user, $rememberMe, $userAgent, $ipAddress, $encryptionKey);
 
-        $this->logger->info('Login successful', [
-            'user_id' => $user->id,
-            'email' => $email,
-            'ip' => $ipAddress,
-            'remember_me' => $rememberMe,
-        ]);
+            $this->logger->info('Login successful', [
+                'user_id' => $user->id,
+                'email' => $email,
+                'ip' => $ipAddress,
+                'remember_me' => $rememberMe,
+            ]);
+
+            // Last, so that nothing after it can fail and leave the browser a cookie for an abandoned login.
+            if ($tokenData !== null) {
+                $this->sendRememberCookie(
+                    RememberTokenManager::formatCookieValue($tokenData['series'], $tokenData['token']),
+                    $tokenData['expires']
+                );
+            }
+        } catch (\Throwable $e) {
+            $this->abandonLogin();
+
+            throw $e;
+        }
 
         return [
             'success' => true,
@@ -172,6 +184,8 @@ class AuthService
 
     /**
      * Logs in a user by storing their ID in the session.
+     *
+     * If this throws, the session is left with no login in it.
      *
      * @param User $user The user to log in.
      * @param bool $rememberMe Whether to create a remember me token.
@@ -184,44 +198,89 @@ class AuthService
         ?string $userAgent = null,
         ?string $ipAddress = null
     ): void {
+        try {
+            $tokenData = $this->startSession(
+                $user,
+                $rememberMe,
+                $userAgent,
+                $ipAddress,
+                $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null
+            );
+
+            if ($tokenData !== null) {
+                $this->sendRememberCookie(
+                    RememberTokenManager::formatCookieValue($tokenData['series'], $tokenData['token']),
+                    $tokenData['expires']
+                );
+            }
+        } catch (\Throwable $e) {
+            $this->abandonLogin();
+
+            throw $e;
+        }
+    }
+
+    /**
+     * Stores the remember me token, if one is wanted, and then marks the session as logged in.
+     *
+     * The token comes first because storing it is the step that can fail. The caller sends the
+     * cookie as its last step, and must call abandonLogin() if this or anything after it throws.
+     *
+     * @return array{series: string, token: string, expires: int}|null The token to send, if one was created.
+     */
+    private function startSession(
+        User $user,
+        bool $rememberMe,
+        ?string $userAgent,
+        ?string $ipAddress,
+        ?string $encryptionKey
+    ): ?array {
+        $tokenData = null;
+        if ($rememberMe) {
+            $tokenData = $this->rememberTokenManager->createToken($user->id, $userAgent, $ipAddress, $encryptionKey);
+            $_SESSION[self::SESSION_SERIES_KEY] = $tokenData['series'];
+        }
+
         $_SESSION[self::SESSION_USER_ID_KEY] = $user->id;
         $_SESSION[self::SESSION_CREATED_AT_KEY] = time();
+        if ($encryptionKey !== null) {
+            $_SESSION[self::SESSION_ENCRYPTION_KEY] = $encryptionKey;
+        }
         $this->currentUser = $user;
         $this->userLoaded = true;
 
         // Regenerate session ID to prevent session fixation attacks
         session_regenerate_id(true);
 
-        // Create remember me token if requested
-        if ($rememberMe) {
-            $encryptionKey = $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null;
+        return $tokenData;
+    }
 
-            $tokenData = $this->rememberTokenManager->createToken(
-                $user->id,
-                $userAgent,
-                $ipAddress,
-                $encryptionKey
-            );
+    /**
+     * Takes a login that threw part-way back out of the session.
+     *
+     * Removes any login the session held, including an earlier one: the caller asked for a
+     * different login and did not get it. The session's token is revoked with it: a new one's
+     * cookie was never sent, and an earlier one's would log the browser straight back in.
+     */
+    private function abandonLogin(): void
+    {
+        $series = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
 
-            $_SESSION[self::SESSION_SERIES_KEY] = $tokenData['series'];
+        unset(
+            $_SESSION[self::SESSION_USER_ID_KEY],
+            $_SESSION[self::SESSION_CREATED_AT_KEY],
+            $_SESSION[self::SESSION_SERIES_KEY],
+            $_SESSION[self::SESSION_ENCRYPTION_KEY]
+        );
+        $this->currentUser = null;
+        $this->userLoaded = true;
 
-            // Set the cookie
-            $cookieValue = RememberTokenManager::formatCookieValue(
-                $tokenData['series'],
-                $tokenData['token']
-            );
-
-            setcookie(
-                RememberTokenManager::COOKIE_NAME,
-                $cookieValue,
-                [
-                    'expires' => $tokenData['expires'],
-                    'path' => '/',
-                    'secure' => true,
-                    'httponly' => true,
-                    'samesite' => 'Lax',
-                ]
-            );
+        if (is_string($series)) {
+            try {
+                $this->rememberTokenManager->revokeToken($series);
+            } catch (\Throwable) {
+                // The login's own exception is the one to report.
+            }
         }
     }
 
@@ -255,17 +314,7 @@ class AuthService
         $this->userLoaded = true;
 
         // Clear remember me cookie
-        setcookie(
-            RememberTokenManager::COOKIE_NAME,
-            '',
-            [
-                'expires' => time() - 3600,
-                'path' => '/',
-                'secure' => true,
-                'httponly' => true,
-                'samesite' => 'Lax',
-            ]
-        );
+        $this->sendRememberCookie('', time() - 3600);
 
         // Regenerate session ID
         session_regenerate_id(true);
@@ -299,23 +348,24 @@ class AuthService
 
         if ($result === null) {
             // Invalid token - clear the cookie
-            setcookie(
-                RememberTokenManager::COOKIE_NAME,
-                '',
-                [
-                    'expires' => time() - 3600,
-                    'path' => '/',
-                    'secure' => true,
-                    'httponly' => true,
-                    'samesite' => 'Lax',
-                ]
-            );
+            $this->sendRememberCookie('', time() - 3600);
             return false;
         }
+
+        // Sent before anything else can throw: the stored token has already changed, and a browser
+        // left holding the old one would look like a thief on its next visit.
+        $this->sendRememberCookie(
+            RememberTokenManager::formatCookieValue($parsed['series'], $result['newToken']),
+            time() + (30 * 86400)
+        );
 
         // Load the user
         $user = $this->entityFactory->findById(User::class, $result['userId']);
         if (!$user instanceof \CrisperCode\Entity\EntityInterface) {
+            // Nobody to log in: without this the token would be rotated again on every request.
+            $this->rememberTokenManager->revokeToken($parsed['series']);
+            $this->sendRememberCookie('', time() - 3600);
+
             return false;
         }
 
@@ -333,24 +383,6 @@ class AuthService
 
         $this->currentUser = $user;
         $this->userLoaded = true;
-
-        // Update cookie with rotated token
-        $cookieValue = RememberTokenManager::formatCookieValue(
-            $parsed['series'],
-            $result['newToken']
-        );
-
-        setcookie(
-            RememberTokenManager::COOKIE_NAME,
-            $cookieValue,
-            [
-                'expires' => time() + (30 * 86400),
-                'path' => '/',
-                'secure' => true,
-                'httponly' => true,
-                'samesite' => 'Lax',
-            ]
-        );
 
         session_regenerate_id(true);
 
@@ -562,6 +594,27 @@ class AuthService
                 'error' => $e->getMessage(),
             ]);
         }
+    }
+
+    /**
+     * Sends the remember me cookie; an empty value with a past expiry removes it.
+     *
+     * @param string $value The cookie value.
+     * @param int $expires Expiry as a Unix timestamp.
+     */
+    protected function sendRememberCookie(string $value, int $expires): void
+    {
+        setcookie(
+            RememberTokenManager::COOKIE_NAME,
+            $value,
+            [
+                'expires' => $expires,
+                'path' => '/',
+                'secure' => true,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]
+        );
     }
 
     /**
