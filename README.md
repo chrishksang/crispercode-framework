@@ -238,9 +238,9 @@ The page and form controller bases need no wiring: they clear their memoised ent
 
 ### Database connections
 
-A worker thread keeps one MeekroDB, and so one connection, for every request it serves. Once the server has closed that connection (a restart, a `KILL`, `wait_timeout`) every query on it fails with "2006 MySQL server has gone away", and MeekroDB itself only replaces a connection after four idle hours. `CrisperCode\Database\DatabaseReconnector` drops the connection between requests instead, so that the next query opens a new one. It does so when a query failed because the connection was gone (MySQL/MariaDB errors 2006, 2013, 1053 and 1927), and when the connection has gone five seconds without a query, since nothing short of a query can tell whether an idle connection is still alive. An in-memory SQLite database is never dropped for being idle, because it lives and dies with its connection.
+A worker thread keeps one MeekroDB connection for every request it serves. Once the server has closed it (a restart, a `KILL`, `wait_timeout`) every query fails with "2006 MySQL server has gone away". `CrisperCode\Database\DatabaseReconnector` drops the connection between requests when a query found it lost, or when it has gone five seconds without a successful query. The next query opens a new one. A lost connection is recognised by MySQL/MariaDB error number (2006, 2013, 2055, 4031, 1053, 1927); on other drivers only the idle rule applies.
 
-Construct it once per worker, as a container singleton, so that it registers its MeekroDB hooks once and sees every query on that connection. PHP-DI autowires it from the app's `MeekroDB` and `Psr\Log\LoggerInterface` definitions. Then call `beforeRequest()` in the worker loop before the app handles each request:
+Register it as a container singleton (PHP-DI autowires it from `MeekroDB` and `Psr\Log\LoggerInterface`) and call `beforeRequest()` first thing in the worker loop's handler, before `session_start()` and anything else that may query:
 
 ```php
 use CrisperCode\Database\DatabaseReconnector;
@@ -261,11 +261,9 @@ while (frankenphp_handle_request($handler)) {
 }
 ```
 
-Call it only there, at the boundary between two requests: whatever transaction the connection had open ends with it. Within a request nothing changes. A failed query is not retried, its exception is thrown, and the rest of the request stays on the dead connection, so a transaction that lost its connection cannot carry on with half of it committed on a new one.
+Call it only there: a transaction open on the connection ends with it. Within a request nothing is retried and the request stays on the dead connection, so the request in flight when the connection is lost still fails, as does one that arrives within five seconds of the thread's last successful query on a connection closed in between. Each happens once per thread. A lost connection is logged as a warning with the driver's code and message, an idle drop at debug level.
 
-What still fails is the request in flight when the connection is lost. When the server closes the connection between two requests, the next request on that thread fails too if it arrives less than five seconds after the thread's last query. Either happens once per worker thread, and the request after it gets a new connection. A lost connection is logged as a warning with the driver's code and message; an idle one is logged at debug level.
-
-A liveness probe may recover within its own request: when its query fails it calls `dropLostConnection()` and, if that returns `true`, runs the query once more. That is safe for a single read outside any transaction, and for nothing else.
+A liveness probe may retry within its own request: when its query fails, call `dropLostConnection()` and, if it returns `true`, run the query once more. This is safe only for a single read outside a transaction.
 
 ### Twig globals
 

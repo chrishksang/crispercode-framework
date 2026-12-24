@@ -11,66 +11,36 @@ use PDO;
 use Psr\Log\LoggerInterface;
 
 /**
- * Gives a long-lived process a new database connection when the one it holds cannot be trusted.
+ * Drops a worker's database connection between requests when a query found it lost or it has
+ * gone MAX_IDLE_SECONDS without a successful query. MeekroDB connects again on the next query.
  *
- * Under FrankenPHP's worker mode each thread keeps one MeekroDB for every request it serves.
- * MeekroDB connects on the first query and keeps that PDO: once the server has closed it (a
- * restart, a KILL, wait_timeout) every query fails with "2006 MySQL server has gone away", and
- * MeekroDB itself only drops a connection after four idle hours (reconnect_after).
+ * Call beforeRequest() only between requests. Within a request a failed query is not retried
+ * and the connection is kept, so a transaction never continues on a new connection.
  *
- * The connection is only ever dropped between requests - beforeRequest(), which the app calls in
- * its worker loop before it handles each request - and MeekroDB connects again on the next query:
- *
- * - when a query on it failed because the connection is gone;
- * - when it has been idle for MAX_IDLE_SECONDS, dead or not, since nothing short of a query
- *   can tell.
- *
- * Within a request nothing changes: a failed query is not retried, its exception is thrown, and
- * the rest of the request stays on the dead connection. A transaction that lost its connection
- * therefore cannot carry on, half of it committed on a new one.
- *
- * What still fails, once per thread: the request in flight when the connection is lost, and the
- * first request of a thread that ran a query less than MAX_IDLE_SECONDS before it.
- *
- * A liveness probe is the one caller that may ask again within a request: when its query fails
- * it calls dropLostConnection() and, if that returns true, runs the query once more. That is safe
- * for a single read outside any transaction, and for nothing else. It replaces the connection of
- * the thread serving the probe, and of no other.
+ * MeekroDB's own reconnect_after cannot stand in: lowered, it reconnects in the middle of a
+ * request.
  */
 final class DatabaseReconnector
 {
     /**
-     * MySQL/MariaDB error numbers that mean the connection is unusable:
-     * 2006 server has gone away and 2013 lost connection during query (client side),
-     * 1053 server shutdown in progress and 1927 connection was killed (server side).
-     *
-     * A connection that could not be opened (2002, 1045...) is not here: MeekroDB kept none.
+     * MySQL/MariaDB only: 2006 server has gone away, 2013 lost connection during query,
+     * 2055 lost connection at a named stage, 4031 disconnected for inactivity,
+     * 1053 server shutdown in progress, 1927 connection was killed.
      */
-    private const array CONNECTION_LOST_CODES = [2006, 2013, 1053, 1927];
+    private const array CONNECTION_LOST_CODES = [2006, 2013, 2055, 4031, 1053, 1927];
 
-    /**
-     * Seconds without a query after which the connection is replaced unasked: a thread then
-     * meets a dead connection only if it ran a query this recently. Short, because a reconnect
-     * costs under a millisecond.
-     */
+    /** Seconds without a successful query after which the connection is replaced. */
     private const int MAX_IDLE_SECONDS = 5;
 
-    /**
-     * What the driver said of the lost connection. The exception itself is not kept: it holds
-     * the failed query's parameters, and would outlive the request they belong to.
-     */
-    private ?int $lostCode = null;
+    private bool $lost = false;
 
-    private string $lostMessage = '';
-
-    private ?float $lastQueryAt = null;
+    private ?float $lastSuccessAt = null;
 
     /** @var Closure(): float */
     private readonly Closure $clock;
 
     /**
-     * @param (Closure(): float)|null $clock Seconds on a clock that only runs forward; the
-     *                                       system's monotonic clock when null.
+     * @param (Closure(): float)|null $clock Monotonic seconds; hrtime() when null.
      */
     public function __construct(
         private readonly MeekroDB $db,
@@ -79,32 +49,34 @@ final class DatabaseReconnector
     ) {
         $this->clock = $clock ?? static fn (): float => hrtime(true) / 1e9;
 
-        // MeekroDB throws the exception unless a run_failed hook returns false.
+        // Returns nothing, so MeekroDB still throws the exception.
         $this->db->addHook('run_failed', function (array $args): void {
             $exception = $args['exception'] ?? null;
-            if ($exception instanceof MeekroDBException && self::isConnectionLost($exception)) {
-                $this->lostCode = $exception->getCode();
-                $this->lostMessage = $exception->getMessage();
+            if (
+                $this->lost
+                || !$exception instanceof MeekroDBException
+                || !in_array($exception->getCode(), self::CONNECTION_LOST_CODES, true)
+            ) {
+                return;
             }
+
+            // Only a flag is kept: the exception holds the failed query's parameters.
+            $this->lost = true;
+            $this->logger->warning('Database connection was lost; it is replaced before the next request', [
+                'code' => $exception->getCode(),
+                'message' => $exception->getMessage(),
+            ]);
         });
 
-        // Not MeekroDB's last_query_at: that is the wall clock, read before the query runs.
-        $this->db->addHook('post_run', function (): void {
-            $this->lastQueryAt = ($this->clock)();
+        // Successes only: a connection that fails every query must still go idle. Not MeekroDB's
+        // last_query_at, which is the wall clock, read before the query runs.
+        $this->db->addHook('run_success', function (): void {
+            $this->lastSuccessAt = ($this->clock)();
         });
     }
 
     /**
-     * Whether a query failed because its connection is gone, not because of the query.
-     */
-    private static function isConnectionLost(MeekroDBException $exception): bool
-    {
-        return in_array($exception->getCode(), self::CONNECTION_LOST_CODES, true);
-    }
-
-    /**
-     * Drops a connection that is lost or has been idle too long. For the boundary between two
-     * requests only: whatever transaction the connection had open ends with it.
+     * Call only between requests: a transaction open on the connection ends with it.
      */
     public function beforeRequest(): void
     {
@@ -114,22 +86,17 @@ final class DatabaseReconnector
     }
 
     /**
-     * Drops the connection if a query has found it gone, so that the next query opens a new one.
-     *
-     * Call it only where no unit of work is open.
+     * Drops the connection if a query found it lost. Within a request, call it only to retry a
+     * single read outside any transaction, as a liveness probe does.
      *
      * @return bool Whether a connection was dropped.
      */
     public function dropLostConnection(): bool
     {
-        if ($this->lostCode === null) {
+        if (!$this->lost) {
             return false;
         }
 
-        $this->logger->warning('Database connection was lost; the next query opens a new one', [
-            'code' => $this->lostCode,
-            'message' => $this->lostMessage,
-        ]);
         $this->drop();
 
         return true;
@@ -137,11 +104,11 @@ final class DatabaseReconnector
 
     private function dropIdleConnection(): void
     {
-        if ($this->lastQueryAt === null || !$this->db->internal_pdo instanceof PDO) {
+        if ($this->lastSuccessAt === null || !$this->db->internal_pdo instanceof PDO) {
             return;
         }
 
-        $idleSeconds = ($this->clock)() - $this->lastQueryAt;
+        $idleSeconds = ($this->clock)() - $this->lastSuccessAt;
         if ($idleSeconds < self::MAX_IDLE_SECONDS) {
             return;
         }
@@ -151,7 +118,6 @@ final class DatabaseReconnector
             return;
         }
 
-        // Routine on a quiet thread, so below the level production logs at.
         $this->logger->debug('Database connection was idle; the next query opens a new one', [
             'idle_seconds' => $idleSeconds,
         ]);
@@ -160,11 +126,9 @@ final class DatabaseReconnector
 
     private function drop(): void
     {
-        $this->lostCode = null;
-        $this->lostMessage = '';
+        $this->lost = false;
         $this->db->disconnect();
-        // The depth is MeekroDB's own count; a new connection has no transaction open. MeekroDB's
-        // disconnect() resets it too in 3.2.1, but not in 3.1.6, which ^3.1 also allows.
+        // MeekroDB before 3.2.1 keeps its transaction depth across disconnect().
         $this->db->nested_transactions_count = 0;
     }
 }
