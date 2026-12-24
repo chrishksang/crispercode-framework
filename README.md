@@ -255,6 +255,35 @@ Let PHP-DI autowire it, from the app's `AuthService`, `Guard` and `Slim\Views\Tw
 
 The page and form controller bases need no wiring: they clear their memoised entity at the start of each `page()`/`form()` call.
 
+### Database connections
+
+A worker thread keeps one MeekroDB connection for every request it serves. Once the server has closed it (a restart, a `KILL`, `wait_timeout`) every query fails with "2006 MySQL server has gone away". `CrisperCode\Database\DatabaseReconnector` drops the connection between requests when a query found it lost, or when it has gone five seconds without a successful query. The next query opens a new one. A lost connection is recognised by MySQL/MariaDB error number (2006, 2013, 2055, 4031, 1053, 1927); on other drivers only the idle rule applies.
+
+Register it as a container singleton (PHP-DI autowires it from `MeekroDB` and `Psr\Log\LoggerInterface`) and call `beforeRequest()` first thing in the worker loop's handler, before `session_start()` and anything else that may query:
+
+```php
+use CrisperCode\Database\DatabaseReconnector;
+
+$handler = static function () use ($app, $container): void {
+    $container->get(DatabaseReconnector::class)->beforeRequest();
+    session_start();
+
+    try {
+        $app->run();
+    } finally {
+        session_write_close();
+    }
+};
+
+while (frankenphp_handle_request($handler)) {
+    gc_collect_cycles();
+}
+```
+
+Call it only there: a transaction open on the connection ends with it. Within a request nothing is retried and the request stays on the dead connection, so the request in flight when the connection is lost still fails, as does one that arrives within five seconds of the thread's last successful query on a connection closed in between. Each happens once per thread. A lost connection is logged as a warning with the driver's code and message, an idle drop at debug level.
+
+A liveness probe may retry within its own request: when its query fails, call `dropLostConnection()` and, if it returns `true`, run the query once more. This is safe only for a single read outside a transaction.
+
 ### Twig globals
 
 Once Twig has rendered anything it only lets an existing global be updated; adding one throws a `LogicException`. Under a worker the first render can be an error page, before the code that sets a global has run. So at the start of every request the middleware sets `csrf` (field names from the guard, no token) and each global the app declares to its default, which on the first request also registers them. `CsrfMiddleware` and the app's own code then update them with `addGlobal()` as before, with no `try`/`catch` for `LogicException`.
