@@ -88,6 +88,35 @@ If you prefer, you can configure database settings via environment variables:
 
 Legacy `MYSQL_*` variables are also supported.
 
+`FrameworkConfig::fromEnvironment()` also reads `ENVIRONMENT`, `SYSTEM_MASTER_KEY` and `BASE_URL`.
+
+## Base URL
+
+Links that leave the app, such as the one in a verification email, start with a configured base URL. The framework never builds one from the request: the `Host` and `X-Forwarded-Host` headers are chosen by whoever sends the request, so a link derived from them can be pointed at another site.
+
+```php
+$config = new FrameworkConfig(
+    rootPath: __DIR__,
+    appName: 'MyApp',
+    baseUrl: 'https://example.com',
+);
+
+$config->getBaseUrl(); // "https://example.com"
+```
+
+`FrameworkConfig::fromEnvironment()` reads it from `BASE_URL`. An empty `BASE_URL=` counts as not set.
+
+The value must be an absolute `http://` or `https://` URL: a host, optionally a port, optionally a path prefix made of plain segments (`https://example.com/app`). A query string, a fragment, a username or password, whitespace, a backslash, a `.` or `..` segment, or any other scheme is refused with an `InvalidArgumentException` when the config is built, in every environment. A trailing slash is removed and the scheme and host are lowercased.
+
+A config can be built without a base URL, so an app that sends no links needs none. `getBaseUrl()` then throws a `LogicException`, in development as well as in production, and so does everything that needs the value (`EmailVerificationService::sendVerificationEmail()` and `resendVerificationEmail()`). There is no development default. An app that wants one supplies it itself, for example `BASE_URL=http://localhost:8080` in its development env file. To refuse to start without one, call `getBaseUrl()` in the bootstrap, or check `hasBaseUrl()`.
+
+### Upgrading to 0.6.0
+
+- Set `BASE_URL` (or pass `baseUrl:`) to the public URL of the app in every environment that sends email, development included. A value that is not a plain `http(s)` URL now stops the app when the config is built, so check what each environment has before deploying.
+- `EmailVerificationService::sendVerificationEmail(User $user)` and `resendVerificationEmail(string $email)` no longer take a base URL. Remove the argument, and delete any code that worked the URL out from the request.
+- The `EmailVerificationService` constructor takes `FrameworkConfig` as a new last argument. A container definition that builds the service by hand has to pass it.
+- `EmailVerificationTokenManager::formatVerificationUrl()` still takes a base URL as an argument. An app that calls it directly should pass `$config->getBaseUrl()`.
+
 ## Diagnostics
 
 `CrisperCode\Diagnostics` holds the read-only facts behind an admin status page. Controllers, routes and templates stay in the app.
