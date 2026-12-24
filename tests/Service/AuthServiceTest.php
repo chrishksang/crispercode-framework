@@ -707,7 +707,7 @@ class AuthServiceTest extends TestCase
             /** @var list<string> */
             public array $verifiedHashes = [];
 
-            public function verifyPassword(string $password, string $hash): bool
+            public function verifyPassword(#[\SensitiveParameter] string $password, #[\SensitiveParameter] string $hash): bool
             {
                 $this->verifiedHashes[] = $hash;
 

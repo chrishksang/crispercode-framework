@@ -212,6 +212,12 @@ Everything here reads the SDK's global client and current isolation scope, so no
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 
+## Authentication
+
+`CrisperCode\Service\AuthService` handles logins, sessions, remember-me tokens and login rate limiting; `CrisperCode\Middleware\AuthMiddleware` protects routes with it, redirecting anyone who is not logged in to `/login`.
+
+Parameters that carry a password, a raw token, a key or the text being encrypted are marked `#[\SensitiveParameter]`, so their values stay out of stack traces. PHP does not inherit the attribute: a subclass that overrides one of these methods, or a class that implements `EmailServiceInterface`, must repeat it on its own parameters.
+
 ## Running under a long-running worker
 
 Under FrankenPHP worker mode the container is built once and its singletons outlive the request. Three of them hold on to the request they first saw: `Slim\Csrf\Guard` binds its token storage to `$_SESSION` when it is constructed, `AuthService` memoises the logged-in user, and the Twig view keeps the globals it was given. Without a reset, every visitor a worker serves shares one set of CSRF tokens, and a page rendered before the app has set its globals again shows the previous request's.

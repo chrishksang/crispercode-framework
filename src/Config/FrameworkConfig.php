@@ -75,7 +75,7 @@ class FrameworkConfig
         ?string $dbUser = null,
         #[\SensitiveParameter] ?string $dbPassword = null,
         ?int $dbPort = null,
-        ?string $dbDsn = null,
+        #[\SensitiveParameter] ?string $dbDsn = null,
         #[\SensitiveParameter] ?string $systemMasterKey = null,
     ) {
         $this->rootPath = rtrim($rootPath, '/');
