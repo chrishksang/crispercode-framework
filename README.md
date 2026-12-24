@@ -266,6 +266,12 @@ A prefix is compared as written: `/api/` does not match `/apiary`.
 
 Parameters that carry secrets are marked `#[\SensitiveParameter]`, which hides the value in that method's own stack frame. A function the value is passed on to may still show it, so keep `zend.exception_ignore_args` on in production. PHP does not inherit the attribute: repeat it when you override one of these methods or implement `EmailServiceInterface`.
 
+### Upgrading to 0.6.0
+
+- `AuthService::findUserByEmail()` returns `null`, without a query, for an email that is not valid UTF-8, is longer than 254 characters or contains a control character. An app that uses it to check whether an address is taken must validate the format first. `attemptLogin()` treats such an email as invalid credentials: the usual answer, at the usual cost, counted towards the client's lockout.
+- A client address given to `attemptLogin()`, `login()`, `attemptRememberMeLogin()` or `getLockoutSeconds()` that is neither an IP address nor a network key of the form address/prefix length (`2001:db8:1:2::/64`) is recorded as `0.0.0.0`, `AuthService::UNKNOWN_IP_ADDRESS`, and a warning is logged. All such clients share one lockout.
+- A login's attempts are counted under the email the account is stored with, where the database matched the submitted spelling to an account. `attemptLogin()` now looks the user up before it checks the lockout.
+
 ## Running under a long-running worker
 
 Under FrankenPHP worker mode the container is built once and its singletons outlive the request. Three of them hold on to the request they first saw: `Slim\Csrf\Guard` binds its token storage to `$_SESSION` when it is constructed, `AuthService` memoises the logged-in user, and the Twig view keeps the globals it was given. Without a reset, every visitor a worker serves shares one set of CSRF tokens, and a page rendered before the app has set its globals again shows the previous request's.

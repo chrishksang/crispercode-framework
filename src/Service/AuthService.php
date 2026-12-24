@@ -48,6 +48,22 @@ class AuthService
      */
     private const SESSION_TIMEOUT_SECONDS = 86400;
 
+    /**
+     * The longest an address can be, in characters; the email columns hold 255.
+     */
+    private const EMAIL_MAX_LENGTH = 254;
+
+    /**
+     * Recorded for any client whose address is neither an IP address nor a network key. They all
+     * share one lockout.
+     */
+    public const UNKNOWN_IP_ADDRESS = '0.0.0.0';
+
+    /**
+     * Length of the ip_address columns in LoginAttempt and RememberToken.
+     */
+    private const IP_ADDRESS_MAX_LENGTH = 45;
+
     private EntityFactory $entityFactory;
     private LoginAttemptManager $loginAttemptManager;
     private RememberTokenManager $rememberTokenManager;
@@ -98,7 +114,8 @@ class AuthService
         bool $rememberMe = false,
         ?string $userAgent = null
     ): array {
-        $email = strtolower(trim($email));
+        $ipAddress = $this->storableIpAddress($ipAddress);
+        [$email, $user] = $this->resolveLoginEmail($email);
 
         // Check rate limiting
         $lockoutSeconds = $this->loginAttemptManager->getLockoutSecondsRemaining($email, $ipAddress);
@@ -115,9 +132,6 @@ class AuthService
                 'lockoutSeconds' => $lockoutSeconds,
             ];
         }
-
-        // Find user
-        $user = $this->findUserByEmail($email);
 
         // Use timing-safe comparison to prevent user enumeration
         // Always verify against a dummy hash even if user not found
@@ -199,6 +213,7 @@ class AuthService
         ?string $userAgent = null,
         ?string $ipAddress = null
     ): void {
+        $ipAddress = $ipAddress !== null ? $this->storableIpAddress($ipAddress) : null;
         $earlierSeries = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
 
         try {
@@ -345,6 +360,8 @@ class AuthService
         if ($parsed === null) {
             return false;
         }
+
+        $ipAddress = $ipAddress !== null ? $this->storableIpAddress($ipAddress) : null;
 
         $result = $this->rememberTokenManager->validateAndRotateToken(
             $parsed['series'],
@@ -551,12 +568,20 @@ class AuthService
     /**
      * Finds a user by email address.
      *
+     * Null does not mean the address is free unless its format was checked first: a malformed one is
+     * not looked up, though the database might match it to an account.
+     *
      * @param string $email The email to search for.
      * @return User|null The user if found.
      */
     public function findUserByEmail(string $email): ?User
     {
-        return $this->entityFactory->findOneBy(User::class, ['email' => strtolower(trim($email))]);
+        $email = strtolower(trim($email));
+        if (!self::isStorableEmail($email)) {
+            return null;
+        }
+
+        return $this->entityFactory->findOneBy(User::class, ['email' => $email]);
     }
 
     /**
@@ -568,7 +593,92 @@ class AuthService
      */
     public function getLockoutSeconds(string $email, string $ipAddress): int
     {
-        return $this->loginAttemptManager->getLockoutSecondsRemaining($email, $ipAddress);
+        [$email] = $this->resolveLoginEmail($email);
+
+        return $this->loginAttemptManager->getLockoutSecondsRemaining(
+            $email,
+            $this->storableIpAddress($ipAddress)
+        );
+    }
+
+    /**
+     * The email a login's attempts are counted under, and the account if there is one.
+     *
+     * The database may match several spellings to one account. Counting under the stored one keeps
+     * guesses from being spread across them.
+     *
+     * @return array{string, User|null}
+     */
+    private function resolveLoginEmail(string $email): array
+    {
+        $email = strtolower(trim($email));
+        if (!self::isStorableEmail($email)) {
+            return [self::unstorableEmailStandIn($email), null];
+        }
+
+        $user = $this->findUserByEmail($email);
+
+        return [$user instanceof User ? strtolower(trim($user->email)) : $email, $user];
+    }
+
+    /**
+     * A utf8mb4 VARCHAR refuses invalid UTF-8 and over-long values. Control characters would fit, but
+     * no address has them.
+     */
+    private static function isStorableEmail(string $email): bool
+    {
+        return mb_check_encoding($email, 'UTF-8')
+            && mb_strlen($email, 'UTF-8') <= self::EMAIL_MAX_LENGTH
+            && preg_match('/\p{Cc}/u', $email) !== 1;
+    }
+
+    /**
+     * Derived from the email so that repeats of one value lock out, while different values stay apart.
+     */
+    private static function unstorableEmailStandIn(string $email): string
+    {
+        return 'unstorable:' . substr(hash('sha256', $email), 0, 32);
+    }
+
+    /**
+     * The warning is there to explain a lockout shared by unrelated clients.
+     */
+    private function storableIpAddress(string $ipAddress): string
+    {
+        if (self::isIpAddressOrNetworkKey($ipAddress)) {
+            return $ipAddress;
+        }
+
+        $this->logger->warning('Client address is not an IP address or network key; placeholder recorded', [
+            'length' => strlen($ipAddress),
+            'recorded_as' => self::UNKNOWN_IP_ADDRESS,
+        ]);
+
+        return self::UNKNOWN_IP_ADDRESS;
+    }
+
+    /**
+     * A network key is address/prefix length, for an app that counts a whole network, such as an
+     * IPv6 /64, as one client.
+     */
+    private static function isIpAddressOrNetworkKey(string $value): bool
+    {
+        if (strlen($value) > self::IP_ADDRESS_MAX_LENGTH) {
+            return false;
+        }
+
+        if (filter_var($value, FILTER_VALIDATE_IP) !== false) {
+            return true;
+        }
+
+        if (preg_match('/\A(.+)\/(0|[1-9][0-9]{0,2})\z/', $value, $matches) !== 1) {
+            return false;
+        }
+
+        [, $address, $prefixLength] = $matches;
+
+        return filter_var($address, FILTER_VALIDATE_IP) !== false
+            && (int) $prefixLength <= (str_contains($address, ':') ? 128 : 32);
     }
 
     /**

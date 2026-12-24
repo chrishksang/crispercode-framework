@@ -236,6 +236,7 @@ class AuthServiceTest extends TestCase
         $userMock = $this->createMock(User::class);
         $userMock->id = 1;
         $userMock->passwordHash = password_hash($password, PASSWORD_DEFAULT);
+        $userMock->email = $email;
 
         $this->loginAttemptManagerMock->expects($this->once())
             ->method('getLockoutSecondsRemaining')
@@ -283,6 +284,7 @@ class AuthServiceTest extends TestCase
         $userMock = $this->createMock(User::class);
         $userMock->id = 42;
         $userMock->passwordHash = password_hash($password, PASSWORD_DEFAULT);
+        $userMock->email = $email;
 
         $this->loginAttemptManagerMock->expects($this->once())
             ->method('getLockoutSecondsRemaining')
@@ -569,6 +571,7 @@ class AuthServiceTest extends TestCase
         $userMock = $this->createMock(User::class);
         $userMock->id = 42;
         $userMock->passwordHash = null;
+        $userMock->email = 'legacy@example.com';
 
         $this->entityFactoryMock->method('findOneBy')->willReturn($userMock);
 
@@ -608,6 +611,7 @@ class AuthServiceTest extends TestCase
         $userMock = $this->createMock(User::class);
         $userMock->id = 42;
         $userMock->passwordHash = $hash;
+        $userMock->email = 'test@example.com';
         $userMock->expects($this->never())->method('save');
 
         $this->entityFactoryMock->method('findOneBy')->willReturn($userMock);
@@ -625,6 +629,7 @@ class AuthServiceTest extends TestCase
         $userMock = $this->createMock(User::class);
         $userMock->id = 42;
         $userMock->passwordHash = $hash;
+        $userMock->email = 'test@example.com';
         $userMock->expects($this->never())->method('save');
 
         $this->entityFactoryMock->method('findOneBy')->willReturn($userMock);
@@ -643,6 +648,7 @@ class AuthServiceTest extends TestCase
         $userMock->id = 42;
         $oldHash = password_hash($password, PASSWORD_BCRYPT, ['cost' => 10]);
         $userMock->passwordHash = $oldHash;
+        $userMock->email = 'test@example.com';
         $userMock->expects($this->once())
             ->method('save')
             ->willThrowException(new \RuntimeException('database unavailable'));
@@ -673,6 +679,7 @@ class AuthServiceTest extends TestCase
         $userMock = $this->createMock(User::class);
         $userMock->id = 42;
         $userMock->passwordHash = password_hash('correctpassword', PASSWORD_DEFAULT);
+        $userMock->email = 'known@example.com';
 
         $this->entityFactoryMock->method('findOneBy')->willReturnCallback(
             static fn(string $class, array $criteria): ?User =>
