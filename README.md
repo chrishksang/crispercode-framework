@@ -79,6 +79,8 @@ php bin/console --help
 php bin/console schema:sync
 ```
 
+A full run also creates the table that `DatabaseCacheBackend` stores its entries in, if it does not exist yet. That table is keyed on `name` rather than an auto-increment `id`, so it is not an entity and is not altered once created. It is left out when `--skip-framework` or `--entity` is given; pass `--skip-framework --with-cache-table` to skip the framework entities but still create it.
+
 ### Environment variables (optional)
 
 If you prefer, you can configure database settings via environment variables:
