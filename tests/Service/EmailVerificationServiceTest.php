@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\CrisperCode\Service;
 
+use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Entity\EmailVerificationToken;
 use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
@@ -37,14 +38,182 @@ class EmailVerificationServiceTest extends TestCase
         $this->twigMock = $this->createMock(Twig::class);
         $this->loggerMock = $this->createMock(LoggerInterface::class);
 
-        $this->service = new EmailVerificationService(
+        $this->service = $this->serviceWith(
+            new FrameworkConfig(rootPath: '/tmp', baseUrl: 'https://example.com')
+        );
+    }
+
+    protected function tearDown(): void
+    {
+        unset($_SERVER['HTTP_HOST'], $_SERVER['HTTP_X_FORWARDED_HOST'], $_SERVER['SERVER_NAME']);
+
+        parent::tearDown();
+    }
+
+    private function serviceWith(FrameworkConfig $config): EmailVerificationService
+    {
+        return new EmailVerificationService(
             $this->entityFactoryMock,
             $this->tokenManagerMock,
             $this->emailServiceMock,
             $this->twigMock,
             $this->loggerMock,
-            'TestApp'
+            'TestApp',
+            $config
         );
+    }
+
+    private function unverifiedUser(): User&MockObject
+    {
+        $user = $this->createMock(User::class);
+        $user->id = 42;
+        $user->email = 'test@example.com';
+        $user->emailVerified = false;
+
+        return $user;
+    }
+
+    /**
+     * Sends through the given call and returns the link that went into the HTML and the text body.
+     *
+     * @param callable(): bool $send
+     * @return array{string, string}
+     */
+    private function captureLinks(callable $send): array
+    {
+        $this->tokenManagerMock->method('createToken')
+            ->willReturn(['selector' => 'abc123', 'validator' => 'xyz789']);
+
+        $htmlLink = '';
+        $this->twigMock->method('fetch')
+            ->willReturnCallback(function (string $template, array $data) use (&$htmlLink): string {
+                $htmlLink = $data['verificationUrl'];
+
+                return '<html>Content</html>';
+            });
+
+        $textBody = '';
+        $this->emailServiceMock->expects($this->once())
+            ->method('send')
+            ->willReturnCallback(
+                function (string $to, string $subject, string $html, string $text) use (&$textBody): bool {
+                    $textBody = $text;
+
+                    return true;
+                }
+            );
+
+        $this->assertTrue($send());
+
+        return [$htmlLink, $textBody];
+    }
+
+    public function testVerificationLinkStartsWithTheConfiguredBaseUrl(): void
+    {
+        $user = $this->unverifiedUser();
+
+        [$htmlLink, $textBody] = $this->captureLinks(fn (): bool => $this->service->sendVerificationEmail($user));
+
+        $expected = 'https://example.com/verify-email/confirm?selector=abc123&token=xyz789';
+        $this->assertSame($expected, $htmlLink);
+        $this->assertStringContainsString($expected, $textBody);
+    }
+
+    public function testVerificationLinkKeepsAConfiguredPathPrefix(): void
+    {
+        $service = $this->serviceWith(new FrameworkConfig(rootPath: '/tmp', baseUrl: 'https://example.com/app/'));
+        $user = $this->unverifiedUser();
+
+        [$htmlLink] = $this->captureLinks(fn (): bool => $service->sendVerificationEmail($user));
+
+        $this->assertSame('https://example.com/app/verify-email/confirm?selector=abc123&token=xyz789', $htmlLink);
+    }
+
+    public function testForgedHostHeadersDoNotChangeTheSentLink(): void
+    {
+        $_SERVER['HTTP_HOST'] = 'evil.example';
+        $_SERVER['HTTP_X_FORWARDED_HOST'] = 'evil.example';
+        $_SERVER['SERVER_NAME'] = 'evil.example';
+        $user = $this->unverifiedUser();
+
+        [$htmlLink, $textBody] = $this->captureLinks(fn (): bool => $this->service->sendVerificationEmail($user));
+
+        $this->assertStringStartsWith('https://example.com/verify-email/confirm?', $htmlLink);
+        $this->assertStringNotContainsString('evil.example', $htmlLink);
+        $this->assertStringNotContainsString('evil.example', $textBody);
+    }
+
+    public function testForgedHostHeadersDoNotChangeTheResentLink(): void
+    {
+        $_SERVER['HTTP_HOST'] = 'evil.example';
+        $_SERVER['HTTP_X_FORWARDED_HOST'] = 'evil.example';
+        $_SERVER['SERVER_NAME'] = 'evil.example';
+        $this->entityFactoryMock->method('findOneBy')->willReturn($this->unverifiedUser());
+
+        [$htmlLink, $textBody] = $this->captureLinks(
+            fn (): bool => $this->service->resendVerificationEmail('test@example.com')
+        );
+
+        $this->assertStringStartsWith('https://example.com/verify-email/confirm?', $htmlLink);
+        $this->assertStringNotContainsString('evil.example', $htmlLink);
+        $this->assertStringNotContainsString('evil.example', $textBody);
+    }
+
+    /**
+     * A caller has no argument through which a request-derived URL could reach the link.
+     */
+    public function testSendingMethodsTakeNoBaseUrl(): void
+    {
+        $send = new \ReflectionMethod(EmailVerificationService::class, 'sendVerificationEmail');
+        $resend = new \ReflectionMethod(EmailVerificationService::class, 'resendVerificationEmail');
+
+        $names = static fn (\ReflectionMethod $method): array => array_map(
+            static fn (\ReflectionParameter $parameter): string => $parameter->getName(),
+            $method->getParameters()
+        );
+
+        $this->assertSame(['user'], $names($send));
+        $this->assertSame(['email'], $names($resend));
+    }
+
+    public function testSendWithoutABaseUrlThrowsBeforeCreatingAToken(): void
+    {
+        $_SERVER['HTTP_HOST'] = 'evil.example';
+        $service = $this->serviceWith(new FrameworkConfig(rootPath: '/tmp', environment: 'production'));
+
+        $this->tokenManagerMock->expects($this->never())->method('createToken');
+        $this->emailServiceMock->expects($this->never())->method('send');
+
+        $this->expectException(\LogicException::class);
+
+        $service->sendVerificationEmail($this->unverifiedUser());
+    }
+
+    public function testSendWithoutABaseUrlThrowsInDevelopmentToo(): void
+    {
+        $_SERVER['HTTP_HOST'] = 'localhost:8182';
+        $service = $this->serviceWith(new FrameworkConfig(rootPath: '/tmp', environment: 'development'));
+
+        $this->emailServiceMock->expects($this->never())->method('send');
+
+        $this->expectException(\LogicException::class);
+
+        $service->sendVerificationEmail($this->unverifiedUser());
+    }
+
+    /**
+     * Failing only for an address that has an unverified account would tell a caller which addresses those are.
+     */
+    public function testResendWithoutABaseUrlThrowsBeforeLookingUpTheAddress(): void
+    {
+        $service = $this->serviceWith(new FrameworkConfig(rootPath: '/tmp', environment: 'production'));
+
+        $this->entityFactoryMock->expects($this->never())->method('findOneBy');
+        $this->emailServiceMock->expects($this->never())->method('send');
+
+        $this->expectException(\LogicException::class);
+
+        $service->resendVerificationEmail('nonexistent@example.com');
     }
 
     public function testSendVerificationEmailCreatesTokenAndSendsEmail(): void
@@ -72,7 +241,7 @@ class EmailVerificationServiceTest extends TestCase
             )
             ->willReturn(true);
 
-        $result = $this->service->sendVerificationEmail($user, 'https://example.com');
+        $result = $this->service->sendVerificationEmail($user);
 
         $this->assertTrue($result);
     }
@@ -86,7 +255,7 @@ class EmailVerificationServiceTest extends TestCase
             ->method('error')
             ->with('Cannot send verification email: user has no ID');
 
-        $result = $this->service->sendVerificationEmail($user, 'https://example.com');
+        $result = $this->service->sendVerificationEmail($user);
 
         $this->assertFalse($result);
     }
@@ -106,7 +275,7 @@ class EmailVerificationServiceTest extends TestCase
         $this->emailServiceMock->method('send')
             ->willReturn(false);
 
-        $result = $this->service->sendVerificationEmail($user, 'https://example.com');
+        $result = $this->service->sendVerificationEmail($user);
 
         $this->assertFalse($result);
     }
@@ -241,7 +410,7 @@ class EmailVerificationServiceTest extends TestCase
             ->method('send')
             ->willReturn(true);
 
-        $result = $this->service->resendVerificationEmail('test@example.com', 'https://example.com');
+        $result = $this->service->resendVerificationEmail('test@example.com');
 
         $this->assertTrue($result);
     }
@@ -256,7 +425,7 @@ class EmailVerificationServiceTest extends TestCase
             ->method('send');
 
         // But should still return true (don't reveal email doesn't exist)
-        $result = $this->service->resendVerificationEmail('nonexistent@example.com', 'https://example.com');
+        $result = $this->service->resendVerificationEmail('nonexistent@example.com');
 
         $this->assertTrue($result);
     }
@@ -274,7 +443,7 @@ class EmailVerificationServiceTest extends TestCase
             ->method('send');
 
         // But should still return true (don't reveal email is already verified)
-        $result = $this->service->resendVerificationEmail('verified@example.com', 'https://example.com');
+        $result = $this->service->resendVerificationEmail('verified@example.com');
 
         $this->assertTrue($result);
     }

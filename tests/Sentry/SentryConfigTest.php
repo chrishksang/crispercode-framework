@@ -5,9 +5,12 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\Sentry;
 
 use CrisperCode\Sentry\SentryConfig;
+use GuzzleHttp\Psr7\Uri;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Sentry\DataCollection\HttpHeaderCollector;
 use Sentry\DataCollection\HttpMessageType;
+use Sentry\DataCollection\HttpUrlCollector;
 use Sentry\Logs\Log;
 use Sentry\Logs\LogLevel;
 use Sentry\Options;
@@ -207,6 +210,27 @@ class SentryConfigTest extends TestCase
         self::assertFalse($collection->shouldCollectQueues());
         self::assertFalse($collection->shouldCollectHttpBody(HttpMessageType::outgoingRequest()));
         self::assertTrue($collection->shouldCollectHttpBody(HttpMessageType::incomingRequest()));
+    }
+
+    public function testNoQueryStringIsSentWithAnEvent(): void
+    {
+        $options = new Options((new SentryConfig(dsn: 'https://key@example.ingest.de.sentry.io/1'))
+            ->toOptions('production', null));
+        $uri = new Uri('https://notes.example.test/register/complete?selector=abc&validator=SECRET&q=diary');
+
+        self::assertSame(
+            'https://notes.example.test/register/complete',
+            HttpUrlCollector::collect($options, $uri)
+        );
+        self::assertNull(HttpUrlCollector::collectQueryString($options, $uri->getQuery()));
+        self::assertSame(
+            ['Referer' => ['https://notes.example.test/search']],
+            HttpHeaderCollector::collect(
+                $options,
+                HttpMessageType::incomingRequest(),
+                ['Referer' => ['https://notes.example.test/search?q=diary']]
+            )
+        );
     }
 
     private function log(): Log
