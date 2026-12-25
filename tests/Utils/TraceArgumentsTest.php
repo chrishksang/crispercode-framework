@@ -10,6 +10,7 @@ use CrisperCode\Sentry\SentryConfig;
 use CrisperCode\Sentry\SentrySetup;
 use CrisperCode\Utils\TraceArguments;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
 use Slim\Psr7\Factory\ResponseFactory;
@@ -63,15 +64,11 @@ class TraceArgumentsTest extends TestCase
         $this->assertStringNotContainsString('hunter2', $this->trace());
     }
 
+    /** On its own because the SDK installs error handlers. */
+    #[RunInSeparateProcess]
     public function testStartingSentryHidesThem(): void
     {
-        $errorLog = (string) ini_set('error_log', '/dev/null');
-        try {
-            // Malformed, so that no client is left behind for other tests
-            $this->assertFalse(SentrySetup::init(new SentryConfig(dsn: 'not a DSN'), 'production', null));
-        } finally {
-            ini_set('error_log', $errorLog);
-        }
+        $this->assertTrue(SentrySetup::init(new SentryConfig(dsn: 'https://key@127.0.0.1/1'), 'production', null));
 
         $this->assertStringNotContainsString('hunter2', $this->trace());
     }
