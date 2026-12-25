@@ -239,7 +239,19 @@ Tracing::transaction('queue reports:build', 'queue.process', fn () => $this->bui
 
 Log records sent through `pushLogHandlers()` are buffered. Under FrankenPHP worker mode or in a queue worker, call `\Sentry\flush()` after each request or job, or they are not delivered until the process exits.
 
-Everything here reads the SDK's global client and current isolation scope, so nothing needs a Sentry object injected. `SentryConfig::toOptions()` keeps data collection close to the SDK 4 default with `send_default_pii` off (no IPs, cookies, query data or response bodies); Sentry 5 also drops transactions that end in 301, 305-399 or 401-404 by default.
+Everything here reads the SDK's global client and current isolation scope, so nothing needs a Sentry object injected. Sentry 5 drops transactions that end in 301, 305-399 or 401-404 by default.
+
+`SentryConfig::toOptions()` turns off the SDK's collection of user info (the client IP from `REMOTE_ADDR`), cookies, URL query strings, every body but the incoming request's, bound database values, queue data and AI inputs and outputs. An event still carries:
+
+- the request method, and the URL without its query string;
+- the request headers other than cookies. A value is filtered only when the header's name is on the SDK's deny list (`Authorization`, anything containing `token`, `key`, `auth`, ...), so `X-Forwarded-For`, which is the client IP behind a proxy, and an app's own headers go out as sent. So do headers that hold a URL, query string included, other than `Referer`: `HX-Current-URL` from htmx, `X-Original-URL` or `X-Forwarded-Uri` from a proxy;
+- on an error event, the request body, filtered by field name in the same way;
+- stack-frame variables: the arguments of each function in the trace, when `zend.exception_ignore_args` is off. They are filtered by parameter name in the same way, so a secret in an app's own parameter such as `$resetCode` reaches Sentry whole unless the parameter is marked `#[\SensitiveParameter]`. A closure's arguments are sent as `param0`, `param1`, ..., which no name filter matches;
+- the exception's message, and those of its previous exceptions, unfiltered. A database error may quote a value.
+
+The SDK's `stack_frame_variables` and `http_headers` data-collection options turn those two off. `SentrySetup::init()` takes no extra options, so an app that needs them adds them to `data_collection` in the array from `toOptions()` and calls `\Sentry\init()` itself. It then has to skip the call when no DSN is set and catch what a malformed one throws, as `SentrySetup::init()` does.
+
+Those options do not apply to Sentry logs, which carry each record's context as it is: for an unhandled exception that is its message and trace (see "Error responses"). Keep `zend.exception_ignore_args` on in production, or set `SENTRY_ENABLE_LOGS=0`.
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 
@@ -247,7 +259,17 @@ In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can ne
 
 `CrisperCode\Middleware\ErrorMiddleware` turns what the app throws into a response. Add it last, so that it is the outermost middleware. It renders two templates from the app's template root, each given `title` and `error_code`: `404.twig` for a route that does not exist, and `error.twig` for everything else. If `error.twig` cannot be rendered it falls back to a plain page.
 
-A route that does not exist is answered with 404, and a method the route does not take with 405 and an `Allow` header, in every environment. Any other exception is a 500 in production; in development it is rethrown, so the full error can be seen. Every exception is logged.
+A route that does not exist is answered with 404, and a method the route does not take with 405 and an `Allow` header, in every environment. Any other exception is a 500 in production; in development it is rethrown, so the full error can be seen.
+
+Every exception is logged, in both environments:
+
+| Exception | Level | Message | Context |
+|---|---|---|---|
+| 404 | `notice` | `Not found` | `status`, `file`, `line`, `path`, `method` |
+| 405 | `notice` | `Method not allowed` | `status`, `file`, `line`, `path`, `method` |
+| anything else | `error` | `Unhandled exception` | `message`, `file`, `line`, `trace`, `path`, `method` |
+
+`file` and `line` are where the exception was thrown: for a 404 that a controller throws, the controller. `path` leaves out the scheme, host and query string, because a query string carries tokens and search terms. It is logged as received, so a secret in a path segment (`/reset/{token}`), or after a `?` that the client percent-encoded (`/reset%3Ftoken=...`), is still logged. So is the host, if the client puts a full URL in the request line and the web server passes it on. `message` and `trace` are logged as PHP gives them and can also quote request data: a database error may name a value, and a trace shows the first characters of each function's arguments unless `zend.exception_ignore_args` is on.
 
 A client that expects JSON gets `{"error": "<message>"}` in place of a page, with the same status. The message is fixed text (`Not found`, `Method not allowed`, `Internal server error`) and never the exception's own. A request counts as expecting JSON when its `Accept` header names `application/json` and not `text/html`, or when its path starts with a prefix the app configures. Browser `fetch()` sends `Accept: */*` unless told otherwise, so an app with JSON routes should name their prefix:
 
@@ -259,6 +281,11 @@ ErrorMiddleware::class => \DI\autowire()
 ```
 
 A prefix is compared as written: `/api/` does not match `/apiary`.
+
+### Upgrading to 0.6.0
+
+- The log context has `path` in place of `uri`, and it no longer contains the scheme, host or query string. A 404 or 405 is now a `notice` named `Not found` or `Method not allowed`, with `status`, `file`, `line`, `path` and `method` and no `message` or `trace`; it was an `error` named `Unhandled exception`. Log processors, filters and alerts keyed on `uri`, on that message, or on the `error` level for these two cases need updating. A processor that redacted a query string out of `uri` is no longer needed for these records.
+- `SentryConfig::toOptions()` turns off `url_query_params`, so the URL and `Referer` header of a Sentry event carry no query string. The SDK's default sent every parameter whose name was not on its deny list.
 
 ## Authentication
 
