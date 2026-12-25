@@ -9,6 +9,7 @@ use CrisperCode\Entity\QueueJob;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\QueueJobManager;
 use MeekroDB;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
@@ -21,6 +22,7 @@ class QueueJobManagerTest extends TestCase
 {
     private MeekroDB $db;
     private QueueJobManager $manager;
+    private bool $inRival = false;
 
     protected function setUp(): void
     {
@@ -266,6 +268,200 @@ class QueueJobManagerTest extends TestCase
         $this->assertSame($pending, $job->id);
     }
 
+    public function testATimedOutJobOfHigherPriorityGoesBeforePendingWork(): void
+    {
+        $pending = $this->pushJob('default', ['priority' => -10]);
+        $urgent = $this->pushTimedOutJob();
+
+        $this->assertSame([$urgent, $pending], $this->claimAll());
+    }
+
+    public function testATimedOutJobOfLowerPriorityWaitsForPendingWork(): void
+    {
+        $bulk = $this->pushTimedOutJob(['priority' => -10]);
+        $pending = $this->pushJob('default');
+
+        $this->assertSame([$pending, $bulk], $this->claimAll());
+    }
+
+    public function testTimedOutJobsGoByPriorityThenOldestReservation(): void
+    {
+        $lowOldest = $this->pushTimedOutJob([
+            'priority' => -10,
+            'reserved_at' => date('Y-m-d H:i:s', time() - 900),
+        ]);
+        $highNewer = $this->pushTimedOutJob(['reserved_at' => date('Y-m-d H:i:s', time() - 300)]);
+        $highOlder = $this->pushTimedOutJob();
+
+        $this->assertSame([$highOlder, $highNewer, $lowOldest], $this->claimAll());
+    }
+
+    public function testAHigherPriorityJobInsideItsTimeoutIsLeftAlone(): void
+    {
+        $running = $this->pushTimedOutJob([
+            'priority' => 5,
+            'reserved_at' => date('Y-m-d H:i:s', time() - 5),
+        ]);
+        $pending = $this->pushJob('default');
+
+        $this->assertSame([$pending], $this->claimAll());
+        $this->assertSame(1, (int) $this->row($running)['attempts']);
+    }
+
+    public function testAJobThatTimesOutOnItsLastAttemptFails(): void
+    {
+        $id = $this->pushTimedOutJob(['attempts' => 3]);
+
+        $this->assertNull($this->manager->claimNextJob('default', 60));
+
+        $row = $this->row($id);
+        $this->assertSame(QueueJob::STATUS_FAILED, $row['status']);
+        $this->assertSame(3, (int) $row['attempts']);
+        $this->assertNotNull($row['failed_at']);
+        $this->assertSame('Worker stopped responding on the final attempt', $row['error']);
+    }
+
+    /**
+     * More exhausted jobs than there are retries for a lost claim race.
+     *
+     * @param array<string, mixed> $next
+     */
+    #[DataProvider('nextJobProvider')]
+    public function testExhaustedJobsDoNotHideTheNextJob(array $next): void
+    {
+        for ($i = 0; $i < 20; $i++) {
+            $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
+        }
+        $id = $this->pushJob('default', $next);
+
+        $job = $this->manager->claimNextJob('default', 60);
+
+        $this->assertNotNull($job);
+        $this->assertSame($id, $job->id);
+        $this->assertSame(20, $this->manager->getStats('default')['failed']);
+    }
+
+    /**
+     * @return array<string, array{array<string, mixed>}>
+     */
+    public static function nextJobProvider(): array
+    {
+        return [
+            'pending' => [[]],
+            'timed out' => [[
+                'status' => QueueJob::STATUS_PROCESSING,
+                'reserved_at' => date('Y-m-d H:i:s', time() - 600),
+                'attempts' => 1,
+            ]],
+        ];
+    }
+
+    public function testExhaustedJobsFailedByAnotherWorkerDoNotHideTheNextJob(): void
+    {
+        for ($i = 0; $i < 20; $i++) {
+            $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
+        }
+        $id = $this->pushJob('default');
+
+        $rivalFailures = 0;
+        $this->beforeEachUpdate(function () use (&$rivalFailures): void {
+            $exhausted = $this->db->queryFirstField(
+                'SELECT id FROM queue_jobs WHERE status = %s AND attempts = 3 ORDER BY id LIMIT 1',
+                QueueJob::STATUS_PROCESSING
+            );
+            if ($exhausted !== null) {
+                $rivalFailures++;
+                $this->db->update('queue_jobs', ['status' => QueueJob::STATUS_FAILED], 'id = %i', $exhausted);
+            }
+        });
+
+        $job = $this->manager->claimNextJob('default', 60);
+
+        $this->assertSame(20, $rivalFailures);
+        $this->assertNotNull($job);
+        $this->assertSame($id, $job->id);
+    }
+
+    /**
+     * A caller's own transaction can keep showing an exhausted job that the
+     * UPDATE no longer matches. The trigger has the same effect.
+     */
+    public function testAnExhaustedJobThatCannotBeFailedDoesNotBlockTheQueue(): void
+    {
+        $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
+        $id = $this->pushJob('default');
+        $this->db->query(
+            "CREATE TRIGGER keep_processing BEFORE UPDATE ON queue_jobs WHEN NEW.status = 'failed'
+            BEGIN SELECT RAISE(IGNORE); END"
+        );
+
+        $job = $this->manager->claimNextJob('default', 60);
+
+        $this->assertNotNull($job);
+        $this->assertSame($id, $job->id);
+    }
+
+    /**
+     * @param array<string, mixed> $change
+     */
+    #[DataProvider('concurrentChangeProvider')]
+    public function testAJobThatChangesBeforeItIsFailedIsLeftAlone(array $change): void
+    {
+        $id = $this->pushTimedOutJob(['attempts' => 3]);
+
+        $changed = false;
+        $this->beforeEachUpdate(function () use ($id, $change, &$changed): void {
+            $changed = true;
+            $this->db->update('queue_jobs', $change, 'id = %i', $id);
+        });
+
+        $this->assertNull($this->manager->claimNextJob('default', 60));
+
+        $this->assertTrue($changed, 'nothing tried to fail the job');
+        $row = $this->row($id);
+        $this->assertSame($change['status'], $row['status']);
+        $this->assertNull($row['failed_at']);
+        $this->assertNull($row['error']);
+        $this->assertSame(3, (int) $row['attempts']);
+    }
+
+    /**
+     * @return array<string, array{array<string, mixed>}>
+     */
+    public static function concurrentChangeProvider(): array
+    {
+        return [
+            'completed' => [['status' => QueueJob::STATUS_COMPLETED]],
+            'reserved again' => [[
+                'status' => QueueJob::STATUS_PROCESSING,
+                'reserved_at' => date('Y-m-d H:i:s', time() + 60),
+            ]],
+        ];
+    }
+
+    public function testLosingAHigherPriorityReclaimStillYieldsAJob(): void
+    {
+        $urgent = $this->pushTimedOutJob();
+        $pending = $this->pushJob('default', ['priority' => -10]);
+
+        $rival = new QueueJobManager($this->db, new EntityFactory($this->db));
+        $rivalJob = null;
+        $interleaved = false;
+        $this->beforeEachUpdate(function () use ($rival, &$rivalJob, &$interleaved): void {
+            if (!$interleaved) {
+                $interleaved = true;
+                $rivalJob = $rival->claimNextJob('default', 60);
+            }
+        });
+
+        $job = $this->manager->claimNextJob('default', 60);
+
+        $this->assertNotNull($rivalJob);
+        $this->assertSame($urgent, $rivalJob->id);
+        $this->assertNotNull($job);
+        $this->assertSame($pending, $job->id);
+    }
+
     /**
      * Asserted against a mock: "no transaction was opened" is a statement
      * about the calls, not about the rows a real connection would leave.
@@ -278,12 +474,53 @@ class QueueJobManagerTest extends TestCase
         $db->expects($this->never())->method('commit');
         $db->expects($this->never())->method('rollback');
         $db->method('queryFirstRow')->willReturn(null);
-        // Two SELECTs - pending, then reclaimable - and no write.
+        // SELECTs go through queryFirstRow(), writes through query().
         $db->expects($this->never())->method('query');
 
         $manager = new QueueJobManager($db, new EntityFactory($this->db));
 
         $this->assertNull($manager->claimNextJob('default'));
+    }
+
+    /**
+     * @param array<string, mixed> $overrides
+     */
+    private function pushTimedOutJob(array $overrides = []): int
+    {
+        return $this->pushJob('default', array_merge([
+            'status' => QueueJob::STATUS_PROCESSING,
+            'reserved_at' => date('Y-m-d H:i:s', time() - 600),
+            'attempts' => 1,
+        ], $overrides));
+    }
+
+    /**
+     * @return list<int> Job ids in the order they were claimed.
+     */
+    private function claimAll(): array
+    {
+        $ids = [];
+        while (($job = $this->manager->claimNextJob('default', 60)) !== null) {
+            $ids[] = $job->id;
+        }
+
+        return $ids;
+    }
+
+    /**
+     * Run a rival's work just before each UPDATE the manager under test makes.
+     */
+    private function beforeEachUpdate(callable $rivalWork): void
+    {
+        $this->db->addHook('pre_run', function (array $args) use ($rivalWork): void {
+            if ($this->inRival || !str_starts_with(ltrim($args['query']), 'UPDATE queue_jobs')) {
+                return;
+            }
+
+            $this->inRival = true;
+            $rivalWork();
+            $this->inRival = false;
+        });
     }
 
     /**

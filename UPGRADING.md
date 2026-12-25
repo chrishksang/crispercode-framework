@@ -48,6 +48,11 @@ PHP needs the `mbstring` extension, and MeekroDB has to be 3.1.6 or later.
 - A subclass of `AuthService` with its own constructor has to pass on the new optional `requireVerifiedEmail`, if the app uses it.
 - `isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated, and PHP says so on every call: they count logins. Use [`ThrottleEventManager`](docs/authentication.md#limiting-other-actions).
 
+**Queue**
+
+- A job whose worker dies on its last attempt becomes `failed` when its reservation times out. It was retried without limit. Keep `queue:work --timeout` longer than the longest job.
+- A timed-out job is claimed ahead of pending jobs of lower priority.
+
 **Overridden methods**
 
 - Repeat `#[\SensitiveParameter]` where the app overrides a framework method that has it, or implements `EmailServiceInterface`. PHP does not inherit it.
