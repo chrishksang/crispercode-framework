@@ -266,11 +266,40 @@ A prefix is compared as written: `/api/` does not match `/apiary`.
 
 Parameters that carry secrets are marked `#[\SensitiveParameter]`, which hides the value in that method's own stack frame. A function the value is passed on to may still show it, so keep `zend.exception_ignore_args` on in production. PHP does not inherit the attribute: repeat it when you override one of these methods or implement `EmailServiceInterface`.
 
+### Requiring a verified email
+
+By default a user whose email is not verified (`User::$emailVerified`) logs in like any other, and whether to let them is the app's decision. To have the framework refuse them, turn on `requireVerifiedEmail`, the last, optional constructor argument of `AuthService`. PHP-DI's autowiring leaves optional arguments at their defaults, so set it in the definition:
+
+```php
+use CrisperCode\Service\AuthService;
+
+AuthService::class => \DI\autowire()
+    ->constructorParameter('requireVerifiedEmail', true),
+```
+
+`TracedAuthService` takes the same argument: use `\DI\autowire(TracedAuthService::class)`.
+
+With the option on:
+
+- `attemptLogin()` refuses an unverified user whose password was right with `['success' => false, 'error' => '...', 'emailNotVerified' => true]`, so the app can offer to resend the verification email. A wrong password gets the usual answer. The refusal is not recorded as an attempt: it neither counts towards the lockout nor clears earlier failures.
+- `attemptRememberMeLogin()` returns `false` for an unverified user, revokes the token and clears the cookie.
+- `AuthMiddleware` logs an unverified user out as `logout()` would (session emptied except for the CSRF tokens, its remember-me token revoked, cookie cleared) and redirects to `/login`. The user is read from the database on each request, so a change to `emailVerified` takes effect at once, in both directions.
+
+An app that does its own check after a successful `attemptLogin()` must branch on `emailNotVerified` instead.
+
+Two things are the app's to guard:
+
+- **Resending.** Neither the refused login nor `resendVerificationEmail()` is rate limited, and each resend invalidates the link before it. Limit resends, and do not send one automatically on `emailNotVerified`.
+- **Confirming.** If the password was set before the address was verified, do not call `verifyEmail()` on a GET: anyone can register someone else's address, and a click on the emailed link would verify an account that person holds the password to. Have the confirm step ask for the password or set a new one.
+
+`login()` does not check: an unverified user is logged in, and the middleware ends that session at their next request. Routes outside `AuthMiddleware` that read `getUser()` or `isLoggedIn()` are not checked either: there, call `AuthService::logoutIfEmailUnverified()` before any output.
+
 ### Upgrading to 0.6.0
 
 - `AuthService::findUserByEmail()` returns `null`, without a query, for an email that is not valid UTF-8, is longer than 254 characters or contains a control character. An app that uses it to check whether an address is taken must validate the format first. `attemptLogin()` treats such an email as invalid credentials: the usual answer, at the usual cost, counted towards the client's lockout.
 - A client address given to `attemptLogin()`, `login()`, `attemptRememberMeLogin()` or `getLockoutSeconds()` that is neither an IP address nor a network key of the form address/prefix length (`2001:db8:1:2::/64`) is recorded as `0.0.0.0`, `AuthService::UNKNOWN_IP_ADDRESS`, and a warning is logged. All such clients share one lockout.
 - A login's attempts are counted under the email the account is stored with, where the database matched the submitted spelling to an account. `attemptLogin()` now looks the user up before it checks the lockout.
+- `AuthService` has a new optional constructor argument, `requireVerifiedEmail`, off by default. Nothing changes until an app turns it on; see "Requiring a verified email". A subclass that overrides the constructor has to pass it on to use it.
 
 ## Running under a long-running worker
 

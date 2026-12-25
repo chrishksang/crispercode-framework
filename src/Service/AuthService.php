@@ -68,6 +68,7 @@ class AuthService
     private LoginAttemptManager $loginAttemptManager;
     private RememberTokenManager $rememberTokenManager;
     private LoggerInterface $logger;
+    private bool $requireVerifiedEmail = false;
 
     /**
      * Cached user instance for the current request.
@@ -79,16 +80,22 @@ class AuthService
      */
     private bool $userLoaded = false;
 
+    /**
+     * @param bool $requireVerifiedEmail Refuse unverified users at login, at remember-me login and,
+     *   through AuthMiddleware, in existing sessions.
+     */
     public function __construct(
         EntityFactory $entityFactory,
         LoginAttemptManager $loginAttemptManager,
         RememberTokenManager $rememberTokenManager,
-        LoggerInterface $logger
+        LoggerInterface $logger,
+        bool $requireVerifiedEmail = false
     ) {
         $this->entityFactory = $entityFactory;
         $this->loginAttemptManager = $loginAttemptManager;
         $this->rememberTokenManager = $rememberTokenManager;
         $this->logger = $logger;
+        $this->requireVerifiedEmail = $requireVerifiedEmail;
 
         if (session_status() === PHP_SESSION_NONE) {
             session_start();
@@ -105,7 +112,8 @@ class AuthService
      * @param string $ipAddress The client IP address.
      * @param bool $rememberMe Whether to create a remember me token.
      * @param string|null $userAgent The browser user agent.
-     * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int}
+     * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int, emailNotVerified?: true}
+     *   emailNotVerified is set only when the password was right.
      */
     public function attemptLogin(
         string $email,
@@ -153,6 +161,21 @@ class AuthService
             return [
                 'success' => false,
                 'error' => 'Invalid email or password.',
+            ];
+        }
+
+        // Checked after the password, or the answer would reveal that the account exists.
+        // Not recorded as an attempt: it would count towards the owner's lockout.
+        if ($this->requireVerifiedEmail && !$user->emailVerified) {
+            $this->logger->info('Login refused: email not verified', [
+                'user_id' => $user->id,
+                'ip' => $ipAddress,
+            ]);
+
+            return [
+                'success' => false,
+                'error' => 'Please verify your email address before logging in.',
+                'emailNotVerified' => true,
             ];
         }
 
@@ -343,6 +366,32 @@ class AuthService
     }
 
     /**
+     * Logs the current user out if a verified email is required and theirs is not verified.
+     *
+     * Call it before any output: it sends a cookie and a new session ID.
+     *
+     * @return bool True if the user was logged out.
+     */
+    public function logoutIfEmailUnverified(): bool
+    {
+        if (!$this->requireVerifiedEmail) {
+            return false;
+        }
+
+        $user = $this->getUser();
+        if (!$user instanceof User || $user->emailVerified) {
+            return false;
+        }
+
+        $this->logger->info('Session ended: email not verified', [
+            'user_id' => $user->id,
+        ]);
+        $this->logout();
+
+        return true;
+    }
+
+    /**
      * Attempts to authenticate using the remember me cookie.
      *
      * @param string|null $userAgent Current user agent.
@@ -389,6 +438,17 @@ class AuthService
             // Nobody to log in: without this the token would be rotated again on every request.
             $this->rememberTokenManager->revokeToken($parsed['series']);
             $this->sendRememberCookie('', time() - 3600);
+
+            return false;
+        }
+
+        if ($this->requireVerifiedEmail && !$user->emailVerified) {
+            $this->rememberTokenManager->revokeToken($parsed['series']);
+            $this->sendRememberCookie('', time() - 3600);
+            $this->logger->info('Remember me login refused: email not verified', [
+                'user_id' => $user->id,
+                'ip' => $ipAddress,
+            ]);
 
             return false;
         }
