@@ -148,14 +148,14 @@ A config can be built without a base URL, so an app that sends no links needs no
 
 ## Client IP address and trusted proxies
 
-`CrisperCode\Utils\IpAddressHelper` gives the client IP address of a request. PHP-DI can autowire it from `FrameworkConfig`. `AuthMiddleware` uses it for the address on remember-me tokens; for login rate limiting the app passes the address to `AuthService` itself:
+`CrisperCode\Utils\IpAddressHelper` gives the client IP address of a request. PHP-DI can autowire it from `FrameworkConfig`. `AuthMiddleware` uses it for the address on remember-me tokens; for a login the app passes the address to `AuthService` itself:
 
 ```php
-$key = IpAddressHelper::rateLimitKey($ipAddressHelper->getClientIp($request));
-$result = $authService->attemptLogin($email, $password, $key, $rememberMe, $userAgent);
+$ip = $ipAddressHelper->getClientIp($request);
+$result = $authService->attemptLogin($email, $password, $ip, $rememberMe, $userAgent);
 ```
 
-`rateLimitKey()` gives an IPv4 address as it is and an IPv6 address as its /64 network (`2001:db8:1:2::/64`). One IPv6 subscriber can use any address in a /64, so counting full addresses would let them avoid the lockout. Give the same key to `getLockoutSeconds()`. Anything that is not an IP address gives `UNKNOWN_IP`.
+Login attempts, and [other limited actions](#rate-limits-that-are-not-logins), are counted and stored under `IpAddressHelper::rateLimitKey($ip)`: an IPv4 address as it is, an IPv6 address as its /64 network (`2001:db8:1:2::/64`), because one subscriber can use any address in it. Logs and remember-me tokens keep the full address. IPv4 visitors who reach an IPv6-only server through a NAT64 translator (`64:ff9b::/96`) all share one key.
 
 **By default no proxy is trusted.** The client IP is the address of whatever connected to PHP (`REMOTE_ADDR`), and `X-Forwarded-For` and every other forwarded header are ignored, since anyone can send them. An app behind a reverse proxy, a load balancer, a CDN or a tunnel has to say which peers are its proxies:
 
@@ -517,7 +517,8 @@ Two things are the app's to guard:
 ### Upgrading to 0.6.0
 
 - `AuthService::findUserByEmail()` returns `null`, without a query, for an email that is not valid UTF-8, is longer than 254 characters or contains a control character. An app that uses it to check whether an address is taken must validate the format first. `attemptLogin()` treats such an email as invalid credentials: the usual answer, at the usual cost, counted towards the client's lockout.
-- A client address given to `attemptLogin()`, `login()`, `attemptRememberMeLogin()` or `getLockoutSeconds()` that is neither an IP address nor a network key of the form address/prefix length (`2001:db8:1:2::/64`) is recorded as `0.0.0.0`, `AuthService::UNKNOWN_IP_ADDRESS`, and a warning is logged. All such clients share one lockout.
+- `LoginAttemptManager` counts and stores an IPv6 client as its /64 network, also for an app that calls it directly. Lockouts of IPv6 clients that are running at the upgrade are forgotten. An app that reads `login_attempts.ip_address` itself has to look IPv6 addresses up by `IpAddressHelper::rateLimitKey()`. One that calls the manager with a key of its own, such as a hashed address, must pass the IP address instead: every other value shares one count.
+- Client addresses are stored in canonical form. One that is neither an IP address nor a network (`2001:db8:1:2::/64`) is recorded as `IpAddressHelper::UNKNOWN_IP` (`0.0.0.0`), and `AuthService` logs a warning. All such clients share one lockout.
 - A login's attempts are counted under the email the account is stored with, where the database matched the submitted spelling to an account. `attemptLogin()` now looks the user up before it checks the lockout.
 - `AuthService` has a new optional constructor argument, `requireVerifiedEmail`, off by default. Nothing changes until an app turns it on; see "Requiring a verified email". A subclass that overrides the constructor has to pass it on to use it.
 
@@ -687,21 +688,18 @@ Not covered: the app's own Twig globals and the logged-in user (test those with 
 
 ## Rate limits that are not logins
 
-`ThrottleEventManager` limits actions such as registering or asking for a verification email again. Login lockout stays in `LoginAttemptManager` and its own table, so neither can use up or trip the other. Each kind of action is counted three ways: per IP key, per subject (what the action is aimed at, usually the email address a message would go to) and in total.
+`ThrottleEventManager` limits actions such as registering or asking for a verification email again. Login lockout stays in `LoginAttemptManager` and its own table, so neither can use up or trip the other. Each kind of action is counted three ways: per client IP, per subject (what the action is aimed at, usually the email address a message would go to) and in total.
 
 Call `recordIfAllowed()` before acting, and act only when it returns `true`:
 
 ```php
 use CrisperCode\EntityManager\ThrottleEventManager;
-use CrisperCode\Utils\IpAddressHelper;
-
-$ipKey = IpAddressHelper::rateLimitKey($ipAddressHelper->getClientIp($request));
 
 $allowed = $throttleEvents->recordIfAllowed(
     ThrottleEventManager::KIND_REGISTRATION,
-    $ipKey,
+    $ipAddressHelper->getClientIp($request),
     $email,
-    maxEvents: 5,            // from this IP key
+    maxEvents: 5,            // from this client
     minutes: 60,
     maxEventsPerSubject: 3,  // for this address, from anywhere
     maxEventsTotal: 30       // for the whole site
@@ -713,10 +711,10 @@ if (!$allowed) {
 ```
 
 - The kind is one of the `KIND_*` constants or the app's own (`a-z`, `0-9`, `_`, `.`, `-`; up to 32 characters). The window is 1 to 525600 minutes.
-- Behind a proxy, set `trustedProxies` first (see [Client IP address and trusted proxies](#client-ip-address-and-trusted-proxies)), or all visitors share one IP key.
-- Limits are checked in the order IP key, subject, total. Refused requests are not recorded, so a reached limit clears one window after the oldest counted event. Someone who takes each place as it frees can still hold a subject or the total at its limit.
+- Behind a proxy, set `trustedProxies` first (see [Client IP address and trusted proxies](#client-ip-address-and-trusted-proxies)), or all visitors share one limit. IPv6 clients are counted by their /64 network, as for logins.
+- Limits are checked in the order client IP, subject, total. Refused requests are not recorded, so a reached limit clears one window after the oldest counted event. Someone who takes each place as it frees can still hold a subject or the total at its limit.
 - Subjects are only trimmed and lower-cased; `user+tag@` and provider-specific equivalents count separately. **An action that looks up an account by email must count under the stored email**, because MySQL matches `víctim@example.com` to `victim@example.com` and each spelling would get its own limit. For a resend, look the account up with `$user = $authService->findUserByEmail($email)`, pass `$user?->email ?? $email` as the subject, and call `resendVerificationEmail($user->email)` only if `$user` is not null, with the same answer to the visitor either way.
-- Subjects are stored as an unkeyed SHA-256 digest. Anyone who can read the table can test guessed addresses against it, including ones that never registered, and see the IP key. To prevent that, pass `hash_hmac('sha256', strtolower(trim($email)), $key)` as the subject.
+- Subjects are stored as an unkeyed SHA-256 digest. Anyone who can read the table can test guessed addresses against it, including ones that never registered, and see the client IP. To prevent that, pass `hash_hmac('sha256', strtolower(trim($email)), $key)` as the subject.
 - On MySQL and MariaDB the check and the insert run under a per-kind named lock (`GET_LOCK`), so simultaneous requests cannot overshoot. A request that cannot get the lock within two seconds is refused; pass a PSR-3 logger as the third constructor argument to get a warning when that happens. SQLite and PostgreSQL take no lock and can overshoot.
 - `recordIfAllowed()` throws a `LogicException` inside a transaction, where the counts would miss other requests' events. Do not use it with autocommit off: an implicitly opened transaction may not be detected.
 - Schedule `ThrottleEventManager::cleanupOldEvents()` and `LoginAttemptManager::cleanupOldAttempts()`, or the tables grow for ever. Use an age at least as long as the longest window the app checks.
@@ -725,7 +723,7 @@ if (!$allowed) {
 
 Run `schema:sync` before deploying app code that uses `ThrottleEventManager`: it creates `throttle_events` and adds the index `idx_login_attempt_ip_time` to `login_attempts`. Logging in works without it.
 
-`LoginAttemptManager::isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated: they count login attempts, not registrations. Use `recordIfAllowed()` with `KIND_REGISTRATION`. Until then, give them the same IP key as `attemptLogin()`: with a full IPv6 address where logins are counted by `rateLimitKey()`, they find nothing and allow everything.
+`LoginAttemptManager::isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated: they count login attempts, not registrations. Use `recordIfAllowed()` with `KIND_REGISTRATION`.
 
 ## Testing (contributors)
 

@@ -6,11 +6,15 @@ namespace CrisperCode\EntityManager;
 
 use CrisperCode\Attribute\EntityManagerAttribute;
 use CrisperCode\Entity\LoginAttempt;
+use CrisperCode\Utils\IpAddressHelper;
 
 /**
  * Manager for login attempt tracking and rate limiting.
  *
  * Provides methods to record attempts, check rate limits, and cleanup old records.
+ *
+ * IP addresses are counted by IpAddressHelper::rateLimitKey(), so an IPv6 client is its /64 network.
+ * Anything that is not an IP address or network shares one count, with no warning.
  *
  * Queries only login_attempts: logging in must work before schema:sync has created any newer table.
  *
@@ -51,7 +55,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
         /** @var LoginAttempt $attempt */
         $attempt = $this->entityFactory->create(LoginAttempt::class);
         $attempt->email = strtolower(trim($email));
-        $attempt->ipAddress = $ipAddress;
+        $attempt->ipAddress = IpAddressHelper::rateLimitKey($ipAddress);
         $attempt->successful = $successful ? 1 : 0;
         $attempt->setAttemptedAtNow();
         $attempt->save();
@@ -80,7 +84,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
              AND successful = 0
              AND attempted_at > %s",
             $email,
-            $ipAddress,
+            IpAddressHelper::rateLimitKey($ipAddress),
             $cutoff
         );
     }
@@ -108,6 +112,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     public function getLockoutSecondsRemaining(string $email, string $ipAddress): int
     {
         $email = strtolower(trim($email));
+        $ipAddress = IpAddressHelper::rateLimitKey($ipAddress);
         $now = time();
 
         // The WHERE fragments are fixed strings; values only ever travel as query parameters.
@@ -214,7 +219,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
      * @deprecated Counts login attempts, not registrations. Use ThrottleEventManager::getRecentCount()
      *             with ThrottleEventManager::KIND_REGISTRATION.
      *
-     * @param string $ipAddress The IP address or key, exactly as given to AuthService::attemptLogin().
+     * @param string $ipAddress The IP address to check.
      * @param int $minutes How far back to look (in minutes).
      * @return int The number of login attempts.
      */
@@ -226,7 +231,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
             "SELECT COUNT(*) FROM login_attempts 
              WHERE ip_address = %s 
              AND attempted_at > %s",
-            $ipAddress,
+            IpAddressHelper::rateLimitKey($ipAddress),
             $cutoff
         );
     }
@@ -237,7 +242,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
      * @deprecated Counts login attempts, not registrations, so five logins block registration for
      *             an hour. Use ThrottleEventManager::recordIfAllowed() with KIND_REGISTRATION.
      *
-     * @param string $ipAddress The IP address or key, exactly as given to AuthService::attemptLogin().
+     * @param string $ipAddress The IP address to check.
      * @return bool True if registration is allowed.
      */
     public function isRegistrationAllowed(string $ipAddress): bool
@@ -263,7 +268,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
              WHERE email = %s AND ip_address = %s
              AND successful = 0",
             $email,
-            $ipAddress
+            IpAddressHelper::rateLimitKey($ipAddress)
         );
     }
 

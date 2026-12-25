@@ -59,13 +59,34 @@ class IpAddressHelper
 
     /**
      * The key to count an address under when rate limiting: IPv6 by its /64 network, because one
-     * subscriber can use any address in it. Anything that is not an IP address gives UNKNOWN_IP.
+     * subscriber can use any address in it. A key is returned as it is; anything else gives UNKNOWN_IP.
      */
     public static function rateLimitKey(string $ip): string
     {
-        $address = self::canonical($ip) ?? self::UNKNOWN_IP;
+        $address = self::normalise($ip) ?? self::UNKNOWN_IP;
 
-        return str_contains($address, ':') ? (string) IpRange::fromString($address . '/64') : $address;
+        return str_contains($address, ':') && !str_contains($address, '/')
+            ? (string) IpRange::fromString($address . '/64')
+            : $address;
+    }
+
+    /**
+     * An IP address or a network (address/prefix length) in canonical form, which is at most 45 characters.
+     *
+     * @return string|null Null if the string is neither.
+     */
+    public static function normalise(string $ip): ?string
+    {
+        $address = self::canonical($ip);
+        if ($address !== null) {
+            return $address;
+        }
+
+        try {
+            return (string) IpRange::fromString($ip);
+        } catch (\InvalidArgumentException) {
+            return null;
+        }
     }
 
     private function fromSingleHeader(ServerRequestInterface $request, string $header): ?string

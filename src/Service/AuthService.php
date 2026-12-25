@@ -9,6 +9,7 @@ use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\LoginAttemptManager;
 use CrisperCode\EntityManager\RememberTokenManager;
+use CrisperCode\Utils\IpAddressHelper;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -52,17 +53,6 @@ class AuthService
      * The longest an address can be, in characters; the email columns hold 255.
      */
     private const EMAIL_MAX_LENGTH = 254;
-
-    /**
-     * Recorded for any client whose address is neither an IP address nor a network key. They all
-     * share one lockout.
-     */
-    public const UNKNOWN_IP_ADDRESS = '0.0.0.0';
-
-    /**
-     * Length of the ip_address columns in LoginAttempt and RememberToken.
-     */
-    private const IP_ADDRESS_MAX_LENGTH = 45;
 
     private EntityFactory $entityFactory;
     private LoginAttemptManager $loginAttemptManager;
@@ -109,7 +99,7 @@ class AuthService
      *
      * @param string $email The email address.
      * @param string $password The password.
-     * @param string $ipAddress The client IP address.
+     * @param string $ipAddress The client IP address, from IpAddressHelper::getClientIp().
      * @param bool $rememberMe Whether to create a remember me token.
      * @param string|null $userAgent The browser user agent.
      * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int, emailNotVerified?: true}
@@ -705,40 +695,17 @@ class AuthService
      */
     private function storableIpAddress(string $ipAddress): string
     {
-        if (self::isIpAddressOrNetworkKey($ipAddress)) {
-            return $ipAddress;
+        $address = IpAddressHelper::normalise($ipAddress);
+        if ($address !== null) {
+            return $address;
         }
 
         $this->logger->warning('Client address is not an IP address or network key; placeholder recorded', [
             'length' => strlen($ipAddress),
-            'recorded_as' => self::UNKNOWN_IP_ADDRESS,
+            'recorded_as' => IpAddressHelper::UNKNOWN_IP,
         ]);
 
-        return self::UNKNOWN_IP_ADDRESS;
-    }
-
-    /**
-     * A network key is address/prefix length, for an app that counts a whole network, such as an
-     * IPv6 /64, as one client.
-     */
-    private static function isIpAddressOrNetworkKey(string $value): bool
-    {
-        if (strlen($value) > self::IP_ADDRESS_MAX_LENGTH) {
-            return false;
-        }
-
-        if (filter_var($value, FILTER_VALIDATE_IP) !== false) {
-            return true;
-        }
-
-        if (preg_match('/\A(.+)\/(0|[1-9][0-9]{0,2})\z/', $value, $matches) !== 1) {
-            return false;
-        }
-
-        [, $address, $prefixLength] = $matches;
-
-        return filter_var($address, FILTER_VALIDATE_IP) !== false
-            && (int) $prefixLength <= (str_contains($address, ':') ? 128 : 32);
+        return IpAddressHelper::UNKNOWN_IP;
     }
 
     /**

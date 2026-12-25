@@ -7,6 +7,7 @@ namespace CrisperCode\EntityManager;
 use CrisperCode\Attribute\EntityManagerAttribute;
 use CrisperCode\Entity\ThrottleEvent;
 use CrisperCode\EntityFactory;
+use CrisperCode\Utils\IpAddressHelper;
 use MeekroDB;
 use Psr\Log\LoggerInterface;
 
@@ -65,8 +66,8 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      * Refusals are not recorded, so they do not prolong a limit.
      *
      * @param string $kind 1 to 32 characters from a-z, 0-9, '_', '.' and '-'.
-     * @param string $ipKey From IpAddressHelper::rateLimitKey(). Any 1 to 45 printable ASCII characters
-     *                      without spaces are accepted.
+     * @param string $ipKey The address from IpAddressHelper::getClientIp(), counted by its rateLimitKey(). Any
+     *                      other 1 to 45 printable ASCII characters without spaces are a key as given.
      * @param string|null $subject Null or blank for no subject limit. If the action looks up an account by
      *                             email, pass the account's stored email: see hashSubject().
      * @param int|null $maxEventsPerSubject From all IP keys together; null for the same as $maxEvents.
@@ -85,7 +86,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         ?int $maxEventsTotal = null
     ): bool {
         $this->assertValidKind($kind);
-        $this->assertValidIpKey($ipKey);
+        $ipKey = $this->storableIpKey($ipKey);
         $this->assertValidWindow($minutes);
 
         $subjectHash = self::hashSubject($subject);
@@ -131,7 +132,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         int $minutes = self::DEFAULT_WINDOW_MINUTES
     ): int {
         $this->assertValidKind($kind);
-        $this->assertValidIpKey($ipKey);
+        $ipKey = $this->storableIpKey($ipKey);
         $this->assertValidWindow($minutes);
 
         return $this->countForIpKey($kind, $ipKey, $this->cutoff($minutes * 60));
@@ -357,7 +358,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      *
      * @throws \InvalidArgumentException
      */
-    private function assertValidIpKey(string $ipKey): void
+    private function storableIpKey(string $ipKey): string
     {
         if (preg_match('/^[\x21-\x7E]{1,' . ThrottleEvent::IP_KEY_MAX_LENGTH . '}$/D', $ipKey) !== 1) {
             throw new \InvalidArgumentException(
@@ -365,5 +366,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
                 . ' printable ASCII characters without spaces.'
             );
         }
+
+        return IpAddressHelper::normalise($ipKey) === null ? $ipKey : IpAddressHelper::rateLimitKey($ipKey);
     }
 }

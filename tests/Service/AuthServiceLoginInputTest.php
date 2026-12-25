@@ -9,6 +9,7 @@ use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\LoginAttemptManager;
 use CrisperCode\EntityManager\RememberTokenManager;
 use CrisperCode\Service\AuthService;
+use CrisperCode\Utils\IpAddressHelper;
 use MeekroDB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -245,7 +246,7 @@ class AuthServiceLoginInputTest extends TestCase
 
         $this->assertSame(self::FAILURE, $result);
         $this->assertSame(
-            AuthService::UNKNOWN_IP_ADDRESS,
+            IpAddressHelper::UNKNOWN_IP,
             $this->db->queryFirstField('SELECT ip_address FROM login_attempts')
         );
         $this->assertGreaterThan(0, $this->failuresUntilLockedOut(self::EMAIL, $ip));
@@ -259,29 +260,52 @@ class AuthServiceLoginInputTest extends TestCase
         $this->assertTrue($result['success']);
         foreach (['login_attempts', 'remember_tokens'] as $table) {
             $stored = $this->db->queryFirstField('SELECT ip_address FROM %b', $table);
-            $this->assertSame(AuthService::UNKNOWN_IP_ADDRESS, $stored, $table);
+            $this->assertSame(IpAddressHelper::UNKNOWN_IP, $stored, $table);
         }
     }
 
     #[DataProvider('unstorableIpAddresses')]
     public function testLoginAndRememberMeLoginStoreAPlaceholderForSomethingThatIsNotAnIpAddress(string $ip): void
     {
-        $this->assertRememberTokenStores(AuthService::UNKNOWN_IP_ADDRESS, $ip);
-    }
-
-    public function testValidIpAddressesAreStoredAsGiven(): void
-    {
-        $ips = ['203.0.113.10', '2001:db8::1', '::ffff:203.0.113.10'];
-        foreach ($ips as $ip) {
-            $this->authService->attemptLogin('nobody@example.com', 'wrong-password', $ip);
-        }
-
-        $this->assertSame($ips, $this->db->queryFirstColumn('SELECT ip_address FROM login_attempts ORDER BY id'));
-        $this->assertSame([], $this->placeholderWarnings());
+        $this->assertRememberTokenStores(IpAddressHelper::UNKNOWN_IP, $ip);
     }
 
     /**
-     * @return iterable<string, array{string}>
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function validIpAddresses(): iterable
+    {
+        yield 'IPv4' => ['203.0.113.10', '203.0.113.10', '203.0.113.10'];
+        yield 'IPv6' => ['2001:DB8:1:2:0::5', '2001:db8:1:2::5', '2001:db8:1:2::/64'];
+        yield 'IPv4-mapped IPv6' => ['::ffff:203.0.113.10', '203.0.113.10', '203.0.113.10'];
+    }
+
+    #[DataProvider('validIpAddresses')]
+    public function testLoginsAreCountedByKeyWhileTheTokenKeepsTheAddress(string $ip, string $address, string $key): void
+    {
+        $this->authService->attemptLogin(self::EMAIL, 'wrong-password', $ip);
+
+        $this->assertSame($key, $this->db->queryFirstField('SELECT ip_address FROM login_attempts'));
+        $this->assertRememberTokenStores($address, $ip);
+        $this->assertSame([], $this->placeholderWarnings());
+    }
+
+    public function testAnIpv6ClientCannotAvoidTheLockoutByChangingAddressWithinItsNetwork(): void
+    {
+        for ($i = 1; $i <= 5; $i++) {
+            $this->authService->attemptLogin("nobody-{$i}@example.com", 'wrong-password', "2001:db8:1:2::{$i}");
+        }
+
+        $result = $this->authService->attemptLogin(self::EMAIL, self::PASSWORD, '2001:db8:1:2:ffff::6');
+
+        $this->assertFalse($result['success']);
+        $this->assertGreaterThan(0, $result['lockoutSeconds'] ?? 0);
+        $this->assertGreaterThan(0, $this->authService->getLockoutSeconds('other@example.com', '2001:db8:1:2::7'));
+        $this->assertSame(0, $this->authService->getLockoutSeconds('other@example.com', '2001:db8:1:3::1'));
+    }
+
+    /**
+     * @return iterable<string, array{0: string, 1?: string}>
      */
     public static function networkKeys(): iterable
     {
@@ -289,16 +313,23 @@ class AuthServiceLoginInputTest extends TestCase
         yield 'IPv4 network' => ['203.0.113.0/24'];
         yield 'whole IPv6 space' => ['::/0'];
         yield 'single IPv4 host' => ['203.0.113.10/32'];
-        yield 'single IPv6 host, longest form' => ['2001:0db8:0001:0002:0003:0004:0005:0006/128'];
+        yield 'single IPv6 host' => ['2001:db8:1:2:3:4:5:6/128'];
+        yield 'host bits and case' => ['2001:DB8:1:2::9/64', '2001:db8:1:2::/64'];
+        yield 'longer than the column as given' => [
+            '0000:0000:0000:0000:0000:ffff:203.100.113.210/128',
+            '203.100.113.210/32',
+        ];
     }
 
     #[DataProvider('networkKeys')]
-    public function testANetworkKeyIsStoredAsGiven(string $key): void
+    public function testANetworkKeyIsStoredInCanonicalForm(string $key, ?string $canonical = null): void
     {
-        $this->assertSame(self::FAILURE, $this->authService->attemptLogin(self::EMAIL, 'wrong-password', $key));
-        $this->assertSame($key, $this->db->queryFirstField('SELECT ip_address FROM login_attempts'));
+        $canonical ??= $key;
 
-        $this->assertRememberTokenStores($key, $key);
+        $this->assertSame(self::FAILURE, $this->authService->attemptLogin(self::EMAIL, 'wrong-password', $key));
+        $this->assertSame($canonical, $this->db->queryFirstField('SELECT ip_address FROM login_attempts'));
+
+        $this->assertRememberTokenStores($canonical, $key);
         $this->assertSame([], $this->placeholderWarnings());
     }
 
@@ -326,7 +357,6 @@ class AuthServiceLoginInputTest extends TestCase
         yield 'signed prefix' => ['1.2.3.4/+8'];
         yield 'prefix followed by a line break' => ["1.2.3.4/8\n"];
         yield 'two prefixes' => ['1.2.3.4/8/8'];
-        yield 'over the column length' => ['0000:0000:0000:0000:0000:ffff:203.100.113.210/128'];
     }
 
     #[DataProvider('malformedNetworkKeys')]
@@ -335,7 +365,7 @@ class AuthServiceLoginInputTest extends TestCase
         $this->authService->attemptLogin(self::EMAIL, 'wrong-password', $key);
 
         $this->assertSame(
-            AuthService::UNKNOWN_IP_ADDRESS,
+            IpAddressHelper::UNKNOWN_IP,
             $this->db->queryFirstField('SELECT ip_address FROM login_attempts')
         );
     }
@@ -347,7 +377,7 @@ class AuthServiceLoginInputTest extends TestCase
 
         $warnings = $this->placeholderWarnings();
         $this->assertCount(1, $warnings);
-        $this->assertSame(['length' => strlen($ip), 'recorded_as' => AuthService::UNKNOWN_IP_ADDRESS], $warnings[0]);
+        $this->assertSame(['length' => strlen($ip), 'recorded_as' => IpAddressHelper::UNKNOWN_IP], $warnings[0]);
         foreach ($this->logger->records as $record) {
             if ($ip !== '') {
                 $this->assertNotContains($ip, $record['context']);
