@@ -8,9 +8,6 @@ use CrisperCode\Utils\IpRange;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
-/**
- * Tests for IpRange.
- */
 class IpRangeTest extends TestCase
 {
     #[DataProvider('containsCases')]

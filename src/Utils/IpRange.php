@@ -17,10 +17,7 @@ final class IpRange implements \Stringable
 {
     private const IPV4_MAPPED_PREFIX = "\0\0\0\0\0\0\0\0\0\0\xff\xff";
 
-    /**
-     * @param string $network Packed network address, host bits cleared.
-     * @param int $prefixLength Number of leading bits an address must share with the network.
-     */
+    /** @param string $network Packed, host bits cleared. */
     private function __construct(
         private readonly string $network,
         private readonly int $prefixLength
@@ -54,7 +51,7 @@ final class IpRange implements \Stringable
         }
 
         if (self::isIpv4Mapped($address)) {
-            // A shorter prefix would also cover IPv6 space outside the mapped block, which an IPv4 range cannot say.
+            // A shorter prefix would also cover IPv6 space outside the mapped block.
             if ($prefixLength < 96) {
                 throw new \InvalidArgumentException(
                     sprintf('"%s" is an IPv4-mapped range; its prefix length must be 96 or more.', $range)
@@ -67,9 +64,7 @@ final class IpRange implements \Stringable
         return new self($address & self::mask(strlen($address), $prefixLength), $prefixLength);
     }
 
-    /**
-     * Whether the address lies in this range. Anything that is not an IP address does not.
-     */
+    /** False for anything that is not an IP address. */
     public function contains(string $ip): bool
     {
         $address = self::pack($ip);
@@ -116,7 +111,7 @@ final class IpRange implements \Stringable
 
     private static function isIpv4Mapped(string $address): bool
     {
-        return strlen($address) === 16 && str_starts_with($address, self::IPV4_MAPPED_PREFIX);
+        return str_starts_with($address, self::IPV4_MAPPED_PREFIX);
     }
 
     private static function mask(int $bytes, int $prefixLength): string

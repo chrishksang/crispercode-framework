@@ -10,33 +10,18 @@ use Psr\Http\Message\ServerRequestInterface;
 /**
  * Works out the client IP address of a request.
  *
- * The peer address (REMOTE_ADDR) is the only address a client cannot choose, so it is the
- * answer unless the peer is one of the trusted proxies in FrameworkConfig. With no trusted
- * proxies configured, which is the default, forwarded headers are never read.
+ * A client can send any forwarded header, so they are read only when the peer (REMOTE_ADDR) is a
+ * trusted proxy. X-Forwarded-For is read from the right because entries left of the first untrusted
+ * one were supplied by the client. A header that cannot be resolved gives the peer address.
  *
- * When the peer is a trusted proxy:
- * - If a client-IP header is configured (for example `Cf-Connecting-Ip`), that header alone
- *   is read. It must hold exactly one IP address; otherwise the peer address is returned.
- * - Otherwise `X-Forwarded-For` is read from the right. Entries that are trusted proxies are
- *   skipped and the first entry that is not is returned; entries further left were supplied
- *   by the client and are never read. An entry that is not an IP address ends the walk and
- *   the peer address is returned. If every entry is a trusted proxy, the leftmost is returned.
- *
- * An entry is judged only by whether it is a trusted proxy, never by being a private or
- * reserved address: a client on a private network is returned as it is.
- *
- * Returned addresses are in canonical form, IPv4-mapped IPv6 as IPv4.
+ * Private and reserved addresses are not special: a client on a private network is returned as it is.
  *
  * @package CrisperCode\Utils
  */
 class IpAddressHelper
 {
-    /**
-     * Returned when the request has no peer IP address, as under the CLI or behind a unix socket.
-     */
+    /** Returned when there is no peer IP address, as under the CLI or behind a unix socket. */
     public const UNKNOWN_IP = '0.0.0.0';
-
-    private const FORWARDED_FOR_HEADER = 'X-Forwarded-For';
 
     /** @var list<IpRange> */
     private array $trustedProxies;
@@ -50,10 +35,7 @@ class IpAddressHelper
     }
 
     /**
-     * Gets the client IP address of a request, for rate limiting and audit records.
-     *
-     * @param ServerRequestInterface $request The HTTP request.
-     * @return string The client IP address, or UNKNOWN_IP if the request has no peer address.
+     * @return string In canonical form, IPv4-mapped IPv6 as IPv4; UNKNOWN_IP if there is no peer address.
      */
     public function getClientIp(ServerRequestInterface $request): string
     {
@@ -76,29 +58,14 @@ class IpAddressHelper
     }
 
     /**
-     * Gets the key to count an address under when rate limiting.
-     *
-     * An IPv4 address is its own key. An IPv6 address is keyed on its /64 network
-     * (`2001:db8:1:2::/64`), since one subscriber normally holds at least a whole /64 and
-     * can pick any address in it. A string that is not an IP address gives UNKNOWN_IP, so the
-     * key is always short enough for a column sized for an address.
-     *
-     * @param string $ip An IP address, as returned by getClientIp().
-     * @return string The rate-limit key.
+     * The key to count an address under when rate limiting: IPv6 by its /64 network, because one
+     * subscriber can use any address in it. Anything that is not an IP address gives UNKNOWN_IP.
      */
     public static function rateLimitKey(string $ip): string
     {
-        $address = IpRange::pack($ip);
+        $address = self::canonical($ip) ?? self::UNKNOWN_IP;
 
-        if ($address === null) {
-            return self::UNKNOWN_IP;
-        }
-
-        if (strlen($address) === 4) {
-            return (string) inet_ntop($address);
-        }
-
-        return inet_ntop(substr($address, 0, 8) . str_repeat("\0", 8)) . '/64';
+        return str_contains($address, ':') ? (string) IpRange::fromString($address . '/64') : $address;
     }
 
     private function fromSingleHeader(ServerRequestInterface $request, string $header): ?string
@@ -110,11 +77,7 @@ class IpAddressHelper
 
     private function fromForwardedFor(ServerRequestInterface $request): ?string
     {
-        if (!$request->hasHeader(self::FORWARDED_FOR_HEADER)) {
-            return null;
-        }
-
-        $entries = explode(',', $request->getHeaderLine(self::FORWARDED_FOR_HEADER));
+        $entries = explode(',', $request->getHeaderLine('X-Forwarded-For'));
         $client = null;
 
         foreach (array_reverse($entries) as $entry) {
@@ -139,9 +102,7 @@ class IpAddressHelper
         return false;
     }
 
-    /**
-     * @return string|null The address in canonical form, or null if the string is not an IP address.
-     */
+    /** @return string|null Null if the string is not an IP address. */
     private static function canonical(string $ip): ?string
     {
         $address = IpRange::pack($ip);

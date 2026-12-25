@@ -8,9 +8,6 @@ use CrisperCode\Config\FrameworkConfig;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
-/**
- * Tests for the trusted-proxy and client-IP-header settings of FrameworkConfig.
- */
 class FrameworkConfigClientIpTest extends TestCase
 {
     private const ENV_KEYS = ['TRUSTED_PROXIES', 'CLIENT_IP_HEADER'];
@@ -99,11 +96,33 @@ class FrameworkConfigClientIpTest extends TestCase
         new FrameworkConfig(rootPath: '/tmp', clientIpHeader: 'Cf-Connecting-Ip');
     }
 
-    public function testFromEnvironmentTrustsNoProxyWhenUnset(): void
+    /**
+     * @return array<string, array{array<string, string>, list<string>}>
+     */
+    public static function unsetOrBlankVariables(): array
     {
+        return [
+            'both unset' => [[], []],
+            'both blank' => [['TRUSTED_PROXIES' => '  ', 'CLIENT_IP_HEADER' => ''], []],
+            'header blank' => [
+                ['TRUSTED_PROXIES' => '172.16.0.0/12', 'CLIENT_IP_HEADER' => "  \t "],
+                ['172.16.0.0/12'],
+            ],
+        ];
+    }
+
+    /**
+     * @param array<string, string> $env
+     * @param list<string> $expectedProxies
+     */
+    #[DataProvider('unsetOrBlankVariables')]
+    public function testFromEnvironmentTreatsBlankValuesAsUnset(array $env, array $expectedProxies): void
+    {
+        $_ENV = $env + $_ENV;
+
         $config = FrameworkConfig::fromEnvironment('/tmp');
 
-        $this->assertSame([], $config->getTrustedProxies());
+        $this->assertSame($expectedProxies, array_map(strval(...), $config->getTrustedProxies()));
         $this->assertNull($config->getClientIpHeader());
     }
 
@@ -121,52 +140,31 @@ class FrameworkConfigClientIpTest extends TestCase
         $this->assertSame('Cf-Connecting-Ip', $config->getClientIpHeader());
     }
 
-    public function testFromEnvironmentTreatsBlankValuesAsUnset(): void
+    /**
+     * @return array<string, array{array<string, string>, string}>
+     */
+    public static function refusedVariables(): array
     {
-        $_ENV['TRUSTED_PROXIES'] = '  ';
-        $_ENV['CLIENT_IP_HEADER'] = '';
-
-        $config = FrameworkConfig::fromEnvironment('/tmp');
-
-        $this->assertSame([], $config->getTrustedProxies());
-        $this->assertNull($config->getClientIpHeader());
+        return [
+            'header without proxies' => [['CLIENT_IP_HEADER' => 'Cf-Connecting-Ip'], 'trusted proxies'],
+            'list of headers' => [
+                ['TRUSTED_PROXIES' => '172.16.0.0/12', 'CLIENT_IP_HEADER' => 'Cf-Connecting-Ip, X-Real-IP'],
+                'Cf-Connecting-Ip, X-Real-IP',
+            ],
+            'malformed proxy' => [['TRUSTED_PROXIES' => '172.16.0.0/12, private_ranges'], 'private_ranges'],
+        ];
     }
 
-    public function testFromEnvironmentRejectsClientIpHeaderWithoutTrustedProxies(): void
+    /**
+     * @param array<string, string> $env
+     */
+    #[DataProvider('refusedVariables')]
+    public function testFromEnvironmentRefuses(array $env, string $message): void
     {
-        $_ENV['CLIENT_IP_HEADER'] = 'Cf-Connecting-Ip';
+        $_ENV = $env + $_ENV;
 
         $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('trusted proxies');
-
-        FrameworkConfig::fromEnvironment('/tmp');
-    }
-
-    public function testFromEnvironmentTreatsBlankClientIpHeaderAsUnset(): void
-    {
-        $_ENV['TRUSTED_PROXIES'] = '172.16.0.0/12';
-        $_ENV['CLIENT_IP_HEADER'] = "  \t ";
-
-        $this->assertNull(FrameworkConfig::fromEnvironment('/tmp')->getClientIpHeader());
-    }
-
-    public function testFromEnvironmentDoesNotSplitClientIpHeaderOnCommas(): void
-    {
-        $_ENV['TRUSTED_PROXIES'] = '172.16.0.0/12';
-        $_ENV['CLIENT_IP_HEADER'] = 'Cf-Connecting-Ip, X-Real-IP';
-
-        $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('Cf-Connecting-Ip, X-Real-IP');
-
-        FrameworkConfig::fromEnvironment('/tmp');
-    }
-
-    public function testFromEnvironmentRejectsMalformedTrustedProxy(): void
-    {
-        $_ENV['TRUSTED_PROXIES'] = '172.16.0.0/12, private_ranges';
-
-        $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('private_ranges');
+        $this->expectExceptionMessage($message);
 
         FrameworkConfig::fromEnvironment('/tmp');
     }

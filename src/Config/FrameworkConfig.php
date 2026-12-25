@@ -99,10 +99,9 @@ class FrameworkConfig
      * @param string|null $clientIpHeader A header in which the trusted proxies send the client address as a
      *     single value, such as `Cf-Connecting-Ip`. Null reads `X-Forwarded-For` instead.
      *
-     * @throws \InvalidArgumentException If the environment is not supported, the system master key is empty or the
-     *                                   base URL is not valid.
-     * @throws \InvalidArgumentException If a trusted proxy is not an address or CIDR range, the header name
-     *     is not a valid header name, or a header is named while no proxy is trusted.
+     * @throws \InvalidArgumentException If the environment is not supported, the system master key is empty, the
+     *                                   base URL, a trusted proxy or the client IP header name is not valid, or
+     *                                   a client IP header is given without trusted proxies.
      */
     public function __construct(
         string $rootPath,
@@ -178,7 +177,7 @@ class FrameworkConfig
                 sprintf('Client IP header "%s" is not a valid HTTP header name.', $clientIpHeader)
             );
         }
-        // The header is read only from a trusted peer, so alone it would leave every client keyed as the proxy.
+        // Without a trusted proxy the header is never read, and every client would share the proxy's address
         if ($clientIpHeader !== null && $this->trustedProxies === []) {
             throw new \InvalidArgumentException(sprintf(
                 'Client IP header "%s" is set but no trusted proxies are, so it would never be read. ' .
@@ -196,8 +195,7 @@ class FrameworkConfig
      * Reads $_ENV, then $_SERVER, and for ENVIRONMENT alone then getenv(). An unset or empty ENVIRONMENT means
      * production.
      *
-     * TRUSTED_PROXIES is a comma-separated list of addresses or CIDR ranges and
-     * CLIENT_IP_HEADER one header name; each counts as unset when blank.
+     * TRUSTED_PROXIES is comma-separated; CLIENT_IP_HEADER is one name. Blank means unset.
      *
      * @throws \InvalidArgumentException If the constructor refuses a value.
      */
@@ -396,9 +394,7 @@ class FrameworkConfig
         return $this->baseUrl;
     }
 
-    /**
-     * @return list<IpRange> The reverse proxies whose forwarded client address is believed.
-     */
+    /** @return list<IpRange> */
     public function getTrustedProxies(): array
     {
         return $this->trustedProxies;

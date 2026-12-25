@@ -11,9 +11,6 @@ use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
 use Slim\Psr7\Factory\ServerRequestFactory;
 
-/**
- * Tests for IpAddressHelper.
- */
 class IpAddressHelperTest extends TestCase
 {
     private const DOCKER = ['172.16.0.0/12'];
@@ -229,7 +226,7 @@ class IpAddressHelperTest extends TestCase
 
     public function testSingleHeaderValueIsTrimmed(): void
     {
-        // A mock, because slim/psr7 trims header values itself and would hide a missing trim here.
+        // A mock, because slim/psr7 trims header values itself
         $request = $this->createMock(ServerRequestInterface::class);
         $request->method('getServerParams')->willReturn(['REMOTE_ADDR' => '172.18.0.1']);
         $request->method('getHeader')->with('Cf-Connecting-Ip')->willReturn(["  203.0.113.9\t"]);
