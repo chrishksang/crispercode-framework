@@ -54,6 +54,10 @@ PHP needs the `mbstring` extension, and MeekroDB has to be 3.1.6 or later.
 - A timed-out job is claimed ahead of pending jobs of lower priority.
 - A completed job no longer keeps the `error` of an earlier attempt.
 - `QueueJobManager` takes a `LoggerInterface` as its third argument. Autowiring handles it; a definition that builds it by hand has to pass it.
+- A worker that overran its timeout can no longer change a job another worker has taken over. If `queue:work` logs the warning `Job no longer held by this worker`, instead of `Job completed` or `Job failed`, raise `--timeout`.
+- `complete()`, `fail()` and `release()` of `QueueBackendInterface` take the `QueueJobData` from `claim()` instead of the job id, and return `false`, not an exception, if the worker no longer holds the job or it is gone. `fail()` has no `$maxAttempts`: the job's own `max_attempts` applies. Update code that calls or implements them.
+- `markCompleted()`, `markFailed()` and `releaseJob()` of `QueueJobManager` return the same `bool` and write only their own columns. They act only on a job that is being processed: to retry a failed job or cancel a pending one, update its row with a query.
+- Do not `save()` a job that a worker holds: it writes every column, and can take the job back from a worker that has taken it over. Update other columns with a query.
 
 **Overridden methods**
 
