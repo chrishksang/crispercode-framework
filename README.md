@@ -155,7 +155,7 @@ $ip = $ipAddressHelper->getClientIp($request);
 $result = $authService->attemptLogin($email, $password, $ip, $rememberMe, $userAgent);
 ```
 
-Login attempts are counted, and stored in `login_attempts`, under `IpAddressHelper::rateLimitKey($ip)`: an IPv4 address as it is, an IPv6 address as its /64 network (`2001:db8:1:2::/64`), because one subscriber can use any address in it. Logs and remember-me tokens keep the full address. Use the same key for the app's own limits (see [Rate limits that are not logins](#rate-limits-that-are-not-logins)).
+Login attempts are counted, and stored in `login_attempts`, under `IpAddressHelper::rateLimitKey($ip)`: an IPv4 address as it is, an IPv6 address as its /64 network (`2001:db8:1:2::/64`), because one subscriber can use any address in it. Logs and remember-me tokens keep the full address. IPv4 visitors who reach an IPv6-only server through a NAT64 translator (`64:ff9b::/96`) all share one key. Use the same key for the app's own limits (see [Rate limits that are not logins](#rate-limits-that-are-not-logins)).
 
 **By default no proxy is trusted.** The client IP is the address of whatever connected to PHP (`REMOTE_ADDR`), and `X-Forwarded-For` and every other forwarded header are ignored, since anyone can send them. An app behind a reverse proxy, a load balancer, a CDN or a tunnel has to say which peers are its proxies:
 
@@ -505,7 +505,7 @@ Two things are the app's to guard:
 ### Upgrading to 0.6.0
 
 - `AuthService::findUserByEmail()` returns `null`, without a query, for an email that is not valid UTF-8, is longer than 254 characters or contains a control character. An app that uses it to check whether an address is taken must validate the format first. `attemptLogin()` treats such an email as invalid credentials: the usual answer, at the usual cost, counted towards the client's lockout.
-- `LoginAttemptManager` counts and stores an IPv6 client as its /64 network, also for an app that calls it directly. Lockouts of IPv6 clients that are running at the upgrade are forgotten. An app that reads `login_attempts.ip_address` itself has to look IPv6 addresses up by `IpAddressHelper::rateLimitKey()`.
+- `LoginAttemptManager` counts and stores an IPv6 client as its /64 network, also for an app that calls it directly. Lockouts of IPv6 clients that are running at the upgrade are forgotten. An app that reads `login_attempts.ip_address` itself has to look IPv6 addresses up by `IpAddressHelper::rateLimitKey()`. One that calls the manager with a key of its own, such as a hashed address, must pass the IP address instead: every other value shares one count.
 - Client addresses are stored in canonical form. One that is neither an IP address nor a network (`2001:db8:1:2::/64`) is recorded as `IpAddressHelper::UNKNOWN_IP` (`0.0.0.0`), and `AuthService` logs a warning. All such clients share one lockout.
 - A login's attempts are counted under the email the account is stored with, where the database matched the submitted spelling to an account. `attemptLogin()` now looks the user up before it checks the lockout.
 - `AuthService` has a new optional constructor argument, `requireVerifiedEmail`, off by default. Nothing changes until an app turns it on; see "Requiring a verified email". A subclass that overrides the constructor has to pass it on to use it.

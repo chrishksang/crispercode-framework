@@ -14,6 +14,7 @@ use CrisperCode\Utils\IpAddressHelper;
  * Provides methods to record attempts, check rate limits, and cleanup old records.
  *
  * IP addresses are counted by IpAddressHelper::rateLimitKey(), so an IPv6 client is its /64 network.
+ * Anything that is not an IP address or network shares one count, with no warning.
  *
  * Queries only login_attempts: logging in must work before schema:sync has created any newer table.
  *
