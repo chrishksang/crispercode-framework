@@ -290,14 +290,30 @@ class IpAddressHelperTest extends TestCase
         }
     }
 
+    public function testAnErrorHandlerThatThrowsDoesNotTurnTheWarningIntoAFailure(): void
+    {
+        $logger = new RecordingLogger();
+        $helper = new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp', cachePath: '/nonexistent'), $logger);
+
+        set_error_handler(static fn (int $level, string $message): never => throw new \ErrorException($message));
+        try {
+            $ip = $helper->getClientIp(self::request('172.18.0.1', ['X-Forwarded-For' => '203.0.113.9']));
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame('172.18.0.1', $ip);
+        $this->assertCount(1, $logger->records);
+    }
+
     public function testAProxyThatIsNotTrustedIsReportedOnceAnHourAcrossRequests(): void
     {
         $cache = sys_get_temp_dir() . '/ip-helper-' . bin2hex(random_bytes(6));
         mkdir($cache);
         $logger = new RecordingLogger();
         // A new helper each time, as under PHP-FPM.
-        $request = static fn (): string => (new IpAddressHelper(
-            new FrameworkConfig(rootPath: '/tmp', cachePath: $cache),
+        $request = static fn (string ...$trusted): string => (new IpAddressHelper(
+            new FrameworkConfig(rootPath: '/tmp', cachePath: $cache, trustedProxies: $trusted),
             $logger
         ))->getClientIp(self::request('172.18.0.1', ['X-Forwarded-For' => '203.0.113.9']));
 
@@ -311,6 +327,10 @@ class IpAddressHelperTest extends TestCase
             clearstatcache();
             $request();
             $this->assertCount(2, $logger->records);
+
+            // Settings that are changed and still wrong are reported at once.
+            $request('10.0.0.0/8');
+            $this->assertCount(3, $logger->records);
         } finally {
             array_map(unlink(...), glob($cache . '/*') ?: []);
             rmdir($cache);

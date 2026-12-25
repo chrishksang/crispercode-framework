@@ -30,13 +30,15 @@ class IpAddressHelper
     private ?string $clientIpHeader;
 
     private readonly string $warningMarker;
-    private bool $warned = false;
+    private int $nextWarning = 0;
 
     public function __construct(FrameworkConfig $config, private readonly LoggerInterface $logger)
     {
         $this->trustedProxies = $config->getTrustedProxies();
         $this->clientIpHeader = $config->getClientIpHeader();
-        $this->warningMarker = $config->getCachePath() . '/untrusted-proxy-warning';
+        // Named after the setting, so that one changed and still wrong is reported at once
+        $this->warningMarker = $config->getCachePath() . '/untrusted-proxy-'
+            . hash('xxh32', implode(',', $this->trustedProxies));
     }
 
     /**
@@ -126,16 +128,20 @@ class IpAddressHelper
     private function warnOfUntrustedProxy(ServerRequestInterface $request, string $peer): void
     {
         $public = filter_var($peer, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
-        if ($this->warned || $public || !$request->hasHeader('X-Forwarded-For')) {
+        if (time() < $this->nextWarning || $public || !$request->hasHeader('X-Forwarded-For')) {
             return;
         }
 
-        $this->warned = true;
+        $this->nextWarning = time() + 3600;
         // A file, because under PHP-FPM nothing else outlives the request. Without a cache directory, it repeats.
-        if ((int) @filemtime($this->warningMarker) > time() - 3600) {
-            return;
+        try {
+            if ((int) @filemtime($this->warningMarker) > time() - 3600) {
+                return;
+            }
+            @touch($this->warningMarker);
+        } catch (\Throwable) {
+            // An app's error handler may throw in spite of the @.
         }
-        @touch($this->warningMarker);
 
         $this->logger->warning(
             'X-Forwarded-For was ignored, as its sender is not a trusted proxy. If it is this app\'s proxy, add it to'
