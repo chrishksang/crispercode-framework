@@ -17,8 +17,7 @@ use Psr\Log\LoggerInterface;
 use Tests\CrisperCode\Fixtures\RecordingLogger;
 
 /**
- * Tests for ThrottleEventManager, against a real SQLite database with the
- * login attempts table alongside: the point is which rows each limit counts.
+ * Runs on real SQLite with login_attempts alongside, to show which rows each limit counts.
  */
 class ThrottleEventManagerTest extends TestCase
 {
@@ -364,16 +363,6 @@ class ThrottleEventManagerTest extends TestCase
         $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', self::SUBJECT_A, 10, 15, 3));
     }
 
-    public function testRecordIfAllowedRejectsAnInvalidKindWithoutRecording(): void
-    {
-        try {
-            $this->manager->recordIfAllowed('Not A Kind', self::IP_A, self::SUBJECT_A);
-            $this->fail('Expected an InvalidArgumentException.');
-        } catch (\InvalidArgumentException) {
-            $this->assertSame(0, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
-        }
-    }
-
     public function testCleanupOldEventsRemovesOnlyOldRowsAndReturnsTheirCount(): void
     {
         $this->insertEvents(ThrottleEventManager::KIND_REGISTRATION, self::IP_A, 3, 25 * 3600);
@@ -396,23 +385,20 @@ class ThrottleEventManagerTest extends TestCase
             'too long for the column' => [str_repeat('a', 33)],
             'upper case' => ['Registration'],
             'whitespace' => ['password reset'],
+            'upper case and whitespace' => ['Not A Kind'],
         ];
     }
 
     #[DataProvider('invalidKindProvider')]
     public function testKindsThatWouldNotStoreAndCompareExactlyAreRejected(string $kind): void
     {
-        $this->expectException(\InvalidArgumentException::class);
+        $this->assertEachIsRejected([
+            fn (): mixed => $this->manager->recordIfAllowed($kind, self::IP_A, self::SUBJECT_A),
+            fn (): mixed => $this->manager->recordEvent($kind, self::IP_A),
+            fn (): mixed => $this->manager->isAllowed($kind, self::IP_A),
+        ]);
 
-        $this->manager->recordEvent($kind, self::IP_A);
-    }
-
-    #[DataProvider('invalidKindProvider')]
-    public function testInvalidKindsAreRejectedWhenCounting(string $kind): void
-    {
-        $this->expectException(\InvalidArgumentException::class);
-
-        $this->manager->isAllowed($kind, self::IP_A);
+        $this->assertSame(0, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
     }
 
     public function testTheKindCountCoversEveryIpAndSubjectOfThatKindOnly(): void
@@ -683,7 +669,7 @@ class ThrottleEventManagerTest extends TestCase
     #[DataProvider('invalidWindowProvider')]
     public function testAWindowOutsideOneMinuteToOneYearIsRejectedByEveryMethodThatTakesOne(int $minutes): void
     {
-        $calls = [
+        $this->assertEachIsRejected([
             fn (): mixed => $this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A, 5, $minutes),
             fn (): mixed => $this->manager->getRecentCount(self::RESEND, self::IP_A, $minutes),
             fn (): mixed => $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A, $minutes),
@@ -692,15 +678,7 @@ class ThrottleEventManagerTest extends TestCase
             fn (): mixed => $this->manager->isAllowed(self::RESEND, self::IP_A, 5, $minutes),
             fn (): mixed => $this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A, 5, $minutes),
             fn (): mixed => $this->manager->isAllowedForKind(self::RESEND, 5, $minutes),
-        ];
-
-        foreach ($calls as $i => $call) {
-            try {
-                $call();
-                $this->fail("Call {$i} accepted a window of {$minutes} minutes.");
-            } catch (\InvalidArgumentException) {
-            }
-        }
+        ]);
 
         $this->assertSame(0, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
     }
@@ -732,20 +710,12 @@ class ThrottleEventManagerTest extends TestCase
     public function testAnIpKeyTheColumnCouldNotStoreAndCompareExactlyIsRejectedBeforeAnyQuery(string $ipKey): void
     {
         $statements = $this->logStatements($this->db);
-        $calls = [
+        $this->assertEachIsRejected([
             fn (): mixed => $this->manager->recordIfAllowed(self::RESEND, $ipKey, self::SUBJECT_A),
             fn (): mixed => $this->manager->recordEvent(self::RESEND, $ipKey),
             fn (): mixed => $this->manager->getRecentCount(self::RESEND, $ipKey),
             fn (): mixed => $this->manager->isAllowed(self::RESEND, $ipKey),
-        ];
-
-        foreach ($calls as $i => $call) {
-            try {
-                $call();
-                $this->fail("Call {$i} accepted the IP key.");
-            } catch (\InvalidArgumentException) {
-            }
-        }
+        ]);
 
         $this->assertCount(0, $statements);
     }
@@ -896,8 +866,7 @@ class ThrottleEventManagerTest extends TestCase
 
         $this->assertSame(20001, $this->manager->cleanupOldEvents());
 
-        // Each batch is picked by its ids first: a delete with the pick as a subquery scans the
-        // whole table on MariaDB 10.8.
+        // Ids first: the subquery form scans the table on MariaDB 10.8.
         $this->assertSame(
             ['SELECT id', 'DELETE', 'SELECT id', 'DELETE', 'SELECT id', 'DELETE'],
             $this->statementKinds($statements)
@@ -906,6 +875,21 @@ class ThrottleEventManagerTest extends TestCase
             $this->assertSame(1, preg_match_all('/\b(SELECT|DELETE)\b/', $query));
         }
         $this->assertSame(2, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
+    }
+
+    /**
+     * @param list<\Closure(): mixed> $calls
+     */
+    private function assertEachIsRejected(array $calls): void
+    {
+        foreach ($calls as $i => $call) {
+            try {
+                $call();
+            } catch (\InvalidArgumentException) {
+                continue;
+            }
+            $this->fail("Call {$i} was accepted.");
+        }
     }
 
     /**
@@ -992,10 +976,9 @@ class ThrottleEventManagerTest extends TestCase
         $schemaManager->syncTable(ThrottleEvent::class);
         $pdo->reportMysql = true;
 
-        /** @var \ArrayObject<int, array{string, list<mixed>}> $statements */
-        $statements = new \ArrayObject();
-        $db->addHook('pre_run', function (array $args) use ($lockResult, $statements, &$staleHolds): ?array {
-            $statements[] = [trim((string) $args['query']), array_values($args['params'])];
+        // Registered before the hook below, so it sees the SQL as sent
+        $statements = $this->logStatements($db);
+        $db->addHook('pre_run', function (array $args) use ($lockResult, &$staleHolds): ?array {
             if (str_contains((string) $args['query'], 'IS_USED_LOCK(')) {
                 return [$staleHolds-- > 0 ? 'SELECT 1' : 'SELECT NULL', []];
             }

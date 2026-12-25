@@ -14,8 +14,7 @@ use Psr\Log\LoggerInterface;
  * Rate limits for actions other than logging in. Each kind of action is counted on its own: per IP
  * key, per subject (what the action is aimed at, typically an email address) and in total.
  *
- * Only recordIfAllowed() checks and records as one step; the separate isAllowed…() and
- * recordEvent() calls are not atomic together.
+ * Only recordIfAllowed() checks and records atomically.
  *
  * @extends EntityManagerBase<ThrottleEvent>
  */
@@ -33,14 +32,11 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      */
     public const MAX_WINDOW_MINUTES = 525600;
 
-    private const IP_KEY_MAX_LENGTH = 45;
-
     private const CLEANUP_BATCH_SIZE = 10000;
 
     /**
-     * Named locks are server-wide and their names are capped at 64 characters, so the name is a
-     * digest of the database and the kind. A connection with no default database must still get a
-     * name: GET_LOCK(NULL) is an error, which would refuse every call.
+     * Lock names are server-wide and at most 64 characters, hence a digest of database and kind.
+     * COALESCE because GET_LOCK(NULL) is an error, which would refuse every call.
      */
     private const LOCK_NAME_SQL = "CONCAT('throttle:', SHA1(CONCAT(COALESCE(DATABASE(), ''), ':', %s)))";
 
@@ -48,41 +44,33 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
 
     private const MAX_LOCK_RELEASES = 5;
 
-    private ?LoggerInterface $logger;
-
     /**
-     * @param LoggerInterface|null $logger Told when a request is refused for want of the lock,
-     *                                     which is otherwise indistinguishable from a reached limit.
+     * @param LoggerInterface|null $logger Warned when a request is refused because the lock was not obtained.
      */
-    public function __construct(MeekroDB $db, EntityFactory $entityFactory, ?LoggerInterface $logger = null)
-    {
+    public function __construct(
+        MeekroDB $db,
+        EntityFactory $entityFactory,
+        private ?LoggerInterface $logger = null
+    ) {
         parent::__construct($db, $entityFactory);
-
-        $this->logger = $logger;
     }
 
     /**
      * Records the event if every limit allows it. Act only when this returns true.
      *
-     * Atomic on MySQL and MariaDB, where a per-kind named lock is held around the counts and the
-     * insert; a lock not obtained within two seconds is a refusal. On SQLite and PostgreSQL no lock
-     * is taken, so requests from separate processes at the same moment can overshoot a limit.
+     * Atomic on MySQL and MariaDB, under a per-kind named lock; failing to get it within two seconds is
+     * a refusal. Other drivers take no lock, so simultaneous requests can overshoot a limit.
      *
-     * A transaction is refused on every driver, but one opened implicitly (autocommit off, no
-     * statement run yet) cannot be seen: do not use the manager on such a connection.
+     * Do not use on a connection with autocommit off: a transaction it opens implicitly is not
+     * detected until a statement has run.
      *
-     * A refusal is not recorded, so a limit that was reached clears one window after the oldest
-     * counted event. That does not stop someone holding a subject or the total at its limit by
-     * taking each place as it frees.
-     *
-     * Subjects are compared as trimmed, lower-cased strings: sub-addressing (user+tag@) and
-     * provider-specific equivalences are not folded, so the subject limit caps mail to an address
-     * string, not to a mailbox.
+     * Refusals are not recorded, so they do not prolong a limit.
      *
      * @param string $kind 1 to 32 characters from a-z, 0-9, '_', '.' and '-'.
-     * @param string $ipKey The client address, or a network key the caller derives from it such as
-     *                      '2001:db8:1:2::/64': 1 to 45 printable ASCII characters, no spaces.
-     * @param string|null $subject As submitted; null or blank for no subject limit.
+     * @param string $ipKey From IpAddressHelper::rateLimitKey(). Any 1 to 45 printable ASCII characters
+     *                      without spaces are accepted.
+     * @param string|null $subject Null or blank for no subject limit. If the action looks up an account by
+     *                             email, pass the account's stored email: see hashSubject().
      * @param int|null $maxEventsPerSubject From all IP keys together; null for the same as $maxEvents.
      * @param int|null $maxEventsTotal For the kind as a whole; null for no such limit.
      *
@@ -102,7 +90,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         $this->assertValidIpKey($ipKey);
         $this->assertValidWindow($minutes);
 
-        $subjectHash = $subject === null ? null : self::hashSubject($subject);
+        $subjectHash = self::hashSubject($subject);
 
         return $this->withKindLock($kind, function () use (
             $kind,
@@ -146,7 +134,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         $this->assertValidKind($kind);
         $this->assertValidIpKey($ipKey);
 
-        return $this->insertEvent($kind, $ipKey, $subject === null ? null : self::hashSubject($subject));
+        return $this->insertEvent($kind, $ipKey, self::hashSubject($subject));
     }
 
     /**
@@ -229,23 +217,23 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
     }
 
     /**
-     * The value stored and compared in throttle_events.subject, or null for a blank subject:
-     * counting all blank submissions together would let one sender use up everyone's allowance.
+     * Null for a blank subject: counting blanks together would let one sender use up everyone's allowance.
      *
-     * The digest is not keyed. Whoever can read the table can confirm by dictionary which
-     * addresses were submitted, including ones that never registered, and from which IP key. A
-     * caller that wants to prevent that passes its own keyed digest as the subject.
+     * Only trimmed and lower-cased, while MySQL matches 'víctim@' to the account 'victim@': an action that
+     * looks up an account must count under the email stored for it, or each spelling gets its own limit.
+     *
+     * The digest is unkeyed, so anyone who can read the table can test guessed addresses against it. To
+     * prevent that, normalise the address the same way and pass a keyed hexadecimal digest of it.
      */
-    public static function hashSubject(string $subject): ?string
+    public static function hashSubject(?string $subject): ?string
     {
-        $normalised = strtolower(trim($subject));
+        $normalised = strtolower(trim($subject ?? ''));
 
         return $normalised === '' ? null : hash('sha256', $normalised);
     }
 
     /**
-     * Nothing in the framework calls this: the app schedules it, or the table grows for ever. Keep
-     * $olderThanHours at least as long as the longest window the app checks.
+     * The app must schedule this. Keep $olderThanHours at least as long as the longest window it checks.
      *
      * @return int Number of events deleted.
      *
@@ -253,17 +241,18 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      */
     public function cleanupOldEvents(int $olderThanHours = 24): int
     {
-        if ($olderThanHours < 1 || $olderThanHours > intdiv(self::MAX_WINDOW_MINUTES, 60)) {
+        $maxHours = intdiv(self::MAX_WINDOW_MINUTES, 60);
+        if ($olderThanHours < 1 || $olderThanHours > $maxHours) {
             throw new \InvalidArgumentException(
-                'Throttle events can be cleaned up from 1 to ' . intdiv(self::MAX_WINDOW_MINUTES, 60) . ' hours old.'
+                "Throttle events can be cleaned up from 1 to {$maxHours} hours old."
             );
         }
 
         $cutoff = $this->cutoff($olderThanHours * 3600);
         $deleted = 0;
 
-        // Batched so that a backlog is never one long delete. The ids are read first because
-        // DELETE … LIMIT is not in every SQLite build and the subquery form scans the table on MariaDB 10.8.
+        // Batched so a backlog is never one long delete. Ids are read first: some SQLite builds lack
+        // DELETE … LIMIT, and MariaDB 10.8 scans the table for the subquery form.
         do {
             $ids = $this->db->queryFirstColumn(
                 "SELECT id FROM throttle_events WHERE occurred_at < %s LIMIT %i",
@@ -340,11 +329,11 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
 
         // Inside a transaction the counts come from its snapshot and the insert stays invisible to
         // other connections after the lock is released, so no limit would hold.
-        if ($pdo instanceof \PDO && $pdo->inTransaction()) {
+        if ($pdo->inTransaction()) {
             throw new \LogicException('ThrottleEventManager::recordIfAllowed() cannot run inside a transaction.');
         }
 
-        if (!$pdo instanceof \PDO || $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME) !== 'mysql') {
+        if ($pdo->getAttribute(\PDO::ATTR_DRIVER_NAME) !== 'mysql') {
             return $body();
         }
 
@@ -365,20 +354,21 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         } finally {
             // The server counts re-acquisition. A call that died inside the lock on a connection that
             // lived on left its hold behind, and one release would leave every other connection refused.
-            $releases = 0;
-            do {
+            for ($i = 0; $i < self::MAX_LOCK_RELEASES; $i++) {
                 $this->db->queryFirstField('SELECT RELEASE_LOCK(' . self::LOCK_NAME_SQL . ')', $kind);
                 $held = $this->db->queryFirstField(
                     'SELECT IS_USED_LOCK(' . self::LOCK_NAME_SQL . ') = CONNECTION_ID()',
                     $kind
                 );
-            } while ((string) $held === '1' && ++$releases < self::MAX_LOCK_RELEASES);
+                if ((string) $held !== '1') {
+                    break;
+                }
+            }
         }
     }
 
     /**
-     * UTC, like ThrottleEvent::setOccurredAtNow(): in local time the hour repeated when clocks go
-     * back would sort events out of order.
+     * UTC, to match ThrottleEvent::setOccurredAtNow().
      */
     private function cutoff(int $secondsAgo): string
     {
@@ -399,8 +389,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
     }
 
     /**
-     * A kind cut short on a server that truncates, or differing only in case, would be counted
-     * together with another kind.
+     * Truncation or case-insensitive comparison would count two kinds as one.
      *
      * @throws \InvalidArgumentException
      */
@@ -415,16 +404,16 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
     }
 
     /**
-     * Checked here so that an over-long key fails on every call, not only on the insert that
-     * follows an allowed request. Spaces are out because MySQL ignores trailing ones when comparing.
+     * Checked on every call, or an over-long key would fail only on insert. No spaces: MySQL ignores
+     * trailing ones when comparing.
      *
      * @throws \InvalidArgumentException
      */
     private function assertValidIpKey(string $ipKey): void
     {
-        if (preg_match('/^[\x21-\x7E]{1,' . self::IP_KEY_MAX_LENGTH . '}$/D', $ipKey) !== 1) {
+        if (preg_match('/^[\x21-\x7E]{1,' . ThrottleEvent::IP_KEY_MAX_LENGTH . '}$/D', $ipKey) !== 1) {
             throw new \InvalidArgumentException(
-                'Throttle IP key must be 1 to ' . self::IP_KEY_MAX_LENGTH
+                'Throttle IP key must be 1 to ' . ThrottleEvent::IP_KEY_MAX_LENGTH
                 . ' printable ASCII characters without spaces.'
             );
         }

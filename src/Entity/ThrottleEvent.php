@@ -8,8 +8,8 @@ use CrisperCode\Attribute\Column;
 use CrisperCode\Attribute\Index;
 
 /**
- * One rate-limited action other than a login. Kept apart from LoginAttempt so that nothing recorded
- * here can lock anyone out of logging in, and logins do not use up these limits.
+ * One rate-limited action other than a login. Separate from LoginAttempt so neither can use up the
+ * other's limits.
  */
 #[Index(columns: ['kind', 'ip_address', 'occurred_at'], name: 'idx_throttle_event_kind_ip_time')]
 #[Index(columns: ['kind', 'subject', 'occurred_at'], name: 'idx_throttle_event_kind_subject_time')]
@@ -20,6 +20,7 @@ class ThrottleEvent extends EntityBase
     public const TABLE_NAME = 'throttle_events';
 
     public const KIND_MAX_LENGTH = 32;
+    public const IP_KEY_MAX_LENGTH = 45;
 
     /**
      * A SHA-256 digest in hexadecimal.
@@ -30,9 +31,9 @@ class ThrottleEvent extends EntityBase
     public string $kind;
 
     /**
-     * An address, or a network key the caller chose to count by, such as an IPv6 /64.
+     * An address, or a network key such as an IPv6 /64.
      */
-    #[Column(type: 'VARCHAR', length: 45)]
+    #[Column(type: 'VARCHAR', length: self::IP_KEY_MAX_LENGTH)]
     public string $ipAddress;
 
     /**

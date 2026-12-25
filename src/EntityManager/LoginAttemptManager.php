@@ -12,8 +12,7 @@ use CrisperCode\Entity\LoginAttempt;
  *
  * Provides methods to record attempts, check rate limits, and cleanup old records.
  *
- * Must keep to the login_attempts table alone: logging in may not depend on any other table
- * existing.
+ * Queries only login_attempts: logging in must work before schema:sync has created any newer table.
  *
  * @extends EntityManagerBase<LoginAttempt>
  * @package CrisperCode\EntityManager
@@ -215,9 +214,9 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
      * @deprecated Counts login attempts, not registrations. Use ThrottleEventManager::getRecentCount()
      *             with ThrottleEventManager::KIND_REGISTRATION.
      *
-     * @param string $ipAddress The IP address to check.
+     * @param string $ipAddress The IP address or key, exactly as given to AuthService::attemptLogin().
      * @param int $minutes How far back to look (in minutes).
-     * @return int The number of registration attempts.
+     * @return int The number of login attempts.
      */
     public function getRecentRegistrationCount(string $ipAddress, int $minutes = 60): int
     {
@@ -238,7 +237,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
      * @deprecated Counts login attempts, not registrations, so five logins block registration for
      *             an hour. Use ThrottleEventManager::recordIfAllowed() with KIND_REGISTRATION.
      *
-     * @param string $ipAddress The IP address to check.
+     * @param string $ipAddress The IP address or key, exactly as given to AuthService::attemptLogin().
      * @return bool True if registration is allowed.
      */
     public function isRegistrationAllowed(string $ipAddress): bool
