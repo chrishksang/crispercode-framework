@@ -27,8 +27,7 @@ class QueueJobManager extends EntityManagerBase
     }
 
     /**
-     * Lost claim races allowed per call, so that a crowd of workers cannot
-     * keep one of them spinning.
+     * Caps lost claim races per call, so a crowd of workers cannot keep one spinning.
      */
     private const CLAIM_ATTEMPTS = 6;
 
@@ -38,8 +37,8 @@ class QueueJobManager extends EntityManagerBase
      * A timed-out job goes ahead of pending ones only if its priority is
      * higher. One that timed out on its last attempt is marked failed.
      *
-     * Transaction-free on purpose: polling inside one takes a write lock even
-     * when the queue is empty, which blocks every other writer to an SQLite file.
+     * No transaction, on purpose: polling inside one takes a write lock even when
+     * the queue is empty, blocking all other SQLite writers.
      *
      * @param string $queue Queue name
      * @param int $timeout Reservation timeout in seconds
@@ -89,15 +88,14 @@ class QueueJobManager extends EntityManagerBase
     }
 
     /**
-     * Find the best timed-out job that has attempts left, failing the
-     * exhausted ones that come before it.
+     * The best timed-out job with attempts left. Fails the exhausted ones ahead of it.
      *
      * @return array<string, mixed>|null
      */
     private function findTimedOut(string $queue, string $timeoutCutoff): ?array
     {
-        // Exhausted rows that the UPDATE did not match: a caller's transaction
-        // can go on SELECTing them. No id is 0, which keeps the list non-empty.
+        // Exhausted rows the UPDATE missed: a stale snapshot in a caller's transaction
+        // can keep returning them. The 0 matches no id and keeps the list non-empty.
         $skip = [0];
 
         while (true) {
@@ -153,12 +151,11 @@ class QueueJobManager extends EntityManagerBase
     }
 
     /**
-     * Take over a timed-out reservation, or report that the race was lost.
+     * The staleness test is repeated in the UPDATE: the job may have been
+     * finished or reserved again since the SELECT.
      *
-     * The staleness test is repeated in the UPDATE because the job may have
-     * been finished or reserved again since the SELECT.
-     *
-     * @param array<string, mixed> $row The row as SELECTed.
+     * @param array<string, mixed> $row
+     * @return QueueJob|null Null if the race was lost.
      */
     private function reserveTimedOut(array $row, string $now, string $timeoutCutoff): ?QueueJob
     {
@@ -182,11 +179,8 @@ class QueueJobManager extends EntityManagerBase
     }
 
     /**
-     * Fail a job whose last attempt timed out, unless it has been finished or
-     * reserved again since the SELECT.
-     *
-     * @param array<string, mixed> $row The row as SELECTed.
-     * @return bool Whether this call failed the job.
+     * @param array<string, mixed> $row
+     * @return bool False if the job was finished or reserved again since the SELECT.
      */
     private function failTimedOut(array $row, string $timeoutCutoff): bool
     {
@@ -246,8 +240,7 @@ class QueueJobManager extends EntityManagerBase
     /**
      * Mark a job as successfully completed.
      *
-     * Clears the failure too: a slow worker can finish a job that has already
-     * been marked failed.
+     * Clears the failure: a slow worker can finish a job already marked failed.
      */
     public function markCompleted(QueueJob $job): void
     {

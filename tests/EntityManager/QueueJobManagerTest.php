@@ -10,13 +10,10 @@ use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\QueueJobManager;
 use CrisperCode\Queue\Backend\DatabaseQueueBackend;
 use MeekroDB;
-use Monolog\Handler\TestHandler;
-use Monolog\Level;
-use Monolog\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
-use Psr\Log\LoggerInterface;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 
 /**
  * Claim semantics, against a real SQLite database rather than a mocked
@@ -28,8 +25,7 @@ class QueueJobManagerTest extends TestCase
     private MeekroDB $db;
     private QueueJobManager $manager;
     private bool $inRival = false;
-    private TestHandler $log;
-    private LoggerInterface $logger;
+    private RecordingLogger $logger;
 
     protected function setUp(): void
     {
@@ -43,8 +39,7 @@ class QueueJobManagerTest extends TestCase
         $schemaManager->setQuiet(true);
         $schemaManager->syncTable(QueueJob::class);
 
-        $this->log = new TestHandler();
-        $this->logger = new Logger('test', [$this->log]);
+        $this->logger = new RecordingLogger();
         $this->manager = new QueueJobManager($this->db, new EntityFactory($this->db), $this->logger);
     }
 
@@ -329,29 +324,25 @@ class QueueJobManagerTest extends TestCase
         $this->assertNotNull($row['failed_at']);
         $this->assertSame('Worker stopped responding on the final attempt', $row['error']);
 
-        $records = $this->log->getRecords();
-        $this->assertCount(1, $records);
-        $this->assertSame(Level::Error, $records[0]->level);
-        $this->assertSame('Job failed', $records[0]->message);
-        $this->assertSame([
-            'job_id' => (string) $id,
-            'handler' => 'Tests\\CrisperCode\\NullHandler',
-            'error' => 'Worker stopped responding on the final attempt',
-            'attempts' => 3,
-        ], $records[0]->context);
+        $this->assertSame([[
+            'level' => 'error',
+            'message' => 'Job failed',
+            'context' => [
+                'job_id' => (string) $id,
+                'handler' => 'Tests\\CrisperCode\\NullHandler',
+                'error' => 'Worker stopped responding on the final attempt',
+                'attempts' => 3,
+            ],
+        ]], $this->logger->records);
     }
 
     /**
-     * More exhausted jobs than there are retries for a lost claim race.
-     *
      * @param array<string, mixed> $next
      */
     #[DataProvider('nextJobProvider')]
     public function testExhaustedJobsDoNotHideTheNextJob(array $next): void
     {
-        for ($i = 0; $i < 20; $i++) {
-            $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
-        }
+        $this->pushExhaustedJobs();
         $id = $this->pushJob('default', $next);
 
         $job = $this->manager->claimNextJob('default', 60);
@@ -378,9 +369,7 @@ class QueueJobManagerTest extends TestCase
 
     public function testExhaustedJobsFailedByAnotherWorkerDoNotHideTheNextJob(): void
     {
-        for ($i = 0; $i < 20; $i++) {
-            $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
-        }
+        $this->pushExhaustedJobs();
         $id = $this->pushJob('default');
 
         $rivalFailures = 0;
@@ -403,17 +392,15 @@ class QueueJobManagerTest extends TestCase
     }
 
     /**
-     * A caller's own transaction can keep showing exhausted jobs that the
-     * UPDATE no longer matches. The trigger has the same effect.
+     * The trigger stands in for a caller's transaction that still shows
+     * exhausted jobs the UPDATE no longer matches.
      *
      * @param array<string, mixed> $next
      */
     #[DataProvider('nextJobProvider')]
     public function testExhaustedJobsThatCannotBeFailedDoNotHideTheNextJob(array $next): void
     {
-        for ($i = 0; $i < 20; $i++) {
-            $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
-        }
+        $this->pushExhaustedJobs();
         $id = $this->pushJob('default', $next);
         $this->db->query(
             "CREATE TRIGGER keep_processing BEFORE UPDATE ON queue_jobs WHEN NEW.status = 'failed'
@@ -424,7 +411,7 @@ class QueueJobManagerTest extends TestCase
 
         $this->assertNotNull($job);
         $this->assertSame($id, $job->id);
-        $this->assertSame([], $this->log->getRecords());
+        $this->assertSame([], $this->logger->records);
     }
 
     public function testASlowWorkerCompletesAJobAlreadyMarkedFailed(): void
@@ -464,7 +451,7 @@ class QueueJobManagerTest extends TestCase
         $this->assertNull($row['failed_at']);
         $this->assertNull($row['error']);
         $this->assertSame(3, (int) $row['attempts']);
-        $this->assertSame([], $this->log->getRecords());
+        $this->assertSame([], $this->logger->records);
     }
 
     /**
@@ -488,12 +475,8 @@ class QueueJobManagerTest extends TestCase
 
         $rival = new QueueJobManager($this->db, new EntityFactory($this->db), $this->logger);
         $rivalJob = null;
-        $interleaved = false;
-        $this->beforeEachUpdate(function () use ($rival, &$rivalJob, &$interleaved): void {
-            if (!$interleaved) {
-                $interleaved = true;
-                $rivalJob = $rival->claimNextJob('default', 60);
-            }
+        $this->beforeEachUpdate(function () use ($rival, &$rivalJob): void {
+            $rivalJob ??= $rival->claimNextJob('default', 60);
         });
 
         $job = $this->manager->claimNextJob('default', 60);
@@ -534,6 +517,16 @@ class QueueJobManagerTest extends TestCase
             'reserved_at' => date('Y-m-d H:i:s', time() - 600),
             'attempts' => 1,
         ], $overrides));
+    }
+
+    /**
+     * More than the lost claim races allowed per call, and ahead of other work.
+     */
+    private function pushExhaustedJobs(): void
+    {
+        for ($i = 0; $i < 20; $i++) {
+            $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
+        }
     }
 
     /**
