@@ -105,6 +105,7 @@ function seedTestDatabase(MeekroDB $db): void
     $entities = [
         \CrisperCode\Entity\User::class,
         \CrisperCode\Entity\LoginAttempt::class,
+        \CrisperCode\Entity\ThrottleEvent::class,
         \CrisperCode\Entity\RememberToken::class,
         \CrisperCode\Entity\EmailVerificationToken::class,
         \CrisperCode\Entity\KeyValue::class,

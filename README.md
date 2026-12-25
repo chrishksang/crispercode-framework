@@ -497,7 +497,7 @@ An app that does its own check after a successful `attemptLogin()` must branch o
 
 Two things are the app's to guard:
 
-- **Resending.** Neither the refused login nor `resendVerificationEmail()` is rate limited, and each resend invalidates the link before it. Limit resends, and do not send one automatically on `emailNotVerified`.
+- **Resending.** Neither the refused login nor `resendVerificationEmail()` is rate limited, and each resend invalidates the link before it. Limit resends with `ThrottleEventManager` (see [Rate limits that are not logins](#rate-limits-that-are-not-logins)), and do not send one automatically on `emailNotVerified`.
 - **Confirming.** If the password was set before the address was verified, do not call `verifyEmail()` on a GET: anyone can register someone else's address, and a click on the emailed link would verify an account that person holds the password to. Have the confirm step ask for the password or set a new one.
 
 `login()` does not check: an unverified user is logged in, and the middleware ends that session at their next request. Routes outside `AuthMiddleware` that read `getUser()` or `isLoggedIn()` are not checked either: there, call `AuthService::logoutIfEmailUnverified()` before any output.
@@ -672,6 +672,48 @@ The first argument is a factory for the app's real stack, called afresh for each
 `assertAll()` checks that forms still work when the first page the app renders is the guard's failure page, that a token is accepted only in the session it was issued to, that the failure page shows no other session's token, and that the reset middleware runs inside the error middleware. A failed check throws `WorkerStackAssertionFailed`, whose message gives the request, the answer and the likely mistake. The constructor's other arguments, documented on it, are for an app that does not answer a rejected form with a 400, or whose worker loop does more per request.
 
 Not covered: the app's own Twig globals and the logged-in user (test those with the harness directly), and more than one worker thread.
+
+## Rate limits that are not logins
+
+`ThrottleEventManager` limits actions such as registering or asking for a verification email again. Login lockout stays in `LoginAttemptManager` and its own table, so neither can use up or trip the other. Each kind of action is counted three ways: per IP key, per subject (what the action is aimed at, usually the email address a message would go to) and in total.
+
+Call `recordIfAllowed()` before acting, and act only when it returns `true`:
+
+```php
+use CrisperCode\EntityManager\ThrottleEventManager;
+use CrisperCode\Utils\IpAddressHelper;
+
+$ipKey = IpAddressHelper::rateLimitKey($ipAddressHelper->getClientIp($request));
+
+$allowed = $throttleEvents->recordIfAllowed(
+    ThrottleEventManager::KIND_REGISTRATION,
+    $ipKey,
+    $email,
+    maxEvents: 5,            // from this IP key
+    minutes: 60,
+    maxEventsPerSubject: 3,  // for this address, from anywhere
+    maxEventsTotal: 30       // for the whole site
+);
+
+if (!$allowed) {
+    // Answer as the app answers any refused request; nothing was recorded.
+}
+```
+
+- The kind is one of the `KIND_*` constants or the app's own (`a-z`, `0-9`, `_`, `.`, `-`; up to 32 characters). The window is 1 to 525600 minutes.
+- Behind a proxy, set `trustedProxies` first (see [Client IP address and trusted proxies](#client-ip-address-and-trusted-proxies)), or all visitors share one IP key.
+- Limits are checked in the order IP key, subject, total. Refused requests are not recorded, so a reached limit clears one window after the oldest counted event. Someone who takes each place as it frees can still hold a subject or the total at its limit.
+- Subjects are only trimmed and lower-cased; `user+tag@` and provider-specific equivalents count separately. **An action that looks up an account by email must count under the stored email**, because MySQL matches `víctim@example.com` to `victim@example.com` and each spelling would get its own limit. For a resend, look the account up with `$user = $authService->findUserByEmail($email)`, pass `$user?->email ?? $email` as the subject, and call `resendVerificationEmail($user->email)` only if `$user` is not null, with the same answer to the visitor either way.
+- Subjects are stored as an unkeyed SHA-256 digest. Anyone who can read the table can test guessed addresses against it, including ones that never registered, and see the IP key. To prevent that, pass `hash_hmac('sha256', strtolower(trim($email)), $key)` as the subject.
+- On MySQL and MariaDB the check and the insert run under a per-kind named lock (`GET_LOCK`), so simultaneous requests cannot overshoot. A request that cannot get the lock within two seconds is refused; pass a PSR-3 logger as the third constructor argument to get a warning when that happens. SQLite and PostgreSQL take no lock and can overshoot.
+- `recordIfAllowed()` throws a `LogicException` inside a transaction, where the counts would miss other requests' events. Do not use it with autocommit off: an implicitly opened transaction may not be detected.
+- Schedule `ThrottleEventManager::cleanupOldEvents()` and `LoginAttemptManager::cleanupOldAttempts()`, or the tables grow for ever. Use an age at least as long as the longest window the app checks.
+
+### Upgrading to 0.6.0
+
+Run `schema:sync` before deploying app code that uses `ThrottleEventManager`: it creates `throttle_events` and adds the index `idx_login_attempt_ip_time` to `login_attempts`. Logging in works without it.
+
+`LoginAttemptManager::isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated: they count login attempts, not registrations. Use `recordIfAllowed()` with `KIND_REGISTRATION`. Until then, give them the same IP key as `attemptLogin()`: with a full IPv6 address where logins are counted by `rateLimitKey()`, they find nothing and allow everything.
 
 ## Testing (contributors)
 
