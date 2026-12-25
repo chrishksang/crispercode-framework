@@ -6,6 +6,7 @@ namespace Tests\CrisperCode\Testing;
 
 use Closure;
 use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Middleware\CsrfMiddleware;
 use CrisperCode\Middleware\RequestResetMiddleware;
 use CrisperCode\Testing\WorkerStackAssertionFailed;
 use CrisperCode\Testing\WorkerStackAssertions;
@@ -17,7 +18,6 @@ use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
-use ReflectionProperty;
 use RuntimeException;
 use Slim\App;
 use Slim\Csrf\Guard;
@@ -25,7 +25,6 @@ use Slim\Factory\AppFactory;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
-use Twig\Environment;
 
 class WorkerStackAssertionsTest extends TestCase
 {
@@ -38,22 +37,6 @@ class WorkerStackAssertionsTest extends TestCase
     ];
 
     private const string RESET_CHECK = 'assertResetRunsInsideErrorMiddleware';
-
-    private string $errorLog;
-    private string $previousErrorLog;
-
-    protected function setUp(): void
-    {
-        // A mis-wired fixture makes CsrfMiddleware report to PHP's error log, which would otherwise be stderr.
-        $this->errorLog = (string) tempnam(sys_get_temp_dir(), 'worker-stack-test-');
-        $this->previousErrorLog = (string) ini_set('error_log', $this->errorLog);
-    }
-
-    protected function tearDown(): void
-    {
-        ini_set('error_log', $this->previousErrorLog);
-        unlink($this->errorLog);
-    }
 
     /**
      * @return array<string, array{string}>
@@ -127,17 +110,54 @@ class WorkerStackAssertionsTest extends TestCase
         self::assertStringContainsString('RequestResetMiddleware', self::failureOf(self::withoutReset(), 'assertAll'));
     }
 
-    public function testFormWithoutCsrfFieldsAfterAFailurePageIsReported(): void
+    public function testFormThatFailsAfterAFailurePageIsReported(): void
     {
         // The unchanged app: no reset middleware, and a worker loop that empties Twig's globals.
         $checks = new WorkerStackAssertions(
             static fn (): App => WorkerModeApp::create(requestReset: false),
             '/form',
             '/submit',
-            beforeRequest: static function (App $app): void {
-                $globals = new ReflectionProperty(Environment::class, 'globals');
-                $globals->setValue($app->getContainer()?->get(Twig::class)->getEnvironment(), []);
-            }
+            beforeRequest: WorkerModeApp::emptyTwigGlobals(...)
+        );
+
+        $message = self::failureOf($checks, 'assertFormsWorkAfterFailurePageFirst');
+
+        self::assertStringContainsString('"forms work after a failure page is rendered first"', $message);
+        self::assertStringContainsString('GET /form in a new session, after a rejected POST', $message);
+        self::assertStringContainsString('answered HTTP 500', $message);
+        self::assertStringContainsString('expected the page with the form (HTTP 200)', $message);
+        self::assertStringContainsString('RequestResetMiddleware', $message);
+        self::assertStringContainsString("empties Twig's globals", $message);
+        self::assertStringContainsString('On an app that had served nothing this page was answered', $message);
+        self::assertStringContainsString('CsrfMiddleware', $message);
+        self::assertStringNotContainsString('$formUri', $message);
+    }
+
+    public function testFormWithoutCsrfFieldsAfterAFailurePageIsReported(): void
+    {
+        // An app with a csrf middleware of its own that carries on when Twig refuses the global.
+        $checks = new WorkerStackAssertions(
+            static function (): App {
+                $app = WorkerModeApp::create(requestReset: false);
+                $container = self::container($app);
+                // As a value: PHP-DI would take a bare closure for the entry's factory.
+                $container->set(CsrfMiddleware::class, \DI\value(static function (
+                    ServerRequestInterface $request,
+                    RequestHandlerInterface $handler
+                ) use ($container): ResponseInterface {
+                    $csrf = new CsrfMiddleware($container->get(Twig::class), $container->get(Guard::class));
+                    try {
+                        return $csrf($request, $handler);
+                    } catch (LogicException) {
+                        return $handler->handle($request);
+                    }
+                }));
+
+                return $app;
+            },
+            '/form',
+            '/submit',
+            beforeRequest: WorkerModeApp::emptyTwigGlobals(...)
         );
 
         $message = self::failureOf($checks, 'assertFormsWorkAfterFailurePageFirst');
