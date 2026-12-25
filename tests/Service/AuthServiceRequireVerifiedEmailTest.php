@@ -80,6 +80,9 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_destroy();
         }
+        // A session that a test closed is still on disk, and would be opened again by the next one.
+        session_id('');
+        $_SESSION = [];
 
         unset($_COOKIE[RememberTokenManager::COOKIE_NAME]);
     }
