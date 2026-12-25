@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrisperCode\Sentry;
 
+use CrisperCode\Utils\TraceArguments;
 use Monolog\Level;
 use Monolog\Logger;
 use Sentry\Monolog\ExceptionToSentryIssueHandler;
@@ -25,6 +26,8 @@ final class SentrySetup
         if (!$config->enabled()) {
             return false;
         }
+
+        TraceArguments::hideWhereDeployed($environment);
 
         try {
             \Sentry\init($config->toOptions($environment, $release));

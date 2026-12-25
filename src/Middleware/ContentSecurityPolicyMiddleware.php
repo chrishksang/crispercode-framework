@@ -18,7 +18,6 @@ use Slim\Views\Twig;
  * templates get as the `csp_nonce` Twig global and controllers as a request
  * attribute.
  *
- * Add it after the error middleware, or error pages go out without the header.
  * The app must not call Twig's resetGlobals(), which can bring back the nonce
  * of an earlier request. See docs/content-security-policy.md.
  */
@@ -85,10 +84,23 @@ class ContentSecurityPolicyMiddleware implements MiddlewareInterface
     }
 
     /**
-     * @throws LogicException If Twig rendered a template before the `csp_nonce` global was registered.
+     * @throws LogicException If it runs inside ErrorMiddleware, whose pages would go out without the header, or
+     *         if Twig rendered a template before the `csp_nonce` global was registered.
      */
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
+        // A request that has a nonce was handed on by an outer instance, in the right place.
+        if (
+            $request->getAttribute(ErrorMiddleware::REQUEST_ATTRIBUTE) !== null
+            && $request->getAttribute(self::REQUEST_ATTRIBUTE) === null
+        ) {
+            throw new LogicException(
+                'ContentSecurityPolicyMiddleware runs inside ErrorMiddleware, whose pages would have no policy.'
+                . ' $app->add(ContentSecurityPolicyMiddleware::class) has to come after'
+                . ' $app->add(ErrorMiddleware::class).'
+            );
+        }
+
         // Not kept on the instance, which serves every request of a long-running worker.
         $nonce = base64_encode(random_bytes(18));
 

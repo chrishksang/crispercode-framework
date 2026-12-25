@@ -34,13 +34,13 @@ Use `isDevelopment()` to decide whether to relax a safeguard. `isProduction()` i
 
 Emailed links start with the configured base URL, such as `https://example.com` or `https://example.com/app`. It is never taken from the request, whose `Host` header the sender chooses.
 
-A malformed value stops the app. There is no default, in development either: without one, sending a verification email throws. To refuse to start without it, call `getBaseUrl()` in the bootstrap.
+A malformed value stops the app. There is no default, in development either: without one, `EmailVerificationService` cannot be built.
 
 ## Trusted proxies
 
 `IpAddressHelper::getClientIp($request)` gives the client's address, which login lockouts and rate limits count by.
 
-**By default no proxy is trusted**, and the client is whatever connected to PHP. An app behind a reverse proxy, load balancer, CDN or tunnel has to name its proxies, or every visitor has the proxy's address and shares one lockout:
+**By default no proxy is trusted**, and the client is whatever connected to PHP. An app behind a reverse proxy, load balancer, CDN or tunnel has to name its proxies, or every visitor has the proxy's address and shares one lockout. A warning is logged when that seems to be the case, at most once an hour if the cache directory is writable:
 
 ```php
 new FrameworkConfig(

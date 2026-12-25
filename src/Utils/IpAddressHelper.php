@@ -6,6 +6,7 @@ namespace CrisperCode\Utils;
 
 use CrisperCode\Config\FrameworkConfig;
 use Psr\Http\Message\ServerRequestInterface;
+use Psr\Log\LoggerInterface;
 
 /**
  * Works out the client IP address of a request.
@@ -28,10 +29,16 @@ class IpAddressHelper
 
     private ?string $clientIpHeader;
 
-    public function __construct(FrameworkConfig $config)
+    private readonly string $warningMarker;
+    private int $nextWarning = 0;
+
+    public function __construct(FrameworkConfig $config, private readonly LoggerInterface $logger)
     {
         $this->trustedProxies = $config->getTrustedProxies();
         $this->clientIpHeader = $config->getClientIpHeader();
+        // Named after the setting, so that one changed and still wrong is reported at once
+        $this->warningMarker = $config->getCachePath() . '/untrusted-proxy-'
+            . hash('xxh32', implode(',', $this->trustedProxies));
     }
 
     /**
@@ -47,6 +54,8 @@ class IpAddressHelper
         }
 
         if (!$this->isTrustedProxy($peer)) {
+            $this->warnOfUntrustedProxy($request, $peer);
+
             return $peer;
         }
 
@@ -110,6 +119,35 @@ class IpAddressHelper
         }
 
         return $client;
+    }
+
+    /**
+     * Only for a peer on a private network, which is where a proxy is; from anywhere else the header is
+     * a stranger's. Every request through that proxy would repeat it, so once an hour is enough.
+     */
+    private function warnOfUntrustedProxy(ServerRequestInterface $request, string $peer): void
+    {
+        $public = filter_var($peer, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+        if (time() < $this->nextWarning || $public || !$request->hasHeader('X-Forwarded-For')) {
+            return;
+        }
+
+        $this->nextWarning = time() + 3600;
+        // A file, because under PHP-FPM nothing else outlives the request. Without a cache directory, it repeats.
+        try {
+            if ((int) @filemtime($this->warningMarker) > time() - 3600) {
+                return;
+            }
+            @touch($this->warningMarker);
+        } catch (\Throwable) {
+            // An app's error handler may throw in spite of the @.
+        }
+
+        $this->logger->warning(
+            'X-Forwarded-For was ignored, as its sender is not a trusted proxy. If it is this app\'s proxy, add it to'
+            . ' trustedProxies (TRUSTED_PROXIES): until then all visitors share its address and one login lockout.',
+            ['peer' => $peer]
+        );
     }
 
     private function isTrustedProxy(string $ip): bool

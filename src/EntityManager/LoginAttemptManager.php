@@ -216,13 +216,11 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     /**
      * Gets the count of recent login attempts from an IP.
      *
-     * @deprecated Counts login attempts, not registrations. Use ThrottleEventManager::getRecentCount()
-     *             with ThrottleEventManager::KIND_REGISTRATION.
-     *
      * @param string $ipAddress The IP address to check.
      * @param int $minutes How far back to look (in minutes).
      * @return int The number of login attempts.
      */
+    #[\Deprecated('it counts logins; use ThrottleEventManager::getRecentCount()', '0.6.0')]
     public function getRecentRegistrationCount(string $ipAddress, int $minutes = 60): int
     {
         $cutoff = date('Y-m-d H:i:s', time() - ($minutes * 60));
@@ -239,12 +237,10 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     /**
      * Checks if registration is allowed from this IP address.
      *
-     * @deprecated Counts login attempts, not registrations, so five logins block registration for
-     *             an hour. Use ThrottleEventManager::recordIfAllowed() with KIND_REGISTRATION.
-     *
      * @param string $ipAddress The IP address to check.
      * @return bool True if registration is allowed.
      */
+    #[\Deprecated('it counts logins; use ThrottleEventManager::recordIfAllowed()', '0.6.0')]
     public function isRegistrationAllowed(string $ipAddress): bool
     {
         return $this->getRecentRegistrationCount($ipAddress, 60) < 5;

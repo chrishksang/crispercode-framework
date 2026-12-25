@@ -36,8 +36,11 @@ class EmailVerificationService
      */
     private string $appName;
 
-    private FrameworkConfig $config;
+    private string $baseUrl;
 
+    /**
+     * @throws \LogicException If no base URL is configured.
+     */
     public function __construct(
         EntityFactory $entityFactory,
         EmailVerificationTokenManager $tokenManager,
@@ -53,7 +56,8 @@ class EmailVerificationService
         $this->twig = $twig;
         $this->logger = $logger;
         $this->appName = $appName;
-        $this->config = $config;
+        // Here and not when sending, which happens only for an address that has an account and would show it
+        $this->baseUrl = $config->getBaseUrl();
     }
 
     /**
@@ -64,13 +68,9 @@ class EmailVerificationService
      *
      * @param User $user The user to send verification to.
      * @return bool True if email was sent successfully.
-     * @throws \LogicException If no base URL is configured.
      */
     public function sendVerificationEmail(User $user): bool
     {
-        // Read before a token exists, so a missing setting leaves nothing behind.
-        $baseUrl = $this->config->getBaseUrl();
-
         if (!isset($user->id)) {
             $this->logger->error('Cannot send verification email: user has no ID');
             return false;
@@ -81,7 +81,7 @@ class EmailVerificationService
 
         // Build verification URL
         $verificationUrl = EmailVerificationTokenManager::formatVerificationUrl(
-            $baseUrl,
+            $this->baseUrl,
             $tokenData['selector'],
             $tokenData['validator']
         );
@@ -176,45 +176,6 @@ class EmailVerificationService
         ]);
 
         return $user;
-    }
-
-    /**
-     * Resends verification email to a user by email address.
-     *
-     * This method does not reveal whether the email exists for security reasons.
-     *
-     * @param string $email The email address.
-     * @return bool True if email was sent (or would have been sent if user existed).
-     * @throws \LogicException If no base URL is configured.
-     */
-    public function resendVerificationEmail(string $email): bool
-    {
-        // Failing only once an unverified account is found would reveal which addresses have one.
-        $this->config->getBaseUrl();
-
-        $email = strtolower(trim($email));
-
-        // Find user by email
-        /** @var User|null $user */
-        $user = $this->entityFactory->findOneBy(User::class, ['email' => $email]);
-
-        if ($user === null) {
-            // Don't reveal that email doesn't exist
-            $this->logger->info('Resend verification requested for non-existent email', [
-                'email' => $email,
-            ]);
-            return true;
-        }
-
-        if ($user->emailVerified) {
-            // Don't reveal that email is already verified
-            $this->logger->info('Resend verification requested for already verified email', [
-                'email' => $email,
-            ]);
-            return true;
-        }
-
-        return $this->sendVerificationEmail($user);
     }
 
     /**

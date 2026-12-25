@@ -11,6 +11,7 @@ use CrisperCode\EntityManager\LoginAttemptManager;
 use CrisperCode\EntityManager\RememberTokenManager;
 use CrisperCode\Middleware\AuthMiddleware;
 use CrisperCode\Sentry\TracedAuthService;
+use CrisperCode\Service\AuthService;
 use CrisperCode\Testing\MultiRequestHarness;
 use CrisperCode\Utils\IpAddressHelper;
 use MeekroDB;
@@ -91,8 +92,6 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertTrue($authService->isLoggedIn());
-        $this->assertFalse($authService->logoutIfEmailUnverified());
-        $this->assertTrue($authService->isLoggedIn());
     }
 
     public function testByDefaultAnUnverifiedUsersRememberMeLoginIsAccepted(): void
@@ -158,8 +157,6 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertTrue($authService->isLoggedIn());
-        $this->assertFalse($authService->logoutIfEmailUnverified());
-        $this->assertTrue($authService->isLoggedIn());
         $this->assertSame(1, $this->tokenCount());
     }
 
@@ -201,6 +198,89 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
         $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
         $this->assertFalse($authService->isLoggedIn());
+        $this->assertSame(0, $this->tokenCount());
+    }
+
+    public function testNoCallerGetsAnUnverifiedUser(): void
+    {
+        $this->authService()->login($this->user, true, 'Mozilla/5.0', self::IP);
+        $authService = $this->authService(true);
+
+        $this->assertNull($authService->getUser());
+        $this->assertFalse($authService->isLoggedIn());
+        $this->assertNoAuthenticatedSession($authService);
+        $this->assertSame(0, $this->tokenCount());
+        $this->assertSame('', end($authService->cookies)['value']);
+    }
+
+    public function testARequestWhoseSessionWasEndedDoesNotContinueAsAnotherAccount(): void
+    {
+        $other = TestDataFactory::createUser($this->db, ['email' => 'other@example.com']);
+        $other->markEmailVerified();
+        $other->save();
+        // The browser still has the remember-me cookie of whoever used it before.
+        $earlier = $this->authService();
+        $earlier->login($other, true, 'Mozilla/5.0', self::IP);
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = end($earlier->cookies)['value'];
+        $_SESSION = [];
+        $this->authService()->login($this->user, false, 'Mozilla/5.0', self::IP);
+        $authService = $this->authService(true);
+
+        $this->assertNull($authService->getUser());
+        $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+        $this->assertNoAuthenticatedSession($authService);
+
+        $authService->resetState();
+        $this->assertTrue($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+    }
+
+    public function testALogoutOverrideMayAskForTheUser(): void
+    {
+        $this->authService()->login($this->user, false, 'Mozilla/5.0', self::IP);
+        $authService = new class (
+            $this->entityFactory,
+            new LoginAttemptManager($this->db, $this->entityFactory),
+            new RememberTokenManager($this->db, $this->entityFactory),
+            new NullLogger(),
+            true
+        ) extends AuthService {
+            public int $logouts = 0;
+
+            public function logout(bool $everywhere = false): void
+            {
+                $this->logouts++;
+                $this->getUser();
+                parent::logout($everywhere);
+            }
+
+            protected function sendRememberCookie(string $value, int $expires): void
+            {
+            }
+        };
+
+        $this->assertNull($authService->getUser());
+        $this->assertSame(1, $authService->logouts);
+    }
+
+    public function testAnUnverifiedSessionThatIsAlreadyClosedIsRefusedWithoutAWarning(): void
+    {
+        $this->authService()->login($this->user, true, 'Mozilla/5.0', self::IP);
+        $authService = $this->authService(true);
+        session_write_close();
+
+        $this->assertNull($authService->getUser());
+        $this->assertSame([], array_intersect(self::AUTH_KEYS, array_keys($_SESSION)));
+        $this->assertSame(0, $this->tokenCount());
+    }
+
+    public function testLoggingAnUnverifiedUserInDirectlyDoesNotLastEvenForTheRequest(): void
+    {
+        $authService = $this->authService(true);
+
+        $authService->login($this->user, true, 'Mozilla/5.0', self::IP);
+
+        $this->assertNull($authService->getUser());
+        $this->assertNoAuthenticatedSession($authService);
         $this->assertSame(0, $this->tokenCount());
     }
 
@@ -309,7 +389,7 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
             return $response;
         })->add(function (ServerRequestInterface $request, $handler) use ($newAuthService): ResponseInterface {
-            $ipAddressHelper = new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp'));
+            $ipAddressHelper = new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp'), new NullLogger());
 
             return (new AuthMiddleware($newAuthService(), new ResponseFactory(), $ipAddressHelper))(
                 $request,

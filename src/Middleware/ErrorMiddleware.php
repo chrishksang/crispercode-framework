@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrisperCode\Middleware;
 
 use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Utils\TraceArguments;
 use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -30,6 +31,9 @@ use Slim\Views\Twig;
  */
 class ErrorMiddleware implements MiddlewareInterface
 {
+    /** Set on the request for what runs inside this middleware. */
+    public const string REQUEST_ATTRIBUTE = 'crispercode.inside_error_middleware';
+
     private bool $displayErrorDetails;
     private string $appName;
 
@@ -44,6 +48,7 @@ class ErrorMiddleware implements MiddlewareInterface
         FrameworkConfig $config,
         private array $jsonPathPrefixes = [],
     ) {
+        TraceArguments::hideWhereDeployed($config->getEnvironment());
         $this->displayErrorDetails = $config->isDevelopment();
         $this->appName = $config->getAppName();
     }
@@ -54,7 +59,7 @@ class ErrorMiddleware implements MiddlewareInterface
     public function process(ServerRequestInterface $request, RequestHandlerInterface $handler): ResponseInterface
     {
         try {
-            return $handler->handle($request);
+            return $handler->handle($request->withAttribute(self::REQUEST_ATTRIBUTE, true));
         } catch (\Throwable $e) {
             return $this->handleException($request, $e);
         }

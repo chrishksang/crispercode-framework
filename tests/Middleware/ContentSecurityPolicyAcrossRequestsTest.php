@@ -14,6 +14,7 @@ use Psr\Http\Server\RequestHandlerInterface;
 use Slim\App;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
 
 /**
@@ -196,6 +197,22 @@ class ContentSecurityPolicyAcrossRequestsTest extends TestCase
 
         $checks->assertAll();
         $this->addToAssertionCount(1);
+    }
+
+    public function testAddedInsideTheErrorMiddlewareItFailsEveryRequest(): void
+    {
+        $logger = new RecordingLogger();
+        $harness = new MultiRequestHarness(WorkerModeApp::create(logger: $logger, cspBeforeError: true));
+
+        foreach (['/form', '/health'] as $uri) {
+            self::assertSame(500, $harness->get($uri)->getStatusCode());
+            self::assertStringContainsString(
+                'add(ContentSecurityPolicyMiddleware::class) has to come after',
+                (string) (end($logger->records)['context']['message'] ?? '')
+            );
+        }
+
+        $harness->close();
     }
 
     /**

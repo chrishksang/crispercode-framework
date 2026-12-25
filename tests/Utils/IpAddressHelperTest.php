@@ -9,7 +9,9 @@ use CrisperCode\Utils\IpAddressHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
+use Psr\Log\NullLogger;
 use Slim\Psr7\Factory\ServerRequestFactory;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 
 class IpAddressHelperTest extends TestCase
 {
@@ -32,7 +34,7 @@ class IpAddressHelperTest extends TestCase
             rootPath: '/tmp',
             trustedProxies: $trustedProxies,
             clientIpHeader: $clientIpHeader,
-        ));
+        ), new NullLogger());
 
         $this->assertSame($expected, $helper->getClientIp(self::request($peer, $headers)));
     }
@@ -235,9 +237,104 @@ class IpAddressHelperTest extends TestCase
             rootPath: '/tmp',
             trustedProxies: self::DOCKER,
             clientIpHeader: 'Cf-Connecting-Ip',
-        ));
+        ), new NullLogger());
 
         $this->assertSame('203.0.113.9', $helper->getClientIp($request));
+    }
+
+    /**
+     * @return array<string, array{list<string>, string|null, array<string, string>, int}>
+     */
+    public static function untrustedProxyCases(): array
+    {
+        $forwarded = ['X-Forwarded-For' => '203.0.113.9'];
+
+        return [
+            'private peer that is not trusted' => [[], '172.18.0.1', $forwarded, 1],
+            'loopback peer' => [[], '127.0.0.1', $forwarded, 1],
+            'private IPv6 peer' => [[], 'fd00::5', $forwarded, 1],
+            'private peer outside the trusted range' => [['10.0.0.0/8'], '172.18.0.1', $forwarded, 1],
+            'trusted peer' => [self::DOCKER, '172.18.0.1', $forwarded, 0],
+            'private peer without the header' => [[], '172.18.0.1', [], 0],
+            'stranger sending the header' => [[], '198.51.100.7', $forwarded, 0],
+            'no peer' => [[], null, $forwarded, 0],
+        ];
+    }
+
+    /**
+     * @param list<string> $trustedProxies
+     * @param array<string, string> $headers
+     */
+    #[DataProvider('untrustedProxyCases')]
+    public function testAProxyThatIsNotTrustedIsReportedOnce(
+        array $trustedProxies,
+        ?string $peer,
+        array $headers,
+        int $warnings
+    ): void {
+        $logger = new RecordingLogger();
+        $helper = new IpAddressHelper(new FrameworkConfig(
+            rootPath: '/tmp',
+            cachePath: '/nonexistent',
+            trustedProxies: $trustedProxies,
+        ), $logger);
+
+        $helper->getClientIp(self::request($peer, $headers));
+        $helper->getClientIp(self::request($peer, $headers));
+
+        $this->assertCount($warnings, $logger->records);
+        foreach ($logger->records as $record) {
+            $this->assertSame('warning', $record['level']);
+            $this->assertStringContainsString('TRUSTED_PROXIES', $record['message']);
+            $this->assertSame(['peer' => $peer], $record['context']);
+        }
+    }
+
+    public function testAnErrorHandlerThatThrowsDoesNotTurnTheWarningIntoAFailure(): void
+    {
+        $logger = new RecordingLogger();
+        $helper = new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp', cachePath: '/nonexistent'), $logger);
+
+        set_error_handler(static fn (int $level, string $message): never => throw new \ErrorException($message));
+        try {
+            $ip = $helper->getClientIp(self::request('172.18.0.1', ['X-Forwarded-For' => '203.0.113.9']));
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame('172.18.0.1', $ip);
+        $this->assertCount(1, $logger->records);
+    }
+
+    public function testAProxyThatIsNotTrustedIsReportedOnceAnHourAcrossRequests(): void
+    {
+        $cache = sys_get_temp_dir() . '/ip-helper-' . bin2hex(random_bytes(6));
+        mkdir($cache);
+        $logger = new RecordingLogger();
+        // A new helper each time, as under PHP-FPM.
+        $request = static fn (string ...$trusted): string => (new IpAddressHelper(
+            new FrameworkConfig(rootPath: '/tmp', cachePath: $cache, trustedProxies: $trusted),
+            $logger
+        ))->getClientIp(self::request('172.18.0.1', ['X-Forwarded-For' => '203.0.113.9']));
+
+        try {
+            $request();
+            $request();
+            $this->assertCount(1, $logger->records);
+
+            [$marker] = glob($cache . '/*') ?: [''];
+            touch($marker, time() - 3601);
+            clearstatcache();
+            $request();
+            $this->assertCount(2, $logger->records);
+
+            // Settings that are changed and still wrong are reported at once.
+            $request('10.0.0.0/8');
+            $this->assertCount(3, $logger->records);
+        } finally {
+            array_map(unlink(...), glob($cache . '/*') ?: []);
+            rmdir($cache);
+        }
     }
 
     #[DataProvider('rateLimitKeyCases')]
