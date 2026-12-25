@@ -18,7 +18,6 @@ use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
-use ReflectionProperty;
 use RuntimeException;
 use Slim\App;
 use Slim\Csrf\Guard;
@@ -26,7 +25,6 @@ use Slim\Factory\AppFactory;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
-use Twig\Environment;
 
 class WorkerStackAssertionsTest extends TestCase
 {
@@ -119,10 +117,7 @@ class WorkerStackAssertionsTest extends TestCase
             static fn (): App => WorkerModeApp::create(requestReset: false),
             '/form',
             '/submit',
-            beforeRequest: static function (App $app): void {
-                $globals = new ReflectionProperty(Environment::class, 'globals');
-                $globals->setValue($app->getContainer()?->get(Twig::class)->getEnvironment(), []);
-            }
+            beforeRequest: WorkerModeApp::emptyTwigGlobals(...)
         );
 
         $message = self::failureOf($checks, 'assertFormsWorkAfterFailurePageFirst');
@@ -150,27 +145,19 @@ class WorkerStackAssertionsTest extends TestCase
                     ServerRequestInterface $request,
                     RequestHandlerInterface $handler
                 ) use ($container): ResponseInterface {
-                    $guard = $container->get(Guard::class);
+                    $csrf = new CsrfMiddleware($container->get(Twig::class), $container->get(Guard::class));
                     try {
-                        $container->get(Twig::class)->getEnvironment()->addGlobal('csrf', [
-                            'keys' => ['name' => $guard->getTokenNameKey(), 'value' => $guard->getTokenValueKey()],
-                            'name' => $request->getAttribute($guard->getTokenNameKey()),
-                            'value' => $request->getAttribute($guard->getTokenValueKey()),
-                        ]);
+                        return $csrf($request, $handler);
                     } catch (LogicException) {
+                        return $handler->handle($request);
                     }
-
-                    return $handler->handle($request);
                 }));
 
                 return $app;
             },
             '/form',
             '/submit',
-            beforeRequest: static function (App $app): void {
-                $globals = new ReflectionProperty(Environment::class, 'globals');
-                $globals->setValue($app->getContainer()?->get(Twig::class)->getEnvironment(), []);
-            }
+            beforeRequest: WorkerModeApp::emptyTwigGlobals(...)
         );
 
         $message = self::failureOf($checks, 'assertFormsWorkAfterFailurePageFirst');

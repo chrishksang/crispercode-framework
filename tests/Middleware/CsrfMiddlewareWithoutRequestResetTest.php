@@ -9,31 +9,24 @@ use DI\Container;
 use LogicException;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
-use ReflectionProperty;
 use Slim\App;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
 use Tests\CrisperCode\Fixtures\RecordingLogger;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
-use Twig\Environment;
 
 /**
- * Apps that have not adopted RequestResetMiddleware. Whether CsrfMiddleware
- * can set the csrf global then depends on whether the global was still
- * registered when the view first rendered; when it was not, the request must
- * fail and not go on to render forms without their CSRF fields.
+ * Without RequestResetMiddleware, CsrfMiddleware can set the csrf global only
+ * if it was registered when the view first rendered. If it was not, the request
+ * must fail and not render forms without their CSRF fields.
  */
 class CsrfMiddlewareWithoutRequestResetTest extends TestCase
 {
-    /** @var list<MultiRequestHarness> */
-    private array $harnesses = [];
+    private ?MultiRequestHarness $harness = null;
 
     protected function tearDown(): void
     {
-        foreach ($this->harnesses as $harness) {
-            $harness->close();
-        }
-        $this->harnesses = [];
+        $this->harness?->close();
     }
 
     public function testViewFromTwigFactoryWithItsGlobalsLeftAloneIsUnaffected(): void
@@ -89,8 +82,8 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
         $app = WorkerModeApp::create(requestReset: false);
         $harness = $this->harness($app, emptyGlobalsEachRequest: true);
 
-        // The thread's first render comes in a request CsrfMiddleware has already run in, so Twig starts
-        // with the global and emptying the unresolved ones afterwards no longer removes it.
+        // CsrfMiddleware has run by the first render, which fixes the set of globals: emptying the
+        // property afterwards does not remove csrf.
         $form = $harness->get('/form');
         self::assertSame(200, $form->getStatusCode(), WorkerModeApp::lastError($app));
         self::assertNotSame('', WorkerModeApp::csrfFields($form)['csrf_value'] ?? '');
@@ -109,7 +102,7 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
 
         // CsrfMiddleware runs and sets the global, but nothing renders: the loop empties it again.
         self::assertSame(200, $harness->get('/health')->getStatusCode(), WorkerModeApp::lastError($app));
-        // The first render, in a request that does not get as far as CsrfMiddleware.
+        // The first render, in a request the guard rejects before CsrfMiddleware.
         self::assertSame(400, $harness->post('/submit')->getStatusCode(), WorkerModeApp::lastError($app));
 
         $response = $harness->get('/form');
@@ -150,13 +143,11 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
     public function testErrorPageFallsBackToPlainHtmlWhenItsTemplateNeedsTheMissingGlobal(): void
     {
         $app = WorkerModeApp::create(requestReset: false);
-        // With strict variables, error.twig cannot print the csrf fields it has no global for. Its other
-        // global, is_admin, stays registered, so csrf is all the template lacks.
+        // Strict variables make error.twig fail on a missing global, and csrf is the only one it lacks.
         self::twig($app)->getEnvironment()->enableStrictVariables();
         self::renderWithoutCsrfGlobal($app);
         $harness = $this->harness($app);
 
-        // A route that renders nothing itself: the only failure is CsrfMiddleware's.
         $response = $harness->get('/health');
 
         self::assertSame(500, $response->getStatusCode());
@@ -172,7 +163,7 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
         $environment->addGlobal('is_admin', false);
         $harness = $this->harness($app);
 
-        // A method the route does not take: the error middleware renders error.twig for it.
+        // A 405, which the error middleware answers with error.twig.
         $response = $harness->get('/submit');
 
         self::assertSame(405, $response->getStatusCode());
@@ -205,40 +196,25 @@ class CsrfMiddlewareWithoutRequestResetTest extends TestCase
 
     /**
      * @param App<Container> $app
-     * @param bool $emptyGlobalsEachRequest What the worker loop of an app without the middleware did
-     *        to keep one request's globals from the next.
      */
     private function harness(App $app, bool $emptyGlobalsEachRequest = false): MultiRequestHarness
     {
-        $harness = new MultiRequestHarness(
+        return $this->harness = new MultiRequestHarness(
             $app,
-            $emptyGlobalsEachRequest ? static fn () => self::emptyGlobals($app) : null
+            $emptyGlobalsEachRequest ? static fn () => WorkerModeApp::emptyTwigGlobals($app) : null
         );
-        $this->harnesses[] = $harness;
-
-        return $harness;
     }
 
     /**
-     * Leaves the view as one that was not built with TwigFactory and rendered while the app booted.
-     * The app's own global is registered, as where such an app builds its view.
+     * Stands in for a view that was not built with TwigFactory and rendered while the app booted.
      *
      * @param App<Container> $app
      */
     private static function renderWithoutCsrfGlobal(App $app): void
     {
-        self::emptyGlobals($app);
+        WorkerModeApp::emptyTwigGlobals($app);
         self::twig($app)->getEnvironment()->addGlobal('is_admin', false);
         self::twig($app)->getEnvironment()->createTemplate('boot')->render();
-    }
-
-    /**
-     * @param App<Container> $app
-     */
-    private static function emptyGlobals(App $app): void
-    {
-        $globals = new ReflectionProperty(Environment::class, 'globals');
-        $globals->setValue(self::twig($app)->getEnvironment(), []);
     }
 
     /**

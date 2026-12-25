@@ -97,14 +97,11 @@ class CsrfMiddlewareTest extends TestCase
 
     public function testFailureToSetTheGlobalFailsTheRequest(): void
     {
-        // Rendered without ever being given a csrf global: Twig refuses to add one now.
+        // Once it has rendered, Twig refuses a new global.
         $twig = new Twig(new ArrayLoader(['page.twig' => 'page']));
         $twig->render(new Response(), 'page.twig');
 
-        $this->guardMock->method('getTokenNameKey')->willReturn('csrf_name');
-        $this->guardMock->method('getTokenValueKey')->willReturn('csrf_value');
         $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getAttribute')->willReturn('token');
         $handler = $this->createMock(RequestHandlerInterface::class);
         $handler->expects($this->never())->method('handle');
 
@@ -124,8 +121,6 @@ class CsrfMiddlewareTest extends TestCase
 
     public function testLogicExceptionFromTheRestOfTheStackIsPassedOnUnchanged(): void
     {
-        $this->guardMock->method('getTokenNameKey')->willReturn('csrf_name');
-        $this->guardMock->method('getTokenValueKey')->willReturn('csrf_value');
         $request = $this->createMock(ServerRequestInterface::class);
         $thrown = new \LogicException('x');
         $handler = $this->createMock(RequestHandlerInterface::class);

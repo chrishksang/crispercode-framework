@@ -122,7 +122,7 @@ class RequestResetAcrossRequestsTest extends TestCase
 
     public function testCsrfGlobalIsSetOnEveryRequestWhateverWasRenderedFirst(): void
     {
-        // The first template rendered is the guard's failure page, before CsrfMiddleware has run at all.
+        // The first template rendered is the guard's failure page, before CsrfMiddleware has run.
         $rejected = $this->harness->post('/submit');
         self::assertSame(400, $rejected->getStatusCode(), WorkerModeApp::lastError($this->app));
         self::assertSame(['csrf_name' => '', 'csrf_value' => ''], WorkerModeApp::csrfFields($rejected));

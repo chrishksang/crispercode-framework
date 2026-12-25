@@ -14,12 +14,14 @@ use CrisperCode\Twig\TwigFactory;
 use DI\Bridge\Slim\Bridge;
 use DI\Container;
 use MeekroDB;
+use Psr\Container\ContainerInterface;
 use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use ReflectionProperty;
 use Slim\App;
 use Slim\Csrf\Guard;
 use Slim\Psr7\Factory\ResponseFactory;
@@ -27,6 +29,7 @@ use Slim\Views\Twig;
 use Slim\Views\TwigMiddleware;
 use TestDataFactory;
 use Throwable;
+use Twig\Environment;
 
 /**
  * A minimal app wired the way the apps on this framework are: one container
@@ -158,6 +161,17 @@ final class WorkerModeApp
         });
 
         return $app;
+    }
+
+    /**
+     * What a worker loop does to keep one request's globals from the next when RequestResetMiddleware does not.
+     *
+     * @param App<covariant ContainerInterface|null> $app
+     */
+    public static function emptyTwigGlobals(App $app): void
+    {
+        $globals = new ReflectionProperty(Environment::class, 'globals');
+        $globals->setValue($app->getContainer()?->get(Twig::class)->getEnvironment(), []);
     }
 
     /**
