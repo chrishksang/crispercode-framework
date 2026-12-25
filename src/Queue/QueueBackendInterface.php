@@ -43,7 +43,7 @@ interface QueueBackendInterface
     /**
      * Mark a job as successfully completed.
      *
-     * Also accepts a job that was marked failed when this attempt, its last, timed out.
+     * Also accepts a job marked failed because this attempt, its last, timed out.
      *
      * @param QueueJobData $job As returned by claim()
      * @return bool False, with nothing changed, if this worker no longer holds the job

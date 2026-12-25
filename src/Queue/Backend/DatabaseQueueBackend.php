@@ -92,12 +92,15 @@ class DatabaseQueueBackend implements QueueBackendInterface
     }
 
     /**
-     * Only what the manager needs to finish the job; not an entity to save().
+     * Holds only what claim() returned. Never save() it.
      */
     private function toJob(QueueJobData $data): QueueJob
     {
         $job = new QueueJob($this->db);
         $job->id = (int) $data->id;
+        $job->queue = $data->queue;
+        $job->handler = $data->handler;
+        $job->payload = json_encode($data->payload) ?: '{}';
         $job->attempts = $data->attempts;
         $job->maxAttempts = $data->maxAttempts;
 

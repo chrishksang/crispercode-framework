@@ -155,7 +155,7 @@ class WorkCommand extends Command
                         'attempts' => $jobData->attempts,
                     ]);
                 } else {
-                    $this->warnNotHeld($output, $jobData, ['error' => $e->getMessage()]);
+                    $this->warnNotHeld($output, $jobData, $e->getMessage());
                 }
             }
 
@@ -168,17 +168,14 @@ class WorkCommand extends Command
         return Command::SUCCESS;
     }
 
-    /**
-     * @param array<string, string> $context
-     */
-    private function warnNotHeld(OutputInterface $output, QueueJobData $jobData, array $context = []): void
+    private function warnNotHeld(OutputInterface $output, QueueJobData $jobData, ?string $error = null): void
     {
         $output->writeln("<comment>Job {$jobData->id} is no longer held by this worker</comment>");
         $this->logger->warning('Job no longer held by this worker', [
             'job_id' => $jobData->id,
             'handler' => $jobData->handler,
             'attempts' => $jobData->attempts,
-        ] + $context);
+        ] + ($error === null ? [] : ['error' => $error]));
     }
 
     /**

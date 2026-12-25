@@ -134,15 +134,16 @@ class QueueJobManager extends EntityManagerBase
         $this->db->query(
             "UPDATE queue_jobs
             SET status = %s, reserved_at = %s, attempts = attempts + 1
-            WHERE id = %i AND status = %s",
+            WHERE id = %i AND status = %s AND attempts = %i",
             QueueJob::STATUS_PROCESSING,
             $now,
             (int) $row['id'],
-            QueueJob::STATUS_PENDING
+            QueueJob::STATUS_PENDING,
+            (int) $row['attempts']
         );
 
-        // `status = pending` in the WHERE clause is the whole claim: a second
-        // worker that SELECTed the same row matches nothing and gets 0 here.
+        // The WHERE clause is the whole claim: a second worker that SELECTed the
+        // same row matches nothing, even if the first has given the job back.
         if ($this->db->affectedRows() !== 1) {
             return null;
         }
@@ -164,10 +165,12 @@ class QueueJobManager extends EntityManagerBase
             SET reserved_at = %s, attempts = attempts + 1
             WHERE id = %i
             AND status = %s
+            AND attempts = %i
             AND reserved_at <= %s",
             $now,
             (int) $row['id'],
             QueueJob::STATUS_PROCESSING,
+            (int) $row['attempts'],
             $timeoutCutoff
         );
 
@@ -240,8 +243,8 @@ class QueueJobManager extends EntityManagerBase
     /**
      * Mark a job as successfully completed.
      *
-     * Also accepts a job marked failed: a poll can time out the last attempt
-     * while its slow worker is still running.
+     * Also accepts a job marked failed: its last attempt can time out while the
+     * worker is still running.
      *
      * @return bool False if this attempt no longer holds the job.
      */

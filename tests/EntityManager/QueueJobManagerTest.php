@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\CrisperCode\EntityManager;
 
+use CrisperCode\Attribute\EntityManagerAttribute;
 use CrisperCode\Database\SchemaManager;
 use CrisperCode\Entity\QueueJob;
 use CrisperCode\EntityFactory;
@@ -414,7 +415,7 @@ class QueueJobManagerTest extends TestCase
         $this->assertSame([], $this->logger->records);
     }
 
-    public function testASlowWorkerCompletesAJobAlreadyMarkedFailed(): void
+    public function testAJobMarkedFailedCanOnlyBeCompleted(): void
     {
         $id = $this->pushJob('default', ['attempts' => 2]);
         $backend = new DatabaseQueueBackend($this->manager, $this->db);
@@ -422,7 +423,12 @@ class QueueJobManagerTest extends TestCase
         $this->assertNotNull($slow);
         $this->expireReservation($id);
         $this->assertNull($backend->claim('default'));
-        $this->assertNotNull($this->row($id)['failed_at']);
+        $failed = $this->row($id);
+        $this->assertNotNull($failed['failed_at']);
+
+        $this->assertFalse($backend->fail($slow, 'broken'));
+        $this->assertFalse($backend->release($slow));
+        $this->assertSame($failed, $this->row($id));
 
         $this->assertTrue($backend->complete($slow));
 
@@ -431,6 +437,75 @@ class QueueJobManagerTest extends TestCase
         $this->assertNotNull($row['completed_at']);
         $this->assertNull($row['failed_at']);
         $this->assertNull($row['error']);
+    }
+
+    /**
+     * A claim that went through on a stale read would hold the job under the
+     * wrong attempt number, and could never finish it.
+     *
+     * @param array<string, mixed> $row
+     */
+    #[DataProvider('claimableProvider')]
+    public function testAClaimedJobIsHeldEvenIfARivalHadItSinceTheSelect(array $row, int $attempts): void
+    {
+        $id = $this->pushJob('default', $row);
+        $interleaved = false;
+        $this->beforeEachUpdate(function () use ($id, $row, &$interleaved): void {
+            if (!$interleaved) {
+                $interleaved = true;
+                // Claimed and given back, or taken over and timed out again.
+                $this->db->update('queue_jobs', ['attempts' => ($row['attempts'] ?? 0) + 1], 'id = %i', $id);
+            }
+        });
+
+        $job = $this->manager->claimNextJob('default', 60);
+
+        $this->assertNotNull($job);
+        $this->assertSame($attempts, $job->attempts);
+        $this->assertSame($attempts, (int) $this->row($id)['attempts']);
+        $this->assertTrue($this->manager->markCompleted($job));
+    }
+
+    /**
+     * @return array<string, array{array<string, mixed>, int}>
+     */
+    public static function claimableProvider(): array
+    {
+        return [
+            'pending' => [[], 2],
+            'timed out' => [[
+                'status' => QueueJob::STATUS_PROCESSING,
+                'reserved_at' => date('Y-m-d H:i:s', time() - 600),
+                'attempts' => 1,
+                'max_attempts' => 5,
+            ], 3],
+        ];
+    }
+
+    public function testAnOverriddenManagerMethodSeesWhichJobItIs(): void
+    {
+        $this->pushJob('default', ['payload' => '{"note":7}']);
+        $manager = new #[EntityManagerAttribute(entityClass: QueueJob::class)] class (
+            $this->db,
+            new EntityFactory($this->db),
+            $this->logger
+        ) extends QueueJobManager {
+            /** @var list<string> */
+            public array $seen = [];
+
+            public function markFailed(QueueJob $job, string $error): bool
+            {
+                $this->seen = [$job->queue, $job->handler, $job->payload];
+
+                return parent::markFailed($job, $error);
+            }
+        };
+        $backend = new DatabaseQueueBackend($manager, $this->db);
+        $job = $backend->claim('default');
+        $this->assertNotNull($job);
+
+        $this->assertTrue($backend->fail($job, 'broken'));
+        $this->assertSame(['default', 'Tests\\CrisperCode\\NullHandler', '{"note":7}'], $manager->seen);
     }
 
     /**
@@ -521,21 +596,6 @@ class QueueJobManagerTest extends TestCase
             'fail' => [static fn (QueueJobManager $m, QueueJob $job) => $m->markFailed($job, 'broken')],
             'release' => [static fn (QueueJobManager $m, QueueJob $job) => $m->releaseJob($job)],
         ];
-    }
-
-    public function testAJobMarkedFailedCannotBeFailedAgainOrReleased(): void
-    {
-        $id = $this->pushJob('default', ['attempts' => 2]);
-        $backend = new DatabaseQueueBackend($this->manager, $this->db);
-        $slow = $backend->claim('default');
-        $this->assertNotNull($slow);
-        $this->expireReservation($id);
-        $this->assertNull($backend->claim('default'));
-        $failed = $this->row($id);
-
-        $this->assertFalse($backend->fail($slow, 'broken'));
-        $this->assertFalse($backend->release($slow));
-        $this->assertSame($failed, $this->row($id));
     }
 
     #[DataProvider('attemptLimitProvider')]
