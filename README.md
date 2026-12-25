@@ -155,7 +155,7 @@ $ip = $ipAddressHelper->getClientIp($request);
 $result = $authService->attemptLogin($email, $password, $ip, $rememberMe, $userAgent);
 ```
 
-Login attempts are counted, and stored in `login_attempts`, under `IpAddressHelper::rateLimitKey($ip)`: an IPv4 address as it is, an IPv6 address as its /64 network (`2001:db8:1:2::/64`), because one subscriber can use any address in it. Logs and remember-me tokens keep the full address. IPv4 visitors who reach an IPv6-only server through a NAT64 translator (`64:ff9b::/96`) all share one key. Use the same key for the app's own limits (see [Rate limits that are not logins](#rate-limits-that-are-not-logins)).
+Login attempts, and [other limited actions](#rate-limits-that-are-not-logins), are counted and stored under `IpAddressHelper::rateLimitKey($ip)`: an IPv4 address as it is, an IPv6 address as its /64 network (`2001:db8:1:2::/64`), because one subscriber can use any address in it. Logs and remember-me tokens keep the full address. IPv4 visitors who reach an IPv6-only server through a NAT64 translator (`64:ff9b::/96`) all share one key.
 
 **By default no proxy is trusted.** The client IP is the address of whatever connected to PHP (`REMOTE_ADDR`), and `X-Forwarded-For` and every other forwarded header are ignored, since anyone can send them. An app behind a reverse proxy, a load balancer, a CDN or a tunnel has to say which peers are its proxies:
 
@@ -688,21 +688,18 @@ Not covered: the app's own Twig globals and the logged-in user (test those with 
 
 ## Rate limits that are not logins
 
-`ThrottleEventManager` limits actions such as registering or asking for a verification email again. Login lockout stays in `LoginAttemptManager` and its own table, so neither can use up or trip the other. Each kind of action is counted three ways: per IP key, per subject (what the action is aimed at, usually the email address a message would go to) and in total.
+`ThrottleEventManager` limits actions such as registering or asking for a verification email again. Login lockout stays in `LoginAttemptManager` and its own table, so neither can use up or trip the other. Each kind of action is counted three ways: per client IP, per subject (what the action is aimed at, usually the email address a message would go to) and in total.
 
 Call `recordIfAllowed()` before acting, and act only when it returns `true`:
 
 ```php
 use CrisperCode\EntityManager\ThrottleEventManager;
-use CrisperCode\Utils\IpAddressHelper;
-
-$ipKey = IpAddressHelper::rateLimitKey($ipAddressHelper->getClientIp($request));
 
 $allowed = $throttleEvents->recordIfAllowed(
     ThrottleEventManager::KIND_REGISTRATION,
-    $ipKey,
+    $ipAddressHelper->getClientIp($request),
     $email,
-    maxEvents: 5,            // from this IP key
+    maxEvents: 5,            // from this client
     minutes: 60,
     maxEventsPerSubject: 3,  // for this address, from anywhere
     maxEventsTotal: 30       // for the whole site
@@ -714,10 +711,10 @@ if (!$allowed) {
 ```
 
 - The kind is one of the `KIND_*` constants or the app's own (`a-z`, `0-9`, `_`, `.`, `-`; up to 32 characters). The window is 1 to 525600 minutes.
-- Behind a proxy, set `trustedProxies` first (see [Client IP address and trusted proxies](#client-ip-address-and-trusted-proxies)), or all visitors share one IP key.
-- Limits are checked in the order IP key, subject, total. Refused requests are not recorded, so a reached limit clears one window after the oldest counted event. Someone who takes each place as it frees can still hold a subject or the total at its limit.
+- Behind a proxy, set `trustedProxies` first (see [Client IP address and trusted proxies](#client-ip-address-and-trusted-proxies)), or all visitors share one limit. IPv6 clients are counted by their /64 network, as for logins.
+- Limits are checked in the order client IP, subject, total. Refused requests are not recorded, so a reached limit clears one window after the oldest counted event. Someone who takes each place as it frees can still hold a subject or the total at its limit.
 - Subjects are only trimmed and lower-cased; `user+tag@` and provider-specific equivalents count separately. **An action that looks up an account by email must count under the stored email**, because MySQL matches `víctim@example.com` to `victim@example.com` and each spelling would get its own limit. For a resend, look the account up with `$user = $authService->findUserByEmail($email)`, pass `$user?->email ?? $email` as the subject, and call `resendVerificationEmail($user->email)` only if `$user` is not null, with the same answer to the visitor either way.
-- Subjects are stored as an unkeyed SHA-256 digest. Anyone who can read the table can test guessed addresses against it, including ones that never registered, and see the IP key. To prevent that, pass `hash_hmac('sha256', strtolower(trim($email)), $key)` as the subject.
+- Subjects are stored as an unkeyed SHA-256 digest. Anyone who can read the table can test guessed addresses against it, including ones that never registered, and see the client IP. To prevent that, pass `hash_hmac('sha256', strtolower(trim($email)), $key)` as the subject.
 - On MySQL and MariaDB the check and the insert run under a per-kind named lock (`GET_LOCK`), so simultaneous requests cannot overshoot. A request that cannot get the lock within two seconds is refused; pass a PSR-3 logger as the third constructor argument to get a warning when that happens. SQLite and PostgreSQL take no lock and can overshoot.
 - `recordIfAllowed()` throws a `LogicException` inside a transaction, where the counts would miss other requests' events. Do not use it with autocommit off: an implicitly opened transaction may not be detected.
 - Schedule `ThrottleEventManager::cleanupOldEvents()` and `LoginAttemptManager::cleanupOldAttempts()`, or the tables grow for ever. Use an age at least as long as the longest window the app checks.

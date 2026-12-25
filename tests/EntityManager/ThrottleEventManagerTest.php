@@ -673,6 +673,32 @@ class ThrottleEventManagerTest extends TestCase
         $this->assertSame(1, $this->manager->getRecentCount(self::RESEND, $longest));
     }
 
+    public function testAnIpv6ClientIsCountedByItsNetwork(): void
+    {
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '2001:db8:1:2::1', null, 2));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '2001:DB8:1:2:ffff::2', null, 2));
+
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, '2001:db8:1:2::3', null, 2));
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, '2001:db8:1:2::/64', null, 2));
+        $this->assertSame(2, $this->manager->getRecentCount(self::RESEND, '2001:db8:1:2::4'));
+        $this->assertSame(
+            ['2001:db8:1:2::/64'],
+            $this->db->queryFirstColumn('SELECT DISTINCT ip_address FROM throttle_events')
+        );
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '2001:db8:1:3::1', null, 2));
+    }
+
+    public function testAKeyThatIsNotAnAddressIsStoredAsGiven(): void
+    {
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, 'Client-7', null, 1));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, 'Client-8', null, 1));
+
+        $this->assertSame(
+            ['Client-7', 'Client-8'],
+            $this->db->queryFirstColumn('SELECT ip_address FROM throttle_events ORDER BY id')
+        );
+    }
+
     /**
      * @return array<string, array{string|null}>
      */
