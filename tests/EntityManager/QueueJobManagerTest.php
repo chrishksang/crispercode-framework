@@ -8,10 +8,15 @@ use CrisperCode\Database\SchemaManager;
 use CrisperCode\Entity\QueueJob;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\QueueJobManager;
+use CrisperCode\Queue\Backend\DatabaseQueueBackend;
 use MeekroDB;
+use Monolog\Handler\TestHandler;
+use Monolog\Level;
+use Monolog\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
+use Psr\Log\LoggerInterface;
 
 /**
  * Claim semantics, against a real SQLite database rather than a mocked
@@ -23,6 +28,8 @@ class QueueJobManagerTest extends TestCase
     private MeekroDB $db;
     private QueueJobManager $manager;
     private bool $inRival = false;
+    private TestHandler $log;
+    private LoggerInterface $logger;
 
     protected function setUp(): void
     {
@@ -36,7 +43,9 @@ class QueueJobManagerTest extends TestCase
         $schemaManager->setQuiet(true);
         $schemaManager->syncTable(QueueJob::class);
 
-        $this->manager = new QueueJobManager($this->db, new EntityFactory($this->db));
+        $this->log = new TestHandler();
+        $this->logger = new Logger('test', [$this->log]);
+        $this->manager = new QueueJobManager($this->db, new EntityFactory($this->db), $this->logger);
     }
 
     public function testClaimReturnsNullOnAnEmptyQueue(): void
@@ -111,7 +120,7 @@ class QueueJobManagerTest extends TestCase
     {
         $id = $this->pushJob('default');
 
-        $rival = new QueueJobManager($this->db, new EntityFactory($this->db));
+        $rival = new QueueJobManager($this->db, new EntityFactory($this->db), $this->logger);
         $rivalJob = null;
         $interleaved = false;
 
@@ -156,7 +165,7 @@ class QueueJobManagerTest extends TestCase
             'attempts' => 1,
         ]);
 
-        $rival = new QueueJobManager($this->db, new EntityFactory($this->db));
+        $rival = new QueueJobManager($this->db, new EntityFactory($this->db), $this->logger);
         $rivalJob = null;
         $interleaved = false;
 
@@ -200,7 +209,7 @@ class QueueJobManagerTest extends TestCase
             'attempts' => 1,
         ]);
 
-        $rival = new QueueJobManager($this->db, new EntityFactory($this->db));
+        $rival = new QueueJobManager($this->db, new EntityFactory($this->db), $this->logger);
         $rivalJob = null;
         $interleaved = false;
 
@@ -319,6 +328,17 @@ class QueueJobManagerTest extends TestCase
         $this->assertSame(3, (int) $row['attempts']);
         $this->assertNotNull($row['failed_at']);
         $this->assertSame('Worker stopped responding on the final attempt', $row['error']);
+
+        $records = $this->log->getRecords();
+        $this->assertCount(1, $records);
+        $this->assertSame(Level::Error, $records[0]->level);
+        $this->assertSame('Job failed', $records[0]->message);
+        $this->assertSame([
+            'job_id' => (string) $id,
+            'handler' => 'Tests\\CrisperCode\\NullHandler',
+            'error' => 'Worker stopped responding on the final attempt',
+            'attempts' => 3,
+        ], $records[0]->context);
     }
 
     /**
@@ -383,13 +403,18 @@ class QueueJobManagerTest extends TestCase
     }
 
     /**
-     * A caller's own transaction can keep showing an exhausted job that the
+     * A caller's own transaction can keep showing exhausted jobs that the
      * UPDATE no longer matches. The trigger has the same effect.
+     *
+     * @param array<string, mixed> $next
      */
-    public function testAnExhaustedJobThatCannotBeFailedDoesNotBlockTheQueue(): void
+    #[DataProvider('nextJobProvider')]
+    public function testExhaustedJobsThatCannotBeFailedDoNotHideTheNextJob(array $next): void
     {
-        $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
-        $id = $this->pushJob('default');
+        for ($i = 0; $i < 20; $i++) {
+            $this->pushTimedOutJob(['attempts' => 3, 'priority' => 5]);
+        }
+        $id = $this->pushJob('default', $next);
         $this->db->query(
             "CREATE TRIGGER keep_processing BEFORE UPDATE ON queue_jobs WHEN NEW.status = 'failed'
             BEGIN SELECT RAISE(IGNORE); END"
@@ -399,6 +424,22 @@ class QueueJobManagerTest extends TestCase
 
         $this->assertNotNull($job);
         $this->assertSame($id, $job->id);
+        $this->assertSame([], $this->log->getRecords());
+    }
+
+    public function testASlowWorkerCompletesAJobAlreadyMarkedFailed(): void
+    {
+        $id = $this->pushTimedOutJob(['attempts' => 3]);
+        $this->assertNull($this->manager->claimNextJob('default', 60));
+        $this->assertNotNull($this->row($id)['failed_at']);
+
+        (new DatabaseQueueBackend($this->manager, $this->db))->complete((string) $id);
+
+        $row = $this->row($id);
+        $this->assertSame(QueueJob::STATUS_COMPLETED, $row['status']);
+        $this->assertNotNull($row['completed_at']);
+        $this->assertNull($row['failed_at']);
+        $this->assertNull($row['error']);
     }
 
     /**
@@ -423,6 +464,7 @@ class QueueJobManagerTest extends TestCase
         $this->assertNull($row['failed_at']);
         $this->assertNull($row['error']);
         $this->assertSame(3, (int) $row['attempts']);
+        $this->assertSame([], $this->log->getRecords());
     }
 
     /**
@@ -444,7 +486,7 @@ class QueueJobManagerTest extends TestCase
         $urgent = $this->pushTimedOutJob();
         $pending = $this->pushJob('default', ['priority' => -10]);
 
-        $rival = new QueueJobManager($this->db, new EntityFactory($this->db));
+        $rival = new QueueJobManager($this->db, new EntityFactory($this->db), $this->logger);
         $rivalJob = null;
         $interleaved = false;
         $this->beforeEachUpdate(function () use ($rival, &$rivalJob, &$interleaved): void {
@@ -477,7 +519,7 @@ class QueueJobManagerTest extends TestCase
         // SELECTs go through queryFirstRow(), writes through query().
         $db->expects($this->never())->method('query');
 
-        $manager = new QueueJobManager($db, new EntityFactory($this->db));
+        $manager = new QueueJobManager($db, new EntityFactory($this->db), $this->logger);
 
         $this->assertNull($manager->claimNextJob('default'));
     }

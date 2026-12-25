@@ -8,6 +8,7 @@ use CrisperCode\Attribute\EntityManagerAttribute;
 use CrisperCode\Entity\QueueJob;
 use CrisperCode\EntityFactory;
 use MeekroDB;
+use Psr\Log\LoggerInterface;
 
 /**
  * Entity manager for queue jobs.
@@ -19,7 +20,8 @@ class QueueJobManager extends EntityManagerBase
 {
     public function __construct(
         MeekroDB $db,
-        EntityFactory $entityFactory
+        EntityFactory $entityFactory,
+        private LoggerInterface $logger
     ) {
         parent::__construct($db, $entityFactory);
     }
@@ -94,7 +96,9 @@ class QueueJobManager extends EntityManagerBase
      */
     private function findTimedOut(string $queue, string $timeoutCutoff): ?array
     {
-        $exhausted = [];
+        // Exhausted rows that the UPDATE did not match: a caller's transaction
+        // can go on SELECTing them. No id is 0, which keeps the list non-empty.
+        $skip = [0];
 
         while (true) {
             $row = $this->db->queryFirstRow(
@@ -102,26 +106,22 @@ class QueueJobManager extends EntityManagerBase
                 WHERE queue = %s
                 AND status = %s
                 AND reserved_at <= %s
+                AND id NOT IN %li
                 ORDER BY priority DESC, reserved_at ASC, id ASC
                 LIMIT 1",
                 $queue,
                 QueueJob::STATUS_PROCESSING,
-                $timeoutCutoff
+                $timeoutCutoff,
+                $skip
             );
 
             if ($row === null || (int) $row['attempts'] < (int) $row['max_attempts']) {
                 return $row;
             }
 
-            // In a caller's transaction the SELECT can go on returning a row
-            // that the UPDATE no longer matches.
-            $id = (int) $row['id'];
-            if (isset($exhausted[$id])) {
-                return null;
+            if (!$this->failTimedOut($row, $timeoutCutoff)) {
+                $skip[] = (int) $row['id'];
             }
-
-            $exhausted[$id] = true;
-            $this->failTimedOut($id, $timeoutCutoff);
         }
     }
 
@@ -184,9 +184,14 @@ class QueueJobManager extends EntityManagerBase
     /**
      * Fail a job whose last attempt timed out, unless it has been finished or
      * reserved again since the SELECT.
+     *
+     * @param array<string, mixed> $row The row as SELECTed.
+     * @return bool Whether this call failed the job.
      */
-    private function failTimedOut(int $id, string $timeoutCutoff): void
+    private function failTimedOut(array $row, string $timeoutCutoff): bool
     {
+        $error = 'Worker stopped responding on the final attempt';
+
         $this->db->query(
             "UPDATE queue_jobs
             SET status = %s, failed_at = %s, error = %s
@@ -195,11 +200,25 @@ class QueueJobManager extends EntityManagerBase
             AND reserved_at <= %s",
             QueueJob::STATUS_FAILED,
             date('Y-m-d H:i:s'),
-            'Worker stopped responding on the final attempt',
-            $id,
+            $error,
+            (int) $row['id'],
             QueueJob::STATUS_PROCESSING,
             $timeoutCutoff
         );
+
+        if ($this->db->affectedRows() !== 1) {
+            return false;
+        }
+
+        // Same message and context keys as WorkCommand, so that one alert covers both.
+        $this->logger->error('Job failed', [
+            'job_id' => (string) $row['id'],
+            'handler' => $row['handler'],
+            'error' => $error,
+            'attempts' => (int) $row['attempts'],
+        ]);
+
+        return true;
     }
 
     /**
@@ -226,11 +245,16 @@ class QueueJobManager extends EntityManagerBase
 
     /**
      * Mark a job as successfully completed.
+     *
+     * Clears the failure too: a slow worker can finish a job that has already
+     * been marked failed.
      */
     public function markCompleted(QueueJob $job): void
     {
         $job->status = QueueJob::STATUS_COMPLETED;
         $job->completedAt = date('Y-m-d H:i:s');
+        $job->failedAt = null;
+        $job->error = null;
         $job->save();
     }
 

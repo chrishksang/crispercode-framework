@@ -52,6 +52,8 @@ PHP needs the `mbstring` extension, and MeekroDB has to be 3.1.6 or later.
 
 - A job whose worker dies on its last attempt becomes `failed` when its reservation times out. It was retried without limit. Keep `queue:work --timeout` longer than the longest job.
 - A timed-out job is claimed ahead of pending jobs of lower priority.
+- A completed job no longer keeps the `error` of an earlier attempt.
+- `QueueJobManager` takes a `LoggerInterface` as its third argument. Autowiring handles it; a definition that builds it by hand has to pass it.
 
 **Overridden methods**
 
