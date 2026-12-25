@@ -88,6 +88,28 @@ class FrameworkConfigClientIpTest extends TestCase
         new FrameworkConfig(rootPath: '/tmp', trustedProxies: ['172.16.0.0/12'], clientIpHeader: $name);
     }
 
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function unusableHeaderNames(): array
+    {
+        return [
+            'a list' => ['X-Forwarded-For', 'Leave it unset'],
+            'a list, in another case' => ['x-forwarded-for', 'Leave it unset'],
+            'server param' => ['HTTP_CF_CONNECTING_IP', 'as the proxy sends it'],
+            'server param, in another case' => ['http_x_real_ip', 'as the proxy sends it'],
+        ];
+    }
+
+    #[DataProvider('unusableHeaderNames')]
+    public function testConstructorRejectsAClientIpHeaderThatCannotWork(string $name, string $message): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+
+        new FrameworkConfig(rootPath: '/tmp', trustedProxies: ['172.16.0.0/12'], clientIpHeader: $name);
+    }
+
     public function testConstructorRejectsClientIpHeaderWithoutTrustedProxies(): void
     {
         $this->expectException(\InvalidArgumentException::class);

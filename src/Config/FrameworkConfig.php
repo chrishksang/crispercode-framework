@@ -100,7 +100,7 @@ class FrameworkConfig
      *     single value, such as `Cf-Connecting-Ip`. Null reads `X-Forwarded-For` instead.
      *
      * @throws \InvalidArgumentException If the environment is not supported, the system master key is empty, the
-     *                                   base URL, a trusted proxy or the client IP header name is not valid, or
+     *                                   base URL, a trusted proxy or the client IP header name is not usable, or
      *                                   a client IP header is given without trusted proxies.
      */
     public function __construct(
@@ -176,6 +176,19 @@ class FrameworkConfig
             throw new \InvalidArgumentException(
                 sprintf('Client IP header "%s" is not a valid HTTP header name.', $clientIpHeader)
             );
+        }
+        // Either of these would leave clients recorded under the proxy's address, with nothing to say so
+        if ($clientIpHeader !== null && strcasecmp($clientIpHeader, 'X-Forwarded-For') === 0) {
+            throw new \InvalidArgumentException(
+                'Client IP header cannot be X-Forwarded-For, which is a list. Leave it unset to read X-Forwarded-For.'
+            );
+        }
+        if ($clientIpHeader !== null && stripos($clientIpHeader, 'HTTP_') === 0) {
+            throw new \InvalidArgumentException(sprintf(
+                'Client IP header "%s" is a server variable name. Name the header as the proxy sends it, ' .
+                'such as Cf-Connecting-Ip.',
+                $clientIpHeader
+            ));
         }
         // Without a trusted proxy the header is never read, and every client would share the proxy's address
         if ($clientIpHeader !== null && $this->trustedProxies === []) {
