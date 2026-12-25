@@ -148,14 +148,14 @@ A config can be built without a base URL, so an app that sends no links needs no
 
 ## Client IP address and trusted proxies
 
-`CrisperCode\Utils\IpAddressHelper` gives the client IP address of a request. PHP-DI can autowire it from `FrameworkConfig`. `AuthMiddleware` uses it for the address on remember-me tokens; for login rate limiting the app passes the address to `AuthService` itself:
+`CrisperCode\Utils\IpAddressHelper` gives the client IP address of a request. PHP-DI can autowire it from `FrameworkConfig`. `AuthMiddleware` uses it for the address on remember-me tokens; for a login the app passes the address to `AuthService` itself:
 
 ```php
-$key = IpAddressHelper::rateLimitKey($ipAddressHelper->getClientIp($request));
-$result = $authService->attemptLogin($email, $password, $key, $rememberMe, $userAgent);
+$ip = $ipAddressHelper->getClientIp($request);
+$result = $authService->attemptLogin($email, $password, $ip, $rememberMe, $userAgent);
 ```
 
-`rateLimitKey()` gives an IPv4 address as it is and an IPv6 address as its /64 network (`2001:db8:1:2::/64`). One IPv6 subscriber can use any address in a /64, so counting full addresses would let them avoid the lockout. Give the same key to `getLockoutSeconds()`. Anything that is not an IP address gives `UNKNOWN_IP`.
+Login attempts are counted, and stored in `login_attempts`, under `IpAddressHelper::rateLimitKey($ip)`: an IPv4 address as it is, an IPv6 address as its /64 network (`2001:db8:1:2::/64`), because one subscriber can use any address in it. Logs and remember-me tokens keep the full address. Use the same key for the app's own limits (see [Rate limits that are not logins](#rate-limits-that-are-not-logins)).
 
 **By default no proxy is trusted.** The client IP is the address of whatever connected to PHP (`REMOTE_ADDR`), and `X-Forwarded-For` and every other forwarded header are ignored, since anyone can send them. An app behind a reverse proxy, a load balancer, a CDN or a tunnel has to say which peers are its proxies:
 
@@ -505,7 +505,8 @@ Two things are the app's to guard:
 ### Upgrading to 0.6.0
 
 - `AuthService::findUserByEmail()` returns `null`, without a query, for an email that is not valid UTF-8, is longer than 254 characters or contains a control character. An app that uses it to check whether an address is taken must validate the format first. `attemptLogin()` treats such an email as invalid credentials: the usual answer, at the usual cost, counted towards the client's lockout.
-- A client address given to `attemptLogin()`, `login()`, `attemptRememberMeLogin()` or `getLockoutSeconds()` that is neither an IP address nor a network key of the form address/prefix length (`2001:db8:1:2::/64`) is recorded as `0.0.0.0`, `AuthService::UNKNOWN_IP_ADDRESS`, and a warning is logged. All such clients share one lockout.
+- `LoginAttemptManager` counts and stores an IPv6 client as its /64 network, also for an app that calls it directly. Lockouts of IPv6 clients that are running at the upgrade are forgotten. An app that reads `login_attempts.ip_address` itself has to look IPv6 addresses up by `IpAddressHelper::rateLimitKey()`.
+- Client addresses are stored in canonical form. One that is neither an IP address nor a network (`2001:db8:1:2::/64`) is recorded as `IpAddressHelper::UNKNOWN_IP` (`0.0.0.0`), and `AuthService` logs a warning. All such clients share one lockout.
 - A login's attempts are counted under the email the account is stored with, where the database matched the submitted spelling to an account. `attemptLogin()` now looks the user up before it checks the lockout.
 - `AuthService` has a new optional constructor argument, `requireVerifiedEmail`, off by default. Nothing changes until an app turns it on; see "Requiring a verified email". A subclass that overrides the constructor has to pass it on to use it.
 
@@ -713,7 +714,7 @@ if (!$allowed) {
 
 Run `schema:sync` before deploying app code that uses `ThrottleEventManager`: it creates `throttle_events` and adds the index `idx_login_attempt_ip_time` to `login_attempts`. Logging in works without it.
 
-`LoginAttemptManager::isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated: they count login attempts, not registrations. Use `recordIfAllowed()` with `KIND_REGISTRATION`. Until then, give them the same IP key as `attemptLogin()`: with a full IPv6 address where logins are counted by `rateLimitKey()`, they find nothing and allow everything.
+`LoginAttemptManager::isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated: they count login attempts, not registrations. Use `recordIfAllowed()` with `KIND_REGISTRATION`.
 
 ## Testing (contributors)
 

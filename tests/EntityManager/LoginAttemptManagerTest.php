@@ -65,6 +65,31 @@ class LoginAttemptManagerTest extends TestCase
         $this->assertEqualsWithDelta(time(), strtotime((string) $rows[0]['attempted_at']), 5);
     }
 
+    public function testEveryMethodCountsAnIpv6ClientByItsNetwork(): void
+    {
+        for ($i = 1; $i <= 5; $i++) {
+            $this->manager->recordAttempt("target{$i}@example.com", "2001:db8:1:2::{$i}", false);
+        }
+
+        $this->assertSame(
+            ['2001:db8:1:2::/64'],
+            $this->db->queryFirstColumn('SELECT DISTINCT ip_address FROM login_attempts')
+        );
+        // Another host in the network, and the network key itself.
+        foreach (['2001:db8:1:2:ffff::9', '2001:db8:1:2::/64'] as $ip) {
+            $this->assertGreaterThan(0, $this->manager->getLockoutSecondsRemaining('new@example.com', $ip));
+            $this->assertFalse($this->manager->isLoginAllowed('new@example.com', $ip));
+            $this->assertSame(5, $this->manager->getRecentFailedCount('new@example.com', $ip));
+            $this->assertSame(5, $this->manager->getRecentRegistrationCount($ip));
+            $this->assertFalse($this->manager->isRegistrationAllowed($ip));
+        }
+        $this->assertTrue($this->manager->isLoginAllowed('new@example.com', '2001:db8:1:3::1'));
+
+        $this->manager->clearFailedAttempts('target1@example.com', '2001:db8:1:2::ffff');
+
+        $this->assertSame(4, $this->manager->getRecentFailedCount('new@example.com', '2001:db8:1:2::1'));
+    }
+
     public function testEmailIsNormalizedToLowercase(): void
     {
         $attempt = $this->manager->recordAttempt('  TEST@Example.COM ', self::IP_A, true);
