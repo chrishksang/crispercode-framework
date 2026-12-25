@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrisperCode\Tests\Config;
 
 use CrisperCode\Config\FrameworkConfig;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -12,6 +13,34 @@ use PHPUnit\Framework\TestCase;
  */
 class FrameworkConfigTest extends TestCase
 {
+    private const array VARIABLES = ['ENVIRONMENT', 'SYSTEM_MASTER_KEY', 'DB_DSN', 'DB_HOST', 'MYSQL_HOST'];
+
+    /** @var array<string, array{string|null, string|null, string|null}> */
+    private array $saved = [];
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+
+        foreach (self::VARIABLES as $name) {
+            $process = getenv($name);
+            $this->saved[$name] = [
+                $_ENV[$name] ?? null,
+                $_SERVER[$name] ?? null,
+                $process === false ? null : $process,
+            ];
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->saved as $name => $values) {
+            $this->setVariable($name, ...$values);
+        }
+
+        parent::tearDown();
+    }
+
     /**
      * Tests that constructor throws exception for empty system master key.
      */
@@ -52,9 +81,6 @@ class FrameworkConfigTest extends TestCase
         $this->assertSame('valid_key_12345678', $config->getSystemMasterKey());
     }
 
-    /**
-     * Tests that isProduction returns true only for production environment.
-     */
     public function testIsProductionReturnsTrueOnlyForProduction(): void
     {
         $prodConfig = new FrameworkConfig(
@@ -267,5 +293,142 @@ class FrameworkConfigTest extends TestCase
         $config = FrameworkConfig::fromEnvironment('/srv/src', 'rns');
 
         $this->assertSame('/srv/src/vendor', $config->getVendorPath());
+    }
+
+    public function testSupportedEnvironments(): void
+    {
+        $this->assertSame(
+            ['production', 'staging', 'test', 'development'],
+            FrameworkConfig::ENVIRONMENTS
+        );
+        $this->assertSame('production', FrameworkConfig::ENVIRONMENT_PRODUCTION);
+        $this->assertSame('staging', FrameworkConfig::ENVIRONMENT_STAGING);
+        $this->assertSame('test', FrameworkConfig::ENVIRONMENT_TEST);
+        $this->assertSame('development', FrameworkConfig::ENVIRONMENT_DEVELOPMENT);
+    }
+
+    public function testConstructorAcceptsEverySupportedEnvironment(): void
+    {
+        foreach (FrameworkConfig::ENVIRONMENTS as $environment) {
+            $config = new FrameworkConfig(rootPath: '/tmp', environment: $environment);
+
+            $this->assertSame($environment, $config->getEnvironment());
+        }
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unsupportedEnvironmentProvider(): array
+    {
+        return [
+            'another case' => ['Production'],
+            'upper case' => ['DEVELOPMENT'],
+            'abbreviation' => ['prod'],
+            'abbreviated development' => ['dev'],
+            'another word for test' => ['testing'],
+            'typo' => ['prodution'],
+            'local' => ['local'],
+            'surrounding space' => [' production'],
+            'trailing newline' => ["development\n"],
+            'empty' => [''],
+        ];
+    }
+
+    #[DataProvider('unsupportedEnvironmentProvider')]
+    public function testConstructorRejectsAnUnsupportedEnvironment(string $environment): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('production, staging, test, development');
+
+        new FrameworkConfig(rootPath: '/tmp', environment: $environment);
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function unsupportedEnvironmentVariableProvider(): array
+    {
+        // An empty variable counts as unset, which is what Compose passes for ENVIRONMENT=${ENVIRONMENT}
+        return array_filter(
+            self::unsupportedEnvironmentProvider(),
+            static fn (array $case): bool => $case[0] !== ''
+        );
+    }
+
+    #[DataProvider('unsupportedEnvironmentVariableProvider')]
+    public function testFromEnvironmentRejectsAnUnsupportedEnvironment(string $environment): void
+    {
+        $this->setVariable('ENVIRONMENT', $environment, null, null);
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        FrameworkConfig::fromEnvironment('/tmp');
+    }
+
+    public function testFromEnvironmentTreatsAnEmptyEnvironmentAsUnset(): void
+    {
+        $this->setVariable('ENVIRONMENT', '', '', '');
+
+        $this->assertSame('production', FrameworkConfig::fromEnvironment('/tmp')->getEnvironment());
+    }
+
+    public function testFromEnvironmentFallsBackToGetenv(): void
+    {
+        $this->setVariable('ENVIRONMENT', null, null, 'development');
+
+        $this->assertSame('development', FrameworkConfig::fromEnvironment('/tmp')->getEnvironment());
+    }
+
+    public function testFromEnvironmentPrefersTheSuperglobalsOverGetenv(): void
+    {
+        $this->setVariable('ENVIRONMENT', null, 'staging', 'development');
+        $this->assertSame('staging', FrameworkConfig::fromEnvironment('/tmp')->getEnvironment());
+
+        $this->setVariable('ENVIRONMENT', 'test', 'staging', 'development');
+        $this->assertSame('test', FrameworkConfig::fromEnvironment('/tmp')->getEnvironment());
+    }
+
+    public function testFromEnvironmentRejectsAnUnsupportedValueFromGetenv(): void
+    {
+        $this->setVariable('ENVIRONMENT', null, null, 'Production');
+
+        $this->expectException(\InvalidArgumentException::class);
+
+        FrameworkConfig::fromEnvironment('/tmp');
+    }
+
+    public function testUnsupportedEnvironmentIsNamedAsGiven(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('Environment "prod/eu" is not supported.');
+
+        new FrameworkConfig(rootPath: '/tmp', environment: 'prod/eu');
+    }
+
+    public function testFromEnvironmentReadsOnlyTheEnvironmentFromGetenv(): void
+    {
+        $this->setVariable('SYSTEM_MASTER_KEY', null, null, 'process-key');
+        $this->setVariable('DB_DSN', null, null, '');
+        $this->setVariable('DB_HOST', null, null, 'process-host');
+        $this->setVariable('MYSQL_HOST', 'env-host', null, null);
+
+        $config = FrameworkConfig::fromEnvironment('/tmp');
+
+        $this->assertSame('', $config->getSystemMasterKey());
+        $this->assertNull($config->getDbDsn());
+        $this->assertSame('env-host', $config->getDbHost());
+    }
+
+    private function setVariable(string $name, ?string $env, ?string $server, ?string $process): void
+    {
+        unset($_ENV[$name], $_SERVER[$name]);
+        if ($env !== null) {
+            $_ENV[$name] = $env;
+        }
+        if ($server !== null) {
+            $_SERVER[$name] = $server;
+        }
+        putenv($process === null ? $name : $name . '=' . $process);
     }
 }

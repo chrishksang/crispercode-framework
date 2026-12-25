@@ -135,7 +135,7 @@ class TestDataFactory
     {
         $defaults = [
             'email' => 'test' . uniqid() . '@example.com',
-            'password_hash' => password_hash('password123', PASSWORD_DEFAULT),
+            'password_hash' => $overrides['password_hash'] ?? password_hash('password123', PASSWORD_DEFAULT),
             'created_at' => date('Y-m-d H:i:s'),
         ];
 

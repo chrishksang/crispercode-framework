@@ -36,7 +36,8 @@ class RequestResetMiddleware
      * @param array<string, mixed> $globalDefaults The app's own Twig globals and the value each
      *        starts every request with.
      *
-     * @throws InvalidArgumentException If a default is not keyed by a global's name, or is for `csrf`.
+     * @throws InvalidArgumentException If a default is not keyed by a global's name, or is for `csrf` or
+     *         `csp_nonce`.
      */
     public function __construct(
         private readonly AuthService $authService,
@@ -55,6 +56,14 @@ class RequestResetMiddleware
         if (array_key_exists('csrf', $globalDefaults)) {
             throw new InvalidArgumentException(
                 'The "csrf" Twig global is reset by the framework and cannot be given an app default.'
+            );
+        }
+
+        // This middleware runs inside ContentSecurityPolicyMiddleware and would replace the nonce it set.
+        if (array_key_exists(ContentSecurityPolicyMiddleware::TWIG_GLOBAL, $globalDefaults)) {
+            throw new InvalidArgumentException(
+                'The "csp_nonce" Twig global is set and cleared by ContentSecurityPolicyMiddleware and cannot'
+                . ' be given an app default.'
             );
         }
     }

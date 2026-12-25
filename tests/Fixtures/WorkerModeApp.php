@@ -6,6 +6,7 @@ namespace Tests\CrisperCode\Fixtures;
 
 use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Entity\User;
+use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
 use CrisperCode\Middleware\CsrfMiddleware;
 use CrisperCode\Middleware\ErrorMiddleware;
 use CrisperCode\Middleware\RequestResetMiddleware;
@@ -14,12 +15,15 @@ use CrisperCode\Twig\TwigFactory;
 use DI\Bridge\Slim\Bridge;
 use DI\Container;
 use MeekroDB;
+use Psr\Container\ContainerInterface;
 use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use ReflectionProperty;
+use RuntimeException;
 use Slim\App;
 use Slim\Csrf\Guard;
 use Slim\Psr7\Factory\ResponseFactory;
@@ -27,6 +31,7 @@ use Slim\Views\Twig;
 use Slim\Views\TwigMiddleware;
 use TestDataFactory;
 use Throwable;
+use Twig\Environment;
 
 /**
  * A minimal app wired the way the apps on this framework are: one container
@@ -46,17 +51,22 @@ final class WorkerModeApp
 
     /**
      * @param bool $requestReset False leaves RequestResetMiddleware out, as in an app that has not adopted it.
+     * @param string $environment "development" makes ErrorMiddleware rethrow what it catches.
      *
      * @return App<Container>
      */
-    public static function create(bool $requestReset = true, ?LoggerInterface $logger = null): App
-    {
+    public static function create(
+        bool $requestReset = true,
+        ?LoggerInterface $logger = null,
+        string $environment = 'production',
+        bool $csp = false,
+    ): App {
         $logger ??= new NullLogger();
 
         $container = new Container([
             FrameworkConfig::class => \DI\factory(fn (): FrameworkConfig => new FrameworkConfig(
                 rootPath: __DIR__,
-                environment: 'production',
+                environment: $environment,
                 appName: 'WorkerModeApp',
                 templatesPath: __DIR__ . '/templates/worker-mode',
             )),
@@ -94,7 +104,8 @@ final class WorkerModeApp
 
         $app = Bridge::create($container);
 
-        // Last added runs first: Error -> (recorder) -> RequestReset -> Guard -> Csrf -> Twig -> route.
+        // Last added runs first: (ContentSecurityPolicy) -> Error -> (recorder) -> RequestReset -> Guard -> Csrf
+        // -> Twig -> route.
         $app->add(TwigMiddleware::create($app, $container->get(Twig::class)));
         $app->add(CsrfMiddleware::class);
         $app->add(Guard::class);
@@ -118,6 +129,9 @@ final class WorkerModeApp
             }
         );
         $app->add(ErrorMiddleware::class);
+        if ($csp) {
+            $app->add(ContentSecurityPolicyMiddleware::class);
+        }
 
         $app->get('/health', function (ResponseInterface $response): ResponseInterface {
             $response->getBody()->write('ok');
@@ -131,6 +145,13 @@ final class WorkerModeApp
 
             return $twig->render($response, 'form.twig');
         });
+        $app->get('/script', fn (ResponseInterface $response, Twig $twig): ResponseInterface =>
+            $twig->render($response, 'script.twig'));
+        $app->get('/boom', fn (): never => throw new RuntimeException('The controller failed.'));
+        $app->get('/boom-middleware', fn (ResponseInterface $response): ResponseInterface => $response)
+            ->add(fn (): never => throw new RuntimeException('A middleware inside the stack failed.'));
+        $app->get('/own-policy', fn (ResponseInterface $response): ResponseInterface =>
+            $response->withHeader('Content-Security-Policy', "default-src 'none'"));
         $app->post('/submit', function (ResponseInterface $response): ResponseInterface {
             $response->getBody()->write('saved');
 
@@ -154,6 +175,17 @@ final class WorkerModeApp
         });
 
         return $app;
+    }
+
+    /**
+     * What a worker loop does to keep one request's globals from the next when RequestResetMiddleware does not.
+     *
+     * @param App<covariant ContainerInterface|null> $app
+     */
+    public static function emptyTwigGlobals(App $app): void
+    {
+        $globals = new ReflectionProperty(Environment::class, 'globals');
+        $globals->setValue($app->getContainer()?->get(Twig::class)->getEnvironment(), []);
     }
 
     /**
