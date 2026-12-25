@@ -13,7 +13,7 @@ use PHPUnit\Framework\TestCase;
  */
 class FrameworkConfigTest extends TestCase
 {
-    private const array VARIABLES = ['ENVIRONMENT', 'SYSTEM_MASTER_KEY'];
+    private const array VARIABLES = ['ENVIRONMENT', 'SYSTEM_MASTER_KEY', 'DB_DSN', 'DB_HOST', 'MYSQL_HOST'];
 
     /** @var array<string, array{string|null, string|null, string|null}> */
     private array $saved = [];
@@ -406,14 +406,18 @@ class FrameworkConfigTest extends TestCase
         new FrameworkConfig(rootPath: '/tmp', environment: 'prod/eu');
     }
 
-    public function testFromEnvironmentReadsAnEmptyValueFromGetenvAsEmpty(): void
+    public function testFromEnvironmentReadsOnlyTheEnvironmentFromGetenv(): void
     {
-        $this->setVariable('SYSTEM_MASTER_KEY', null, null, '');
+        $this->setVariable('SYSTEM_MASTER_KEY', null, null, 'process-key');
+        $this->setVariable('DB_DSN', null, null, '');
+        $this->setVariable('DB_HOST', null, null, 'process-host');
+        $this->setVariable('MYSQL_HOST', 'env-host', null, null);
 
-        $this->expectException(\InvalidArgumentException::class);
-        $this->expectExceptionMessage('System master key cannot be an empty string');
+        $config = FrameworkConfig::fromEnvironment('/tmp');
 
-        FrameworkConfig::fromEnvironment('/tmp');
+        $this->assertSame('', $config->getSystemMasterKey());
+        $this->assertNull($config->getDbDsn());
+        $this->assertSame('env-host', $config->getDbHost());
     }
 
     private function setVariable(string $name, ?string $env, ?string $server, ?string $process): void

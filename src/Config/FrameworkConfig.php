@@ -162,7 +162,8 @@ class FrameworkConfig
      * Create a configuration instance from environment variables.
      * Useful for quick setup where all config comes from env.
      *
-     * Reads $_ENV, then $_SERVER, then getenv(). An unset or empty ENVIRONMENT means production.
+     * Reads $_ENV, then $_SERVER, and for ENVIRONMENT alone then getenv(). An unset or empty ENVIRONMENT means
+     * production.
      *
      * @throws \InvalidArgumentException If the constructor refuses a value.
      */
@@ -171,12 +172,13 @@ class FrameworkConfig
         string $appName = 'Application',
         ?string $vendorPath = null
     ): self {
-        $environment = self::getEnv('ENVIRONMENT') ?? '';
+        // Only here: a DB_HOST found by getenv() alone would override a MYSQL_HOST in $_ENV
+        $environment = self::getEnv('ENVIRONMENT') ?? getenv('ENVIRONMENT');
         $baseUrl = self::getEnv('BASE_URL');
 
         return new self(
             rootPath: $rootPath,
-            environment: $environment === '' ? self::ENVIRONMENT_PRODUCTION : $environment,
+            environment: in_array($environment, [false, ''], true) ? self::ENVIRONMENT_PRODUCTION : $environment,
             appName: $appName,
             vendorPath: $vendorPath,
             dbDriver: self::getEnv('DB_DRIVER'),
@@ -195,17 +197,15 @@ class FrameworkConfig
     }
 
     /**
-     * Get environment variable from $_ENV, $_SERVER or getenv(), in that order.
+     * Get environment variable from $_ENV or $_SERVER.
      *
      * @param string $key Environment variable name.
      * @return string|null The value or null if not set.
      */
     private static function getEnv(string $key): ?string
     {
-        // $_ENV is empty unless variables_order has E, and neither superglobal sees putenv()
-        $value = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
-
-        return $value === false ? null : $value;
+        // Prefer $_ENV, fallback to $_SERVER
+        return $_ENV[$key] ?? $_SERVER[$key] ?? null;
     }
 
     public function getRootPath(): string

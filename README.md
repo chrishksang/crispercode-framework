@@ -90,7 +90,7 @@ If you prefer, you can configure database settings via environment variables:
 
 Legacy `MYSQL_*` variables are also supported.
 
-`FrameworkConfig::fromEnvironment()` also reads `ENVIRONMENT`, `SYSTEM_MASTER_KEY` and `BASE_URL`. It looks for each variable in `$_ENV`, then `$_SERVER`, then `getenv()`. Ask the config for the environment, not `getenv('ENVIRONMENT')`, so the app and the framework cannot disagree about it.
+`FrameworkConfig::fromEnvironment()` also reads `ENVIRONMENT`, `SYSTEM_MASTER_KEY` and `BASE_URL`. It looks for each variable in `$_ENV`, then `$_SERVER`; for `ENVIRONMENT` alone it then tries `getenv()`. Ask the config for the environment, not `getenv('ENVIRONMENT')`, so the app and the framework cannot disagree about it.
 
 ### Environments
 
@@ -116,10 +116,7 @@ Use `SessionConfig::IDLE_LIFETIME_SECONDS` (also `session.gc_maxlifetime`) in an
 - An `ENVIRONMENT` outside the four values above throws; it used to run as neither production nor development.
 - The session cookie is now `Secure` in `staging` and `test` too; see the note above about plain HTTP.
 - `staging` now caches compiled templates. It needs a writable cache path (`rootPath/cache` by default), cleared on deploy; without one every page fails with `Unable to create the cache directory`.
-- `fromEnvironment()` now falls back to `getenv()`, for every variable. Check what the process environment holds before upgrading, because an app may start in a different environment or connect to a different database:
-  - `$_ENV` and `$_SERVER` win only for the same name. `DB_HOST` in the process environment beats `MYSQL_HOST` in `$_ENV`, and a `DB_DSN` there replaces the driver, host, port and name set anywhere else.
-  - An empty variable counts as set, except `ENVIRONMENT` and `BASE_URL`. An empty `DB_DSN` or `DB_PORT` breaks the connection, and an empty `SYSTEM_MASTER_KEY` throws.
-  - A test that calls `putenv('ENVIRONMENT=development')` first gets a development config.
+- `fromEnvironment()` now falls back to `getenv()` for `ENVIRONMENT`, so an app that ran as `production` because the variable was only in the process environment, or set with `putenv()`, takes that value instead. A test that calls `putenv('ENVIRONMENT=development')` first gets a development config.
 
 ## Base URL
 
