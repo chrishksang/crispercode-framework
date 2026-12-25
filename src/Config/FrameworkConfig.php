@@ -36,6 +36,25 @@ namespace CrisperCode\Config;
  */
 class FrameworkConfig
 {
+    public const string ENVIRONMENT_PRODUCTION = 'production';
+    public const string ENVIRONMENT_STAGING = 'staging';
+    public const string ENVIRONMENT_TEST = 'test';
+    public const string ENVIRONMENT_DEVELOPMENT = 'development';
+
+    /**
+     * The only values the environment may take, compared exactly.
+     *
+     * Development alone relaxes security: it shows error details and drops the session cookie's Secure flag.
+     *
+     * @var list<string>
+     */
+    public const array ENVIRONMENTS = [
+        self::ENVIRONMENT_PRODUCTION,
+        self::ENVIRONMENT_STAGING,
+        self::ENVIRONMENT_TEST,
+        self::ENVIRONMENT_DEVELOPMENT,
+    ];
+
     private string $rootPath;
     private string $environment;
     private string $appName;
@@ -70,11 +89,12 @@ class FrameworkConfig
      * @param string|null $baseUrl Public URL the app is served from, e.g. https://example.com or
      *                             https://example.com/app. Null means none is configured.
      *
-     * @throws \InvalidArgumentException If the system master key is empty or the base URL is not valid.
+     * @throws \InvalidArgumentException If the environment is not supported, the system master key is empty or the
+     *                                   base URL is not valid.
      */
     public function __construct(
         string $rootPath,
-        string $environment = 'production',
+        string $environment = self::ENVIRONMENT_PRODUCTION,
         string $appName = 'Application',
         ?string $sessionName = null,
         ?string $templatesPath = null,
@@ -94,6 +114,15 @@ class FrameworkConfig
         #[\SensitiveParameter] ?string $baseUrl = null,
     ) {
         $this->rootPath = rtrim($rootPath, '/');
+
+        // A misspelt environment must stop the app, not run as an unintended one
+        if (!in_array($environment, self::ENVIRONMENTS, true)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Environment %s is not supported. Use one of: %s.',
+                json_encode($environment, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES),
+                implode(', ', self::ENVIRONMENTS)
+            ));
+        }
         $this->environment = $environment;
         $this->appName = $appName;
 
@@ -133,18 +162,23 @@ class FrameworkConfig
      * Create a configuration instance from environment variables.
      * Useful for quick setup where all config comes from env.
      *
-     * Reads from $_ENV (preferred) with fallback to $_SERVER.
+     * Reads $_ENV, then $_SERVER, and for ENVIRONMENT alone then getenv(). An unset or empty ENVIRONMENT means
+     * production.
+     *
+     * @throws \InvalidArgumentException If the constructor refuses a value.
      */
     public static function fromEnvironment(
         string $rootPath,
         string $appName = 'Application',
         ?string $vendorPath = null
     ): self {
+        // Only here: a DB_HOST found by getenv() alone would override a MYSQL_HOST in $_ENV
+        $environment = self::getEnv('ENVIRONMENT') ?? getenv('ENVIRONMENT');
         $baseUrl = self::getEnv('BASE_URL');
 
         return new self(
             rootPath: $rootPath,
-            environment: self::getEnv('ENVIRONMENT') ?? 'production',
+            environment: in_array($environment, [false, ''], true) ? self::ENVIRONMENT_PRODUCTION : $environment,
             appName: $appName,
             vendorPath: $vendorPath,
             dbDriver: self::getEnv('DB_DRIVER'),
@@ -186,12 +220,15 @@ class FrameworkConfig
 
     public function isDevelopment(): bool
     {
-        return $this->environment === 'development';
+        return $this->environment === self::ENVIRONMENT_DEVELOPMENT;
     }
 
+    /**
+     * False for staging too. To decide whether to relax a safeguard, use isDevelopment().
+     */
     public function isProduction(): bool
     {
-        return $this->environment === 'production';
+        return $this->environment === self::ENVIRONMENT_PRODUCTION;
     }
 
     public function getAppName(): string

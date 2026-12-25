@@ -7,6 +7,7 @@ namespace Tests\CrisperCode\Twig;
 use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Middleware\CsrfMiddleware;
 use CrisperCode\Twig\TwigFactory;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -108,6 +109,32 @@ class TwigFactoryTest extends TestCase
         self::assertNotEmpty($csrf['name']);
         self::assertNotEmpty($csrf['value']);
         self::assertTrue($guard->validateToken($csrf['name'], $csrf['value']));
+    }
+
+    /**
+     * @return array<string, array{string, bool}>
+     */
+    public static function templateCacheProvider(): array
+    {
+        return [
+            'production' => ['production', true],
+            'staging' => ['staging', true],
+            'test' => ['test', false],
+            'development' => ['development', false],
+        ];
+    }
+
+    #[DataProvider('templateCacheProvider')]
+    public function testCompiledTemplatesAreCachedOnlyWhereTheAppIsDeployed(string $environment, bool $cached): void
+    {
+        $twig = TwigFactory::create(new FrameworkConfig(
+            rootPath: __DIR__,
+            environment: $environment,
+            templatesPath: __DIR__ . '/../Fixtures/templates/worker-mode',
+            cachePath: '/nonexistent/twig-cache',
+        ));
+
+        self::assertSame($cached ? '/nonexistent/twig-cache' : false, $twig->getEnvironment()->getCache());
     }
 
     private function createTwig(): Twig
