@@ -13,6 +13,7 @@ use Psr\Log\LoggerInterface;
  *
  * Sends emails via the AWS Simple Email Service.
  * Requires AWS credentials and a verified sender email/domain.
+ * The app must require aws/aws-sdk-php itself.
  *
  * @package CrisperCode\Service\Email
  */

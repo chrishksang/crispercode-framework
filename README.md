@@ -232,6 +232,18 @@ RUN frankenphp version > /etc/frankenphp-version
 
 Pass another path to `ServerRuntime::fromEnvironment()` if the file lives elsewhere. A missing or unparseable file leaves `caddyVersion` null (and `frankenphpVersion` too, outside the FrankenPHP SAPI).
 
+## Email
+
+`CrisperCode\Service\Email\EmailServiceInterface` has two implementations: `LogEmailService` writes each message to the log, and `SesEmailService` sends through Amazon SES. The second needs the AWS SDK, which the app installs itself:
+
+```bash
+composer require aws/aws-sdk-php:^3.371.4
+```
+
+### Upgrading to 0.6.0
+
+The framework no longer installs `aws/aws-sdk-php`. An app that uses `SesEmailService`, or the SDK directly, has to require it in the same change as the upgrade. Without it, nothing fails until the service is first built, with `Class "Aws\Ses\SesClient" not found`.
+
 ## Sentry
 
 `CrisperCode\Sentry` reports errors and traces to [Sentry](https://sentry.io). It is optional: install the SDK in the app to use it.
