@@ -15,7 +15,7 @@ use PHPStan\Testing\RuleTestCase;
  */
 class MiddlewareOrderRuleTest extends RuleTestCase
 {
-    private const string TIP = 'See "Running under a long-running worker" in the crispercode/framework README.';
+    private const string TIP = 'See docs/workers.md in crispercode/framework.';
 
     protected function getRule(): Rule
     {

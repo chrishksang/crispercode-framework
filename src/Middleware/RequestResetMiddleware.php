@@ -25,8 +25,7 @@ use Slim\Views\Twig;
  * It is for guards that keep their tokens in the session; one constructed
  * with its own storage would be switched to the session.
  *
- * How an app registers it and declares its globals is in the README, under
- * "Running under a long-running worker".
+ * See docs/workers.md for how an app registers it and declares its globals.
  */
 class RequestResetMiddleware
 {
