@@ -90,7 +90,7 @@ class EmailVerificationTokenManager extends EntityManagerBase implements EntityM
      * @param string $validator The validator from the URL.
      * @return EmailVerificationToken|null The valid token, or null if invalid.
      */
-    public function validateToken(string $selector, string $validator): ?EmailVerificationToken
+    public function validateToken(string $selector, #[\SensitiveParameter] string $validator): ?EmailVerificationToken
     {
         $token = $this->findBySelector($selector);
 
@@ -183,7 +183,7 @@ class EmailVerificationTokenManager extends EntityManagerBase implements EntityM
     public static function formatVerificationUrl(
         string $baseUrl,
         string $selector,
-        string $validator
+        #[\SensitiveParameter] string $validator
     ): string {
         return rtrim($baseUrl, '/') . '/verify-email/confirm?'
             . http_build_query([

@@ -105,6 +105,7 @@ function seedTestDatabase(MeekroDB $db): void
     $entities = [
         \CrisperCode\Entity\User::class,
         \CrisperCode\Entity\LoginAttempt::class,
+        \CrisperCode\Entity\ThrottleEvent::class,
         \CrisperCode\Entity\RememberToken::class,
         \CrisperCode\Entity\EmailVerificationToken::class,
         \CrisperCode\Entity\KeyValue::class,
@@ -134,7 +135,7 @@ class TestDataFactory
     {
         $defaults = [
             'email' => 'test' . uniqid() . '@example.com',
-            'password_hash' => password_hash('password123', PASSWORD_DEFAULT),
+            'password_hash' => $overrides['password_hash'] ?? password_hash('password123', PASSWORD_DEFAULT),
             'created_at' => date('Y-m-d H:i:s'),
         ];
 

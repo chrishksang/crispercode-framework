@@ -19,6 +19,7 @@ use CrisperCode\Attribute\Index;
  */
 #[Index(columns: ['email', 'ip_address'], name: 'idx_login_attempt_email_ip')]
 #[Index(columns: ['attempted_at'], name: 'idx_login_attempt_time')]
+#[Index(columns: ['ip_address', 'attempted_at'], name: 'idx_login_attempt_ip_time')]
 class LoginAttempt extends EntityBase
 {
     public const TABLE_NAME = 'login_attempts';

@@ -9,6 +9,7 @@ use CrisperCode\Console\EntityProvider\EntityProviderInterface;
 use CrisperCode\Console\EntityProvider\FrameworkEntityProvider;
 use CrisperCode\Entity\User;
 use MeekroDB;
+use PDO;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Console\Tester\CommandTester;
 
@@ -259,8 +260,149 @@ class SchemaSyncCommandTest extends TestCase
 
         $this->assertEquals(0, $exitCode);
         $display = $tester->getDisplay();
-        // FrameworkEntityProvider has 7 entities
-        $this->assertStringContainsString('7 entities', $display);
-        $this->assertStringContainsString('Total: 7', $display);
+        $this->assertStringContainsString('8 entities', $display);
+        $this->assertStringContainsString('Total: 8', $display);
+    }
+
+    public function testCommandHasWithCacheTableOption(): void
+    {
+        $command = new SchemaSyncCommand($this->dbMock);
+        $definition = $command->getDefinition();
+
+        $this->assertTrue($definition->hasOption('with-cache-table'));
+        $this->assertFalse($definition->getOption('with-cache-table')->acceptValue());
+    }
+
+    /**
+     * Builds a command with no entities to sync on a mocked MySQL connection,
+     * and records every statement sent to it.
+     *
+     * @param list<string> $queries Receives the executed statements.
+     */
+    private function cacheTableCommand(array &$queries, bool $failOnCreate = false): SchemaSyncCommand
+    {
+        $pdo = $this->createStub(PDO::class);
+        $pdo->method('getAttribute')->willReturnMap([[PDO::ATTR_DRIVER_NAME, 'mysql']]);
+        $db = $this->createMock(MeekroDB::class);
+        $db->method('get')->willReturn($pdo);
+        $db->method('query')
+            ->willReturnCallback(function (string $sql) use (&$queries, $failOnCreate) {
+                $queries[] = $sql;
+                if ($failOnCreate && str_starts_with($sql, 'CREATE TABLE')) {
+                    throw new \Exception('CREATE command denied');
+                }
+                return true;
+            });
+
+        $command = new SchemaSyncCommand($db);
+        // Entity syncing is covered elsewhere; leave only the cache table step.
+        $property = (new \ReflectionClass($command))->getProperty('entityProviders');
+        $property->setValue($command, []);
+
+        return $command;
+    }
+
+    /**
+     * @param list<string> $queries
+     * @return list<string>
+     */
+    private function cacheTableStatements(array $queries): array
+    {
+        return array_values(array_filter(
+            $queries,
+            static fn(string $sql): bool => str_starts_with($sql, 'CREATE TABLE IF NOT EXISTS `cache`')
+        ));
+    }
+
+    public function testCacheTableIsCreatedByDefault(): void
+    {
+        $queries = [];
+        $tester = new CommandTester($this->cacheTableCommand($queries));
+
+        $exitCode = $tester->execute([]);
+
+        $this->assertEquals(0, $exitCode);
+        $this->assertCount(1, $this->cacheTableStatements($queries));
+        $this->assertStringContainsString('cache table', $tester->getDisplay());
+    }
+
+    public function testCacheTableIsNotCreatedWithSkipFramework(): void
+    {
+        $queries = [];
+        $tester = new CommandTester($this->cacheTableCommand($queries));
+
+        $exitCode = $tester->execute(['--skip-framework' => true]);
+
+        $this->assertEquals(0, $exitCode);
+        $this->assertSame(['SELECT 1'], $queries);
+    }
+
+    public function testCacheTableIsCreatedWithSkipFrameworkAndWithCacheTable(): void
+    {
+        $queries = [];
+        $tester = new CommandTester($this->cacheTableCommand($queries));
+
+        $exitCode = $tester->execute(['--skip-framework' => true, '--with-cache-table' => true]);
+
+        $this->assertEquals(0, $exitCode);
+        $this->assertCount(1, $this->cacheTableStatements($queries));
+    }
+
+    public function testCacheTableIsNotCreatedWhenEntityFilterIsGiven(): void
+    {
+        $queries = [];
+        $command = $this->cacheTableCommand($queries);
+        $provider = $this->createStub(EntityProviderInterface::class);
+        $provider->method('getEntities')->willReturn([User::class]);
+        $command->addEntityProvider($provider);
+        $tester = new CommandTester($command);
+
+        // Quiet, because SchemaManager echoes its progress straight to stdout.
+        $exitCode = $tester->execute(['--entity' => ['User']], ['verbosity' => 16]);
+
+        $this->assertEquals(0, $exitCode);
+        $this->assertContains('SELECT 1', $queries);
+        $this->assertSame([], $this->cacheTableStatements($queries));
+    }
+
+    public function testCacheTableIsPrintedButNotCreatedOnDryRun(): void
+    {
+        $queries = [];
+        $tester = new CommandTester($this->cacheTableCommand($queries));
+
+        $exitCode = $tester->execute(['--dry-run' => true]);
+
+        $this->assertEquals(0, $exitCode);
+        $this->assertSame(['SELECT 1'], $queries);
+        $display = $tester->getDisplay();
+        $this->assertStringContainsString('[DRY RUN] Would create cache table', $display);
+        $this->assertStringContainsString('CREATE TABLE IF NOT EXISTS `cache` (', $display);
+        $this->assertStringContainsString('ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;', $display);
+    }
+
+    public function testCacheTableOutputIsSuppressedInQuietMode(): void
+    {
+        $queries = [];
+        $tester = new CommandTester($this->cacheTableCommand($queries));
+
+        $exitCode = $tester->execute([], ['verbosity' => 16]); // 16 = quiet
+
+        $this->assertEquals(0, $exitCode);
+        $this->assertCount(1, $this->cacheTableStatements($queries));
+        $this->assertEmpty($tester->getDisplay());
+    }
+
+    public function testCommandFailsWhenCacheTableCannotBeCreated(): void
+    {
+        $queries = [];
+        $tester = new CommandTester($this->cacheTableCommand($queries, failOnCreate: true));
+
+        $exitCode = $tester->execute([]);
+
+        $this->assertEquals(1, $exitCode);
+        $display = $tester->getDisplay();
+        $this->assertStringContainsString('Error creating cache table', $display);
+        $this->assertStringContainsString('CREATE command denied', $display);
+        $this->assertStringNotContainsString('Schema synchronization complete', $display);
     }
 }

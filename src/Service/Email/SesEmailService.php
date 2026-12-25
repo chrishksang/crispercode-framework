@@ -13,7 +13,7 @@ use Psr\Log\LoggerInterface;
  *
  * Sends emails via the AWS Simple Email Service.
  * Requires AWS credentials and a verified sender email/domain.
- * The app must require aws/aws-sdk-php itself: the framework only suggests it.
+ * The app must require aws/aws-sdk-php itself.
  *
  * @package CrisperCode\Service\Email
  */
@@ -52,7 +52,7 @@ class SesEmailService implements EmailServiceInterface
     public function __construct(
         string $region,
         string $accessKeyId,
-        string $secretAccessKey,
+        #[\SensitiveParameter] string $secretAccessKey,
         string $fromEmail,
         string $fromName,
         LoggerInterface $logger
@@ -80,8 +80,12 @@ class SesEmailService implements EmailServiceInterface
      * @param string|null $textBody Plain text content (optional).
      * @return bool True if email was sent successfully.
      */
-    public function send(string $to, string $subject, string $htmlBody, ?string $textBody = null): bool
-    {
+    public function send(
+        string $to,
+        string $subject,
+        #[\SensitiveParameter] string $htmlBody,
+        #[\SensitiveParameter] ?string $textBody = null
+    ): bool {
         $body = [
             'Html' => [
                 'Charset' => 'UTF-8',

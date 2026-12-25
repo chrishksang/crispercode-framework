@@ -31,10 +31,16 @@ final class WorkerStackAssertions
     private const string SHARED_TOKENS = 'Every session shares one set of CSRF tokens: the guard is still bound to'
         . ' the session of the request that constructed it.' . self::ADD_RESET;
 
+    private const string NOT_REGISTERED = 'the csrf Twig global was not registered by then, and Twig cannot add one'
+        . ' afterwards. Either the view is not built with TwigFactory or something, such as the worker loop, empties'
+        . " Twig's globals." . self::ADD_RESET;
+
     private const string GLOBAL_LOST = 'On an app that had served nothing this page had them, so the difference is'
-        . ' that the first template rendered was the failure page: the csrf Twig global was not registered by then,'
-        . ' and Twig cannot add one afterwards. Either the view is not built with TwigFactory or something, such as'
-        . " the worker loop, empties Twig's globals." . self::ADD_RESET;
+        . ' that the first template rendered was the failure page: ' . self::NOT_REGISTERED;
+
+    private const string FAILED_AFTER_FAILURE_PAGE = 'On an app that had served nothing this page was answered'
+        . ' with HTTP 200, so the difference is that the first template rendered was the failure page. The app\'s'
+        . ' log has the exception. If it is CsrfMiddleware\'s, ' . self::NOT_REGISTERED;
 
     private const string CHECK_FORM_URI = 'Check $formUri: it must be a page that a visitor who is not logged in can'
         . ' GET, answered with HTTP 200 and a form that has the two CSRF hidden inputs.';
@@ -44,9 +50,10 @@ final class WorkerStackAssertions
     private const string NO_GUARD = 'Slim\\Csrf\\Guard could not be taken from the app\'s container after a request.'
         . ' The app must have a container that defines Guard::class, and the guard must be in its middleware stack.';
 
-    private const string ERROR_LAST = ' $app->add(ErrorMiddleware::class) must come last, after'
-        . ' $app->add(RequestResetMiddleware::class). An error middleware of the app\'s own that rethrows in'
-        . ' development has the same effect: build the app for another environment in the factory.' . self::SEE;
+    private const string ERROR_LAST = ' $app->add(ErrorMiddleware::class) must come after'
+        . ' $app->add(Guard::class) and $app->add(RequestResetMiddleware::class); only'
+        . ' ContentSecurityPolicyMiddleware may be added after it. An error middleware of the app\'s own that rethrows'
+        . ' in development has the same effect: build the app for another environment in the factory.' . self::SEE;
 
     private const string DEVELOPMENT = 'The app is built for the development environment, where the framework\'s'
         . ' ErrorMiddleware rethrows what it catches: build it for another environment in the factory.';
@@ -119,7 +126,7 @@ final class WorkerStackAssertions
 
             $visitor = $this->harness->newSessionId();
             $form = $this->send('GET', $this->formUri, 'in a new session, after a rejected POST', $visitor);
-            $token = $this->token($form, self::GLOBAL_LOST);
+            $token = $this->token($form, afterFailurePage: true);
 
             $this->expectAccepted(
                 $this->send('POST', $this->postUri, 'in that session with the token from that form', $visitor, $token)
@@ -275,7 +282,7 @@ final class WorkerStackAssertions
         } catch (Throwable $e) {
             throw $this->escaped(
                 $e,
-                'If the app threw it, the error middleware is not the outermost one.' . self::ERROR_LAST
+                'If the app threw it, it was thrown outside the error middleware.' . self::ERROR_LAST
             );
         }
     }
@@ -373,14 +380,19 @@ final class WorkerStackAssertions
     }
 
     /**
-     * @param string|null $causeOfEmptyFields For a page known to print the fields on an app that has served nothing.
+     * @param bool $afterFailurePage Whether the page is known to print the fields on an app that has served nothing.
      *
      * @return array<string, string> The CSRF fields of the form in the response.
      */
-    private function token(ResponseInterface $response, ?string $causeOfEmptyFields = null): array
+    private function token(ResponseInterface $response, bool $afterFailurePage = false): array
     {
         if ($response->getStatusCode() !== 200) {
-            throw $this->failure($response, 'the page with the form (HTTP 200)', self::CHECK_FORM_URI);
+            throw $this->failure(
+                $response,
+                'the page with the form (HTTP 200)',
+                self::CHECK_FORM_URI,
+                $afterFailurePage ? self::FAILED_AFTER_FAILURE_PAGE : null
+            );
         }
 
         $fields = $this->csrfFields((string) $response->getBody());
@@ -388,18 +400,23 @@ final class WorkerStackAssertions
             throw $this->failure(
                 $response,
                 sprintf('a form with non-empty "%s" hidden inputs', implode('" and "', array_keys($fields))),
-                $causeOfEmptyFields ?? self::CHECK_FORM_URI
+                $afterFailurePage ? self::GLOBAL_LOST : self::CHECK_FORM_URI
             );
         }
 
         return $fields;
     }
 
-    private function failure(ResponseInterface $response, string $expected, string $cause): WorkerStackAssertionFailed
-    {
+    private function failure(
+        ResponseInterface $response,
+        string $expected,
+        string $cause,
+        ?string $causeOfServerError = null,
+    ): WorkerStackAssertionFailed {
         $status = $response->getStatusCode();
         if ($status >= 500) {
-            $cause = 'The app failed the request; its log has the exception. If that names a Twig global, a'
+            $cause = $causeOfServerError
+                ?? 'The app failed the request; its log has the exception. If that names a Twig global, a'
                 . ' template was rendered before RequestResetMiddleware first ran: see "Twig globals" in the'
                 . ' framework README.';
         }

@@ -4,139 +4,97 @@ declare(strict_types=1);
 
 namespace CrisperCode\Utils;
 
+use CrisperCode\Config\FrameworkConfig;
 use Psr\Http\Message\ServerRequestInterface;
 
 /**
- * Helper class for safely extracting client IP addresses from HTTP requests.
+ * Works out the client IP address of a request.
  *
- * This class addresses IP spoofing vulnerabilities by:
- * - Only trusting proxy headers when explicitly configured
- * - Validating IP addresses before returning them
- * - Providing a secure fallback to REMOTE_ADDR
+ * A client can send any forwarded header, so they are read only when the peer (REMOTE_ADDR) is a
+ * trusted proxy. X-Forwarded-For is read from the right because entries left of the first untrusted
+ * one were supplied by the client. A header that cannot be resolved gives the peer address.
+ *
+ * Private and reserved addresses are not special: a client on a private network is returned as it is.
  *
  * @package CrisperCode\Utils
  */
 class IpAddressHelper
 {
-    /**
-     * List of trusted proxy IP addresses or CIDR ranges.
-     * When empty, proxy headers (X-Forwarded-For, X-Real-IP) are NOT trusted.
-     *
-     * Includes:
-     * - Private network ranges (for Docker/internal proxies)
-     * - Cloudflare IPv4 ranges (for external CDN)
-     *
-     * @var array<string>
-     */
-    private const TRUSTED_PROXIES = [
-        // Private network ranges (Docker, internal proxies)
-        // These are trusted because the app runs behind a local reverse proxy
-        '10.0.0.0/8',
-        '172.16.0.0/12',
-        '192.168.0.0/16',
+    /** Returned when there is no peer IP address, as under the CLI or behind a unix socket. */
+    public const UNKNOWN_IP = '0.0.0.0';
 
-        // Cloudflare IPv4 ranges (https://www.cloudflare.com/ips-v4)
-        '173.245.48.0/20',
-        '103.21.244.0/22',
-        '103.22.200.0/22',
-        '103.31.4.0/22',
-        '141.101.64.0/18',
-        '108.162.192.0/18',
-        '190.93.240.0/20',
-        '188.114.96.0/20',
-        '197.234.240.0/22',
-        '198.41.128.0/17',
-        '162.158.0.0/15',
-        '104.16.0.0/13',
-        '104.24.0.0/14',
-        '172.64.0.0/13',
-        '131.0.72.0/22',
-    ];
+    /** @var list<IpRange> */
+    private array $trustedProxies;
 
-    /**
-     * Gets the client IP address from a PSR-7 request.
-     *
-     * Security considerations:
-     * - Only trusts X-Forwarded-For/X-Real-IP headers when request comes from a trusted proxy
-     * - Always validates IP addresses
-     * - Falls back to REMOTE_ADDR which cannot be spoofed
-     *
-     * @param ServerRequestInterface $request The HTTP request.
-     * @return string The client IP address.
-     */
-    public static function getClientIp(ServerRequestInterface $request): string
+    private ?string $clientIpHeader;
+
+    public function __construct(FrameworkConfig $config)
     {
-        $serverParams = $request->getServerParams();
-        $remoteAddr = $serverParams['REMOTE_ADDR'] ?? '0.0.0.0';
-
-        // If no trusted proxies configured, always use REMOTE_ADDR
-        if (count(self::TRUSTED_PROXIES) === 0) {
-            return $remoteAddr;
-        }
-
-        // Check if the request comes from a trusted proxy
-        if (!self::isIpTrusted($remoteAddr)) {
-            return $remoteAddr;
-        }
-
-        // Check X-Forwarded-For header (most common)
-        if (!empty($serverParams['HTTP_X_FORWARDED_FOR'])) {
-            $ips = array_map('trim', explode(',', $serverParams['HTTP_X_FORWARDED_FOR']));
-            // Return the first IP in the chain (original client)
-            foreach ($ips as $ip) {
-                if (self::isValidIp($ip)) {
-                    return $ip;
-                }
-            }
-        }
-
-        // Check X-Real-IP header (used by nginx and others)
-        if (!empty($serverParams['HTTP_X_REAL_IP'])) {
-            $ip = trim($serverParams['HTTP_X_REAL_IP']);
-            if (self::isValidIp($ip)) {
-                return $ip;
-            }
-        }
-
-        // Fallback to REMOTE_ADDR
-        return $remoteAddr;
+        $this->trustedProxies = $config->getTrustedProxies();
+        $this->clientIpHeader = $config->getClientIpHeader();
     }
 
     /**
-     * Validates an IP address (IPv4 or IPv6).
-     *
-     * @param string $ip The IP address to validate.
-     * @return bool True if valid.
+     * @return string In canonical form, IPv4-mapped IPv6 as IPv4; UNKNOWN_IP if there is no peer address.
      */
-    private static function isValidIp(string $ip): bool
+    public function getClientIp(ServerRequestInterface $request): string
     {
-        return filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+        $remoteAddr = $request->getServerParams()['REMOTE_ADDR'] ?? null;
+        $peer = is_string($remoteAddr) ? self::canonical($remoteAddr) : null;
+
+        if ($peer === null) {
+            return self::UNKNOWN_IP;
+        }
+
+        if (!$this->isTrustedProxy($peer)) {
+            return $peer;
+        }
+
+        if ($this->clientIpHeader !== null) {
+            return $this->fromSingleHeader($request, $this->clientIpHeader) ?? $peer;
+        }
+
+        return $this->fromForwardedFor($request) ?? $peer;
     }
 
     /**
-     * Checks if an IP address is in the trusted proxies list.
-     *
-     * Supports both individual IPs and CIDR notation.
-     * Note: TRUSTED_PROXIES is empty by default but can be configured.
-     *
-     * @param string $ip The IP address to check.
-     * @return bool True if trusted.
+     * The key to count an address under when rate limiting: IPv6 by its /64 network, because one
+     * subscriber can use any address in it. Anything that is not an IP address gives UNKNOWN_IP.
      */
-    private static function isIpTrusted(string $ip): bool
+    public static function rateLimitKey(string $ip): string
     {
-        // Early return if no trusted proxies configured
-        if (count(self::TRUSTED_PROXIES) === 0) {
-            return false;
+        $address = self::canonical($ip) ?? self::UNKNOWN_IP;
+
+        return str_contains($address, ':') ? (string) IpRange::fromString($address . '/64') : $address;
+    }
+
+    private function fromSingleHeader(ServerRequestInterface $request, string $header): ?string
+    {
+        $values = $request->getHeader($header);
+
+        return count($values) === 1 ? self::canonical(trim($values[0])) : null;
+    }
+
+    private function fromForwardedFor(ServerRequestInterface $request): ?string
+    {
+        $entries = explode(',', $request->getHeaderLine('X-Forwarded-For'));
+        $client = null;
+
+        foreach (array_reverse($entries) as $entry) {
+            $client = self::canonical(trim($entry));
+
+            if ($client === null || !$this->isTrustedProxy($client)) {
+                return $client;
+            }
         }
 
-        foreach (self::TRUSTED_PROXIES as $trustedProxy) {
-            if (str_contains($trustedProxy, '/')) {
-                // CIDR notation
-                if (self::ipInRange($ip, $trustedProxy)) {
-                    return true;
-                }
-            } elseif ($ip === $trustedProxy) {
-                // Direct IP match
+        return $client;
+    }
+
+    private function isTrustedProxy(string $ip): bool
+    {
+        foreach ($this->trustedProxies as $range) {
+            if ($range->contains($ip)) {
                 return true;
             }
         }
@@ -144,25 +102,11 @@ class IpAddressHelper
         return false;
     }
 
-    /**
-     * Checks if an IP is within a CIDR range.
-     *
-     * @param string $ip The IP address to check.
-     * @param string $cidr The CIDR range (e.g., '192.168.0.0/24').
-     * @return bool True if IP is in range.
-     */
-    private static function ipInRange(string $ip, string $cidr): bool
+    /** @return string|null Null if the string is not an IP address. */
+    private static function canonical(string $ip): ?string
     {
-        [$subnet, $mask] = explode('/', $cidr);
+        $address = IpRange::pack($ip);
 
-        $ipLong = ip2long($ip);
-        $subnetLong = ip2long($subnet);
-        $maskLong = -1 << (32 - (int) $mask);
-
-        if ($ipLong === false || $subnetLong === false) {
-            return false;
-        }
-
-        return ($ipLong & $maskLong) === ($subnetLong & $maskLong);
+        return $address === null ? null : (string) inet_ntop($address);
     }
 }

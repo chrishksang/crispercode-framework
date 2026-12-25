@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace CrisperCode\Service;
 
+use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\EmailVerificationTokenManager;
@@ -16,6 +17,9 @@ use Slim\Views\Twig;
  *
  * Handles sending verification emails, validating tokens,
  * and marking users as verified.
+ *
+ * Do not confirm on GET for an account whose password was set before verification: whoever
+ * registered the address would hold a password on the account its recipient then verifies.
  *
  * @package CrisperCode\Service
  */
@@ -32,13 +36,16 @@ class EmailVerificationService
      */
     private string $appName;
 
+    private FrameworkConfig $config;
+
     public function __construct(
         EntityFactory $entityFactory,
         EmailVerificationTokenManager $tokenManager,
         EmailServiceInterface $emailService,
         Twig $twig,
         LoggerInterface $logger,
-        string $appName
+        string $appName,
+        FrameworkConfig $config
     ) {
         $this->entityFactory = $entityFactory;
         $this->tokenManager = $tokenManager;
@@ -46,19 +53,24 @@ class EmailVerificationService
         $this->twig = $twig;
         $this->logger = $logger;
         $this->appName = $appName;
+        $this->config = $config;
     }
 
     /**
      * Sends a verification email to a user.
      *
-     * Creates a new verification token and sends an email with the verification link.
+     * Creates a new verification token and sends an email with the verification link,
+     * which starts with the configured base URL.
      *
      * @param User $user The user to send verification to.
-     * @param string $baseUrl The base URL of the application.
      * @return bool True if email was sent successfully.
+     * @throws \LogicException If no base URL is configured.
      */
-    public function sendVerificationEmail(User $user, string $baseUrl): bool
+    public function sendVerificationEmail(User $user): bool
     {
+        // Read before a token exists, so a missing setting leaves nothing behind.
+        $baseUrl = $this->config->getBaseUrl();
+
         if (!isset($user->id)) {
             $this->logger->error('Cannot send verification email: user has no ID');
             return false;
@@ -118,7 +130,7 @@ class EmailVerificationService
      * @param string $validator The validator from the verification URL.
      * @return User|null The verified user, or null if verification failed.
      */
-    public function verifyEmail(string $selector, string $validator): ?User
+    public function verifyEmail(string $selector, #[\SensitiveParameter] string $validator): ?User
     {
         // Validate token
         $token = $this->tokenManager->validateToken($selector, $validator);
@@ -172,11 +184,14 @@ class EmailVerificationService
      * This method does not reveal whether the email exists for security reasons.
      *
      * @param string $email The email address.
-     * @param string $baseUrl The base URL of the application.
      * @return bool True if email was sent (or would have been sent if user existed).
+     * @throws \LogicException If no base URL is configured.
      */
-    public function resendVerificationEmail(string $email, string $baseUrl): bool
+    public function resendVerificationEmail(string $email): bool
     {
+        // Failing only once an unverified account is found would reveal which addresses have one.
+        $this->config->getBaseUrl();
+
         $email = strtolower(trim($email));
 
         // Find user by email
@@ -199,7 +214,7 @@ class EmailVerificationService
             return true;
         }
 
-        return $this->sendVerificationEmail($user, $baseUrl);
+        return $this->sendVerificationEmail($user);
     }
 
     /**
@@ -219,7 +234,7 @@ class EmailVerificationService
      * @param string $verificationUrl The verification URL.
      * @return string Plain text email content.
      */
-    private function renderTextEmail(string $verificationUrl): string
+    private function renderTextEmail(#[\SensitiveParameter] string $verificationUrl): string
     {
         return <<<TEXT
 Welcome to {$this->appName}!

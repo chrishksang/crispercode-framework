@@ -7,7 +7,6 @@ use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
-use Psr\Log\LoggerInterface;
 use Slim\Csrf\Guard;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
@@ -96,66 +95,54 @@ class CsrfMiddlewareTest extends TestCase
         $this->assertSame($response, $result);
     }
 
-    public function testFailureToSetTheGlobalIsLoggedAsAnErrorAndTheRequestContinues(): void
+    public function testFailureToSetTheGlobalFailsTheRequest(): void
     {
-        // Rendered without ever being given a csrf global: Twig refuses to add one now.
+        // Once it has rendered, Twig refuses a new global.
         $twig = new Twig(new ArrayLoader(['page.twig' => 'page']));
         $twig->render(new Response(), 'page.twig');
 
-        $this->guardMock->method('getTokenNameKey')->willReturn('csrf_name');
-        $this->guardMock->method('getTokenValueKey')->willReturn('csrf_value');
         $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getAttribute')->willReturn('token');
-        $response = $this->createMock(ResponseInterface::class);
         $handler = $this->createMock(RequestHandlerInterface::class);
-        $handler->expects($this->once())->method('handle')->with($request)->willReturn($response);
-
-        $logger = $this->createMock(LoggerInterface::class);
-        $logger->expects($this->never())->method('debug');
-        $logger->expects($this->once())
-            ->method('error')
-            ->with(
-                $this->logicalAnd(
-                    $this->stringContains('csrf Twig global could not be set'),
-                    $this->stringContains('RequestResetMiddleware'),
-                    $this->stringContains('without their CSRF fields')
-                ),
-                $this->callback(
-                    static fn (array $context): bool => ($context['exception'] ?? null) instanceof \LogicException
-                )
-            );
-
-        $middleware = new CsrfMiddleware($twig, $this->guardMock, $logger);
-
-        $this->assertSame($response, $middleware($request, $handler));
-    }
-
-    public function testFailureToSetTheGlobalIsReportedWithoutALoggerAndTheRequestContinues(): void
-    {
-        $twig = new Twig(new ArrayLoader(['page.twig' => 'page']));
-        $twig->render(new Response(), 'page.twig');
-        $this->guardMock->method('getTokenNameKey')->willReturn('csrf_name');
-        $this->guardMock->method('getTokenValueKey')->willReturn('csrf_value');
-        $request = $this->createMock(ServerRequestInterface::class);
-        $response = $this->createMock(ResponseInterface::class);
-        $handler = $this->createMock(RequestHandlerInterface::class);
-        $handler->expects($this->once())->method('handle')->with($request)->willReturn($response);
+        $handler->expects($this->never())->method('handle');
 
         $middleware = new CsrfMiddleware($twig, $this->guardMock);
 
-        // Without a logger the report goes to PHP's error log; send that to a file for the test.
-        $errorLog = (string) tempnam(sys_get_temp_dir(), 'csrf-middleware-test-');
-        $previous = ini_set('error_log', $errorLog);
         try {
-            $result = $middleware($request, $handler);
-            $logged = (string) file_get_contents($errorLog);
-        } finally {
-            ini_set('error_log', (string) $previous);
-            unlink($errorLog);
+            $middleware($request, $handler);
+            $this->fail('The request went on without the csrf global.');
+        } catch (\LogicException $e) {
+            $this->assertStringContainsString('csrf Twig global could not be set', $e->getMessage());
+            $this->assertStringContainsString('CrisperCode\\Middleware\\RequestResetMiddleware', $e->getMessage());
+            $this->assertStringContainsString('TwigFactory', $e->getMessage());
+            $this->assertInstanceOf(\LogicException::class, $e->getPrevious());
+            $this->assertStringContainsString('Unable to add global "csrf"', $e->getPrevious()->getMessage());
         }
+    }
 
-        $this->assertSame($response, $result);
-        $this->assertStringContainsString('csrf Twig global could not be set', $logged);
-        $this->assertStringContainsString('RequestResetMiddleware', $logged);
+    public function testLogicExceptionFromTheRestOfTheStackIsPassedOnUnchanged(): void
+    {
+        $request = $this->createMock(ServerRequestInterface::class);
+        $thrown = new \LogicException('x');
+        $handler = $this->createMock(RequestHandlerInterface::class);
+        $handler->method('handle')->willThrowException($thrown);
+
+        $middleware = new CsrfMiddleware($this->twigMock, $this->guardMock);
+
+        try {
+            $middleware($request, $handler);
+            $this->fail('The handler\'s exception was swallowed.');
+        } catch (\LogicException $e) {
+            $this->assertSame($thrown, $e);
+        }
+    }
+
+    public function testConstructorTakesTheViewAndTheGuardOnly(): void
+    {
+        $constructor = new \ReflectionMethod(CsrfMiddleware::class, '__construct');
+
+        $this->assertSame(
+            ['twig', 'guard'],
+            array_map(static fn (\ReflectionParameter $p): string => $p->getName(), $constructor->getParameters())
+        );
     }
 }
