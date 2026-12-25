@@ -52,7 +52,6 @@ final class WorkerModeApp
     /**
      * @param bool $requestReset False leaves RequestResetMiddleware out, as in an app that has not adopted it.
      * @param string $environment "development" makes ErrorMiddleware rethrow what it catches.
-     * @param bool $csp Adds ContentSecurityPolicyMiddleware outside the error middleware.
      *
      * @return App<Container>
      */

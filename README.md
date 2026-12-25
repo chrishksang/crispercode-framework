@@ -289,7 +289,7 @@ A prefix is compared as written: `/api/` does not match `/apiary`.
 
 ## Content Security Policy
 
-`CrisperCode\Middleware\ContentSecurityPolicyMiddleware` sends a `Content-Security-Policy` header on every response that passes through the middleware stack, with a nonce made for that request. The default policy is:
+`CrisperCode\Middleware\ContentSecurityPolicyMiddleware` sends a `Content-Security-Policy` header with a nonce made for each request. The default policy is:
 
 ```
 default-src 'self'; script-src 'self' 'nonce-…'; style-src 'self' 'unsafe-inline'; img-src 'self' data:;
@@ -300,7 +300,7 @@ Under it an inline `<script>` runs only with the nonce, and inline event handler
 
 ### Where it goes
 
-Add it after the error middleware, as the very last `add()`, so that it is the outermost middleware:
+Add it last, after the error middleware. Added before it, the 404 and error pages would go out without the header.
 
 ```php
 use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
@@ -309,32 +309,35 @@ $app->add(CsrfMiddleware::class);
 $app->add(Guard::class);
 $app->add(RequestResetMiddleware::class);
 $app->add(ErrorMiddleware::class);
-$app->add(ContentSecurityPolicyMiddleware::class);  // outermost: runs first, sees every response
+$app->add(ContentSecurityPolicyMiddleware::class);  // outermost
 ```
 
-`ErrorMiddleware` renders the 404 and error pages itself, after catching what was thrown inside it. A policy middleware added before it would never see those responses, and they would go out without the header. Outside it, the nonce is made before anything else runs, so an error page carries the header and a matching nonce whichever middleware or controller failed.
+The PHPStan rule below does not check this position. Test it by requesting a page that does not exist and asserting on the header.
 
-What does not pass through the middleware gets no header: a response from a middleware added after it, an exception that `ErrorMiddleware` rethrows in development, a health check the front controller answers before running the app, static files, and the web server's own error pages. A `304 Not Modified` gets none either (see the note on caches below).
+`TwigFactory::create()` registers the `csp_nonce` global. An app that builds its view another way has to call `$twig->getEnvironment()->addGlobal('csp_nonce', '')` there; otherwise the middleware throws a `LogicException` if a template was rendered before it first ran.
 
-The PHPStan rule below does not check this middleware's position; a test that requests a 404 and asserts on the header does. Adding it does not stop the rule judging the rest of the stack, whether it is added by class name as above or as an instance (`$app->add(new ContentSecurityPolicyMiddleware($twig, …))`, or a typed variable).
+These responses get no header:
 
-The view has to know the `csp_nonce` global before it first renders. `TwigFactory::create()` registers it; an app that builds its view some other way calls `$twig->getEnvironment()->addGlobal('csp_nonce', '')` there, or the middleware throws a `LogicException` saying so. `csp_nonce` cannot be one of `RequestResetMiddleware`'s `globalDefaults`: that middleware runs inside this one and would replace the nonce. An app that already lists it there gets an `InvalidArgumentException` when the middleware is built, with or without this middleware in its stack; remove the entry.
+- a response from a middleware added after this one, or from the front controller before the app runs, such as a health check
+- an exception that `ErrorMiddleware` rethrows in development
+- static files and the web server's own error pages
+- a `304 Not Modified`, because a browser may apply its headers to the stored page, which has another nonce
 
-### In templates and controllers
+### Using the nonce
 
 ```twig
 <script nonce="{{ csp_nonce }}">…</script>
 ```
 
-A controller reads the same value from the request: `$request->getAttribute(ContentSecurityPolicyMiddleware::REQUEST_ATTRIBUTE)`.
+A controller reads it with `$request->getAttribute(ContentSecurityPolicyMiddleware::REQUEST_ATTRIBUTE)`.
 
-The nonce is 18 random bytes, base64-encoded, made inside the request and never kept on the middleware. The Twig global holds it only while the request is inside the middleware and is an empty string the rest of the time, so a page rendered outside the middleware, or by a worker before its next request gets there, renders `nonce=""`, which allows nothing. That holds unless the app calls Twig's `resetGlobals()`: it brings back the value the global had when Twig first initialised, which is a request's nonce if that happened inside the middleware. No header accompanies a page rendered outside the middleware, so the stale value allows nothing either, but do not call it.
-
-A response body stored and sent again keeps the nonce it was rendered with, and the header of the later response has a new one: the inline scripts of a page served from any cache of rendered HTML are blocked. Keep nonce-bearing scripts out of cached pages. For the same reason a `304 Not Modified` is sent without the header: a browser may update the stored response's headers from it, and would pair the stored body with a nonce it does not contain. The same goes for an HTML fragment fetched into a page (htmx): the page's policy governs it, with the nonce of the page's own response.
+- Keep scripts with a nonce out of cached HTML. The stored page has the old nonce and the new header does not, so they are blocked.
+- An HTML fragment fetched into a page (htmx) is governed by the page's policy and nonce, not by those of its own response.
+- A page rendered outside the middleware gets an empty nonce, which allows nothing. Do not call Twig's `resetGlobals()`: it can bring back the nonce of an earlier request.
 
 ### Changing the policy
 
-The policy is a `CrisperCode\Security\ContentSecurityPolicy`, an immutable list of directives and their sources. Start from the defaults and pass the result in the container definitions; PHP-DI's autowiring leaves the optional constructor parameters out, so they are set by name:
+Start from the defaults and pass the result in the container definitions. PHP-DI's autowiring leaves optional constructor parameters out, so set them by name:
 
 ```php
 use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
@@ -343,24 +346,33 @@ use CrisperCode\Security\ContentSecurityPolicy;
 ContentSecurityPolicyMiddleware::class => \DI\autowire()
     ->constructorParameter(
         'policy',
-        ContentSecurityPolicy::defaults()
+        \DI\factory(static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()
             ->withAdded('img-src', 'https:')                            // add sources
             ->withAdded('connect-src', 'https://mercure.example.com')
             ->with('font-src', "'self'", 'https://fonts.example.com')   // replace, or add a directive
             ->without('form-action')                                    // remove
-            ->with('report-uri', '/csp-report')
+            ->with('report-uri', '/csp-report'))
     ),
 ```
 
-Each source is one argument, and keywords keep their single quotes: `"'self'"`, `'data:'`, `'https://cdn.example.com'`. `new ContentSecurityPolicy(['default-src' => ["'self'"], …])` builds one from an array instead. `withAdded()` only adds to a directive the policy has, since creating one would end its fall back to `default-src`; use `with()` to set a directive whole. `with('upgrade-insecure-requests')` adds a directive that has no value.
+The factory is needed in a compiled container: PHP-DI cannot compile a definition that holds an object.
 
-A directive name that is not letters, digits and hyphens, and a source that is empty or contains whitespace, `;`, `,`, a control character or anything outside ASCII, throw an `InvalidArgumentException` when the policy is built: no value can end its directive and start another. So does a keyword written without its quotes in a source list (`self` would be read as a host name), and `'none'` next to other sources. Directive names are not checked against a list, so a misspelt one is sent as written and ignored by browsers.
+- Pass each source as its own argument, keywords with their single quotes: `"'self'"`, `'data:'`.
+- `withAdded()` refuses a directive the policy does not have, because creating one ends its fall back to `default-src`. Set it whole, using `with()`.
+- `with('upgrade-insecure-requests')` adds a directive that has no value.
+- `new ContentSecurityPolicy(['default-src' => ["'self'"], …])` builds a policy from nothing.
 
-Do not put a nonce in the policy; the middleware refuses one. It adds the request's nonce to `script-src`, and to `script-src-elem` if the policy has it. A policy from which `script-src` was removed is sent without a nonce, and a directive that is exactly `'none'` is sent as written: the nonce would turn it from nothing into whatever carries the nonce.
+An invalid name or source, a keyword without its quotes, and `'none'` next to other sources throw an `InvalidArgumentException`. A misspelt directive name does not: it is sent as written, and browsers ignore it.
 
-`style-src` gets the nonce only with `->constructorParameter('nonceStyles', true)`. This is a switch because a nonce in `style-src` makes browsers ignore its `'unsafe-inline'`: every `<style>` then needs `nonce="{{ csp_nonce }}"`, and `style="…"` attributes stop applying. The attributes can be kept with `->with('style-src-attr', "'unsafe-inline'")`. A library that injects a `<style>` element of its own (htmx does, for its indicator styles) has to be given the nonce or have that feature turned off.
+Do not put a nonce in the policy; the middleware refuses one. It adds its own to `script-src` and `script-src-elem`, but not to a directive that the policy lacks, or that is `'none'` or has no sources.
 
-A response that already carries the header keeps it, and the middleware adds nothing: a controller that sets `Content-Security-Policy` owns the policy of that response. Two policies on one response are both enforced, so merging could only narrow the controller's, and overwriting would leave no way to serve one route under a different policy. Such a controller builds its header from the nonce attribute if its page has inline scripts. The check is per header name: a controller's `Content-Security-Policy-Report-Only` goes out alongside the middleware's enforced policy, and the other way round.
+To put the nonce in `style-src` and `style-src-elem` as well, set `->constructorParameter('nonceStyles', true)`. Browsers then ignore `'unsafe-inline'` there:
+
+- Every `<style>` needs `nonce="{{ csp_nonce }}"`.
+- `style="…"` attributes stop applying, unless the policy has `->with('style-src-attr', "'unsafe-inline'")`.
+- A library that injects its own `<style>`, as htmx does for its indicators, needs the nonce or that feature turned off.
+
+A controller that sets `Content-Security-Policy` on its response replaces the policy for that response, and has to include the nonce attribute's value itself if the page has inline scripts. The enforced and report-only headers are independent: setting one does not stop the middleware sending the other.
 
 ### Rolling it out report-only first
 
@@ -369,11 +381,20 @@ ContentSecurityPolicyMiddleware::class => \DI\autowire()
     ->constructorParameter('reportOnly', true),
 ```
 
-The policy is then sent as `Content-Security-Policy-Report-Only` and no enforcing header is sent: browsers block nothing and report what they would have blocked, to the browser console and to the policy's `report-uri` or `report-to` if it has one. The framework has no endpoint that collects reports, and `report-to` also needs a `Reporting-Endpoints` header the app sends itself. Put nonces on the inline scripts, move inline handlers to `addEventListener`, watch the reports, then remove the switch.
+The policy is then sent only as `Content-Security-Policy-Report-Only`. Browsers block nothing and report what they would have blocked to the console, and to the policy's `report-uri` or `report-to` if it has one. The framework has no endpoint that collects reports, and `report-to` also needs a `Reporting-Endpoints` header from the app.
+
+Put nonces on the inline scripts, move inline handlers to `addEventListener`, watch the reports, then remove the switch.
 
 ### One owner for the header
 
-Only one place may set the header. A reverse proxy or web server that sets its own `Content-Security-Policy` on these responses either replaces this one, and the nonces in the page then match nothing, or adds a second, and browsers enforce both. Remove it there for everything PHP answers. For what PHP does not answer (static files, the server's error pages) the server is the only place that can set one.
+Remove any `Content-Security-Policy` that a reverse proxy or web server sets on responses from PHP. It would either replace this one, so that the page's nonces match nothing, or add a second, and browsers enforce both. For static files and the server's own error pages, set it in the server.
+
+### Upgrading to 0.6.0
+
+The name `csp_nonce` belongs to the framework, whether or not the app uses the middleware:
+
+- `TwigFactory::create()` registers it as an empty global, which overrides one that a Twig extension provides through `getGlobals()`. An app that sends its own policy this way would render `nonce=""` everywhere, with no error, and its inline scripts would be blocked. Set the value with `addGlobal()` after `TwigFactory::create()`, or rename it.
+- It cannot be one of `RequestResetMiddleware`'s `globalDefaults`, which would overwrite the nonce: the constructor throws an `InvalidArgumentException`. Remove the entry.
 
 ## Authentication
 

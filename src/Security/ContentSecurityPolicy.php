@@ -7,16 +7,11 @@ namespace CrisperCode\Security;
 use InvalidArgumentException;
 
 /**
- * A Content-Security-Policy as directives and their sources, for an app to
- * adjust without editing the header as a string. Immutable: every change
- * returns a new policy.
+ * A Content-Security-Policy as directives and their sources.
  *
- * Names and sources are checked when the policy is built, so that no value can
- * end its directive or the header and start another. Which directives exist is
- * not checked: a misspelt one is sent as written and browsers ignore it.
- *
- * ContentSecurityPolicyMiddleware adds the nonce of each request; a policy
- * given to it holds none.
+ * Names and sources are checked, so that no value can end its directive and
+ * start another. Whether a directive exists is not: browsers ignore a
+ * misspelt one.
  */
 final readonly class ContentSecurityPolicy
 {
@@ -34,11 +29,10 @@ final readonly class ContentSecurityPolicy
     private array $directives;
 
     /**
-     * @param array<string, list<string>> $directives Directive => sources, in the order they are sent. A
-     *        source is one entry, with its quotes when it is a keyword: ["'self'", 'data:'].
+     * @param array<string, list<string>> $directives E.g. ['img-src' => ["'self'", 'data:']], keywords
+     *        with their quotes.
      *
-     * @throws InvalidArgumentException If a name is not a directive name, or a source is empty or has a
-     *         character that cannot be part of one: whitespace, `;`, `,`, a control or non-ASCII character.
+     * @throws InvalidArgumentException If a directive name or a source is not valid.
      */
     public function __construct(array $directives = [])
     {
@@ -59,8 +53,7 @@ final readonly class ContentSecurityPolicy
     }
 
     /**
-     * Same-origin content only, no plugins, no framing and no `<base>`. Inline styles are allowed; inline
-     * scripts are not, and run only with the nonce the middleware adds to `script-src`.
+     * Inline scripts run only with the nonce ContentSecurityPolicyMiddleware adds to `script-src`.
      */
     public static function defaults(): self
     {
@@ -79,15 +72,15 @@ final readonly class ContentSecurityPolicy
     }
 
     /**
-     * Sets a directive, replacing its sources if the policy has it. With no sources it is sent as the name
-     * alone, as `upgrade-insecure-requests` is.
+     * Sets a directive, replacing any sources it has. With none given only its name is sent, as for
+     * `upgrade-insecure-requests`.
      *
      * @throws InvalidArgumentException As the constructor.
      */
     public function with(string $directive, string ...$sources): self
     {
         $directives = $this->directives;
-        $directives[self::directive($directive)] = array_values($sources);
+        $directives[self::directive($directive)] = $sources;
 
         return new self($directives);
     }
@@ -95,8 +88,8 @@ final readonly class ContentSecurityPolicy
     /**
      * Adds sources to a directive the policy has. One that was `'none'` allows only what is added.
      *
-     * @throws InvalidArgumentException As the constructor, and if the policy does not have the directive:
-     *         creating it would end its fall back to `default-src` and allow only what was added.
+     * @throws InvalidArgumentException As the constructor, and if the policy lacks the directive: creating
+     *         it would end its fall back to `default-src`.
      */
     public function withAdded(string $directive, string ...$sources): self
     {
@@ -112,13 +105,9 @@ final readonly class ContentSecurityPolicy
             return $this;
         }
 
-        $directives = $this->directives;
-        $directives[$directive] = array_values(array_unique([
-            ...array_filter($this->directives[$directive], static fn (string $source): bool => !self::isNone($source)),
-            ...$sources,
-        ]));
+        $kept = array_filter($this->directives[$directive], static fn (string $source): bool => !self::isNone($source));
 
-        return new self($directives);
+        return $this->with($directive, ...array_unique([...$kept, ...$sources]));
     }
 
     /**
@@ -164,7 +153,7 @@ final readonly class ContentSecurityPolicy
     }
 
     /**
-     * Keywords are matched without regard to case.
+     * Browsers match keywords in any case.
      */
     public static function isNone(string $source): bool
     {
@@ -194,7 +183,7 @@ final readonly class ContentSecurityPolicy
         $quoted = str_contains($directive, '-src') || in_array($directive, self::SOURCE_LISTS, true);
 
         foreach ($sources as $source) {
-            // The visible ASCII characters a directive's value may hold: no whitespace, comma or semicolon.
+            // Visible ASCII except comma and semicolon.
             if (!is_string($source) || preg_match('/^[\x21-\x2B\x2D-\x3A\x3C-\x7E]+$/D', $source) !== 1) {
                 throw new InvalidArgumentException(sprintf(
                     '%s cannot be a source of the Content-Security-Policy directive "%s": a source is one'

@@ -39,7 +39,7 @@ class TwigFactory
             'value' => null,
         ]);
 
-        // Empty outside a request that is inside ContentSecurityPolicyMiddleware, which sets and clears it.
+        // Registered here for the same reason; ContentSecurityPolicyMiddleware sets it for each request.
         $twig->getEnvironment()->addGlobal(ContentSecurityPolicyMiddleware::TWIG_GLOBAL, '');
 
         return $twig;

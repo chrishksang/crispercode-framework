@@ -76,7 +76,6 @@ class ContentSecurityPolicyTest extends TestCase
 
     public function testWithAddedRefusesADirectiveThePolicyDoesNotHave(): void
     {
-        // It would stop falling back to default-src and allow only what was added.
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('media-src');
 
@@ -132,21 +131,12 @@ class ContentSecurityPolicyTest extends TestCase
     #[DataProvider('badSources')]
     public function testSourceThatWouldBreakOutOfItsDirectiveIsRefused(string $source): void
     {
-        foreach (
-            [
-                static fn (): ContentSecurityPolicy => new ContentSecurityPolicy(['img-src' => [$source]]),
-                static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->with('img-src', $source),
-                static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->withAdded('img-src', $source),
-                static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->with('report-uri', $source),
-            ] as $build
-        ) {
-            try {
-                $build();
-                self::fail('Accepted the source ' . json_encode($source));
-            } catch (InvalidArgumentException) {
-                $this->addToAssertionCount(1);
-            }
-        }
+        self::assertAllRefuse([
+            static fn (): ContentSecurityPolicy => new ContentSecurityPolicy(['img-src' => [$source]]),
+            static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->with('img-src', $source),
+            static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->withAdded('img-src', $source),
+            static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->with('report-uri', $source),
+        ], $source);
     }
 
     /**
@@ -168,21 +158,12 @@ class ContentSecurityPolicyTest extends TestCase
     #[DataProvider('badDirectives')]
     public function testDirectiveNameThatIsNotOneIsRefused(string $directive): void
     {
-        foreach (
-            [
-                static fn (): ContentSecurityPolicy => new ContentSecurityPolicy([$directive => ["'self'"]]),
-                static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->with($directive, "'self'"),
-                static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->withAdded($directive, "'self'"),
-                static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->without($directive),
-            ] as $build
-        ) {
-            try {
-                $build();
-                self::fail('Accepted the directive ' . json_encode($directive));
-            } catch (InvalidArgumentException) {
-                $this->addToAssertionCount(1);
-            }
-        }
+        self::assertAllRefuse([
+            static fn (): ContentSecurityPolicy => new ContentSecurityPolicy([$directive => ["'self'"]]),
+            static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->with($directive, "'self'"),
+            static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->withAdded($directive, "'self'"),
+            static fn (): ContentSecurityPolicy => ContentSecurityPolicy::defaults()->without($directive),
+        ], $directive);
     }
 
     public function testDirectivesMustBeKeyedByName(): void
@@ -215,13 +196,16 @@ class ContentSecurityPolicyTest extends TestCase
             'strict-dynamic' => ['strict-dynamic'],
             'nonce' => ['nonce-abc'],
             'hash' => ['sha256-abc='],
+            'padded nonce' => ['nonce-YWJjZA=='],
+            'base64 hash' => ['sha256-B2yPHKaXnvFWtRChIbabYmUBFZdVfKKXHbWtWidDVF8='],
+            'base64url hash' => ['SHA384-oqVuAfXRKap7fdgcCY5uykM6-R9GqQ8K_uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC'],
+            'hash with a slash and a plus' => ['sha512-a/b+c='],
         ];
     }
 
     #[DataProvider('unquotedKeywords')]
     public function testKeywordWithoutItsQuotesIsRefused(string $source): void
     {
-        // A browser reads it as a host name, so the directive would not mean what was written.
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage("'" . $source . "'");
 
@@ -280,25 +264,18 @@ class ContentSecurityPolicyTest extends TestCase
     }
 
     /**
-     * @return array<string, array{string}>
+     * @param list<callable(): ContentSecurityPolicy> $builds
      */
-    public static function unquotedNoncesAndHashes(): array
+    private static function assertAllRefuse(array $builds, string $value): void
     {
-        return [
-            'nonce' => ['nonce-c3RhdGlj'],
-            'padded nonce' => ['nonce-YWJjZA=='],
-            'base64 hash' => ['sha256-B2yPHKaXnvFWtRChIbabYmUBFZdVfKKXHbWtWidDVF8='],
-            'base64url hash' => ['SHA384-oqVuAfXRKap7fdgcCY5uykM6-R9GqQ8K_uxy9rx7HNQlGYl1kPzQho1wx4JwY8wC'],
-            'hash with a slash and a plus' => ['sha512-a/b+c='],
-        ];
-    }
-
-    #[DataProvider('unquotedNoncesAndHashes')]
-    public function testNonceOrHashWithoutItsQuotesIsRefused(string $source): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage("'" . $source . "'");
-
-        ContentSecurityPolicy::defaults()->withAdded('script-src', $source);
+        foreach ($builds as $i => $build) {
+            try {
+                $build();
+            } catch (InvalidArgumentException) {
+                continue;
+            }
+            self::fail(sprintf('Build %d accepted %s', $i, json_encode($value)));
+        }
+        self::assertNotSame([], $builds);
     }
 }

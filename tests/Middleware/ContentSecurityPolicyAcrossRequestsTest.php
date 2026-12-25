@@ -17,9 +17,7 @@ use Slim\Views\Twig;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
 
 /**
- * One app instance serving several requests, as under a long-running worker:
- * every response, error pages included, carries a policy whose nonce is the
- * one in its own body and in no other response.
+ * One app instance serving several requests, as under a long-running worker.
  */
 class ContentSecurityPolicyAcrossRequestsTest extends TestCase
 {
@@ -35,7 +33,7 @@ class ContentSecurityPolicyAcrossRequestsTest extends TestCase
         $this->app = WorkerModeApp::create(csp: true);
         $twig = $this->app->getContainer()->get(Twig::class);
 
-        // Outside the policy middleware, as a maintenance page or a failing outer middleware would be.
+        // Outside the policy middleware, as a maintenance page would be.
         $this->app->add(
             function (
                 ServerRequestInterface $request,
@@ -161,7 +159,7 @@ class ContentSecurityPolicyAcrossRequestsTest extends TestCase
 
     public function testPagesGetTheirNonceWhenTheFirstRenderWasOutsideTheMiddleware(): void
     {
-        // The app's own global, registered where the view is built as the README asks for this case.
+        // RequestResetMiddleware sets it on the next request, too late to register it.
         $this->app->getContainer()->get(Twig::class)->getEnvironment()->addGlobal('is_admin', false);
 
         $outside = $this->harness->get('/script', null, ['X-Fail-Outside' => '1']);

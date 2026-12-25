@@ -186,13 +186,11 @@ class ErrorMiddleware implements MiddlewareInterface
 
     /**
      * Get fallback HTML if template rendering fails.
-     *
-     * @param string $nonce The request's Content-Security-Policy nonce, empty when it has none.
      */
     private function getFallbackHtml(string $nonce): string
     {
         $appName = htmlspecialchars($this->appName, ENT_QUOTES, 'UTF-8');
-        // For a policy whose style-src takes the nonce, under which a bare <style> is not applied.
+        // A policy with a nonce in style-src blocks a bare <style>.
         $styleNonce = $nonce === '' ? '' : ' nonce="' . htmlspecialchars($nonce, ENT_QUOTES, 'UTF-8') . '"';
 
         return <<<HTML

@@ -260,7 +260,6 @@ class RequestResetMiddlewareTest extends TestCase
 
     public function testRejectsAnAppDefaultForTheCspNonceGlobal(): void
     {
-        // It would be set after ContentSecurityPolicyMiddleware, over the nonce the header carries.
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('csp_nonce');
 

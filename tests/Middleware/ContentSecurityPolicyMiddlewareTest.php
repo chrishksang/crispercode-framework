@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\CrisperCode\Middleware;
 
+use Closure;
 use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
 use CrisperCode\Security\ContentSecurityPolicy;
 use InvalidArgumentException;
@@ -174,7 +175,6 @@ class ContentSecurityPolicyMiddlewareTest extends TestCase
 
     public function testPolicyWithoutScriptSrcIsSentWithoutANonce(): void
     {
-        // Adding the directive would end its fall back to default-src.
         $policy = ContentSecurityPolicy::defaults()->without('script-src');
 
         $header = $this->send(new ContentSecurityPolicyMiddleware($this->twig, $policy))->getHeaderLine(self::ENFORCE);
@@ -257,7 +257,6 @@ class ContentSecurityPolicyMiddlewareTest extends TestCase
 
     public function testNotModifiedResponseGetsNoPolicy(): void
     {
-        // A browser may update a stored response's headers from it, pairing the stored body with a new nonce.
         foreach ([false, true] as $reportOnly) {
             $response = $this->send(
                 new ContentSecurityPolicyMiddleware($this->twig, reportOnly: $reportOnly),
@@ -306,6 +305,21 @@ class ContentSecurityPolicyMiddlewareTest extends TestCase
         self::assertSame(1, substr_count($header, 'nonce-'));
     }
 
+    public function testADirectiveWithNoSourcesGetsNoNonce(): void
+    {
+        $policy = new ContentSecurityPolicy([
+            'script-src' => [],
+            'script-src-elem' => [],
+            'style-src' => [],
+            'style-src-elem' => [],
+        ]);
+
+        $header = $this->send(new ContentSecurityPolicyMiddleware($this->twig, $policy, nonceStyles: true))
+            ->getHeaderLine(self::ENFORCE);
+
+        self::assertSame('script-src; script-src-elem; style-src; style-src-elem', $header);
+    }
+
     public function testViewThatRenderedBeforeTheGlobalWasRegisteredIsReported(): void
     {
         $this->twig->fetch('page.twig');
@@ -322,26 +336,14 @@ class ContentSecurityPolicyMiddlewareTest extends TestCase
     }
 
     /**
-     * @param (callable(ServerRequestInterface): ResponseInterface)|null $next
+     * @param (Closure(ServerRequestInterface): ResponseInterface)|null $next
      */
-    private function send(ContentSecurityPolicyMiddleware $middleware, ?callable $next = null): ResponseInterface
+    private function send(ContentSecurityPolicyMiddleware $middleware, ?Closure $next = null): ResponseInterface
     {
         $next ??= static fn (): ResponseInterface => new Response();
 
-        $handler = new class ($next) implements RequestHandlerInterface {
-            /** @var callable(ServerRequestInterface): ResponseInterface */
-            private $next;
-
-            public function __construct(callable $next)
-            {
-                $this->next = $next;
-            }
-
-            public function handle(ServerRequestInterface $request): ResponseInterface
-            {
-                return ($this->next)($request);
-            }
-        };
+        $handler = $this->createStub(RequestHandlerInterface::class);
+        $handler->method('handle')->willReturnCallback($next);
 
         return $middleware->process((new ServerRequestFactory())->createServerRequest('GET', '/'), $handler);
     }
