@@ -141,8 +141,9 @@ class WorkCommand extends Command
                     'job_id' => $jobData->id,
                     'handler' => $jobData->handler,
                 ]);
-            } catch (\Exception $e) {
-                // Mark as failed
+            } catch (\Throwable $e) {
+                // Mark as failed. Throwable, because an \Error that got out would
+                // stop the worker and leave the job reserved.
                 $this->backend->fail($jobData->id, $e->getMessage(), $jobData->maxAttempts);
 
                 $output->writeln("<error>✗ Job {$jobData->id} failed: {$e->getMessage()}</error>");

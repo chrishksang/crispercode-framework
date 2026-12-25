@@ -5,8 +5,15 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\Console\Command;
 
 use CrisperCode\Console\Command\WorkCommand;
+use CrisperCode\Queue\JobHandlerInterface;
+use CrisperCode\Queue\QueueBackendInterface;
+use CrisperCode\Queue\QueueJobData;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Container\ContainerInterface;
+use Psr\Log\LoggerInterface;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Tester\CommandTester;
 
 class WorkCommandTest extends TestCase
 {
@@ -47,5 +54,52 @@ class WorkCommandTest extends TestCase
             $this->assertLessThanOrEqual(10, WorkCommand::idleSleepSeconds(3, 10, $polls));
             $this->assertGreaterThanOrEqual(3, WorkCommand::idleSleepSeconds(3, 10, $polls));
         }
+    }
+
+    /**
+     * @return array<string, array{\Throwable}>
+     */
+    public static function handlerFailures(): array
+    {
+        return [
+            'exception' => [new \RuntimeException('broken')],
+            'error' => [new \TypeError('broken')],
+        ];
+    }
+
+    #[DataProvider('handlerFailures')]
+    public function testAJobWhoseHandlerThrowsIsFailedAndTheWorkerSurvives(\Throwable $failure): void
+    {
+        $handler = new class ($failure) implements JobHandlerInterface {
+            public function __construct(private \Throwable $failure)
+            {
+            }
+
+            public function handle(array $payload): void
+            {
+                throw $this->failure;
+            }
+        };
+
+        $backend = $this->createMock(QueueBackendInterface::class);
+        $backend->method('claim')->willReturn(new QueueJobData('7', 'default', $handler::class, [], 1, 3));
+        $backend->expects($this->once())->method('fail')->with('7', 'broken', 3);
+        $backend->expects($this->never())->method('complete');
+
+        $container = $this->createMock(ContainerInterface::class);
+        $container->method('has')->willReturn(true);
+        $container->method('get')->willReturn($handler);
+
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->expects($this->once())->method('error')->with('Job failed', [
+            'job_id' => '7',
+            'handler' => $handler::class,
+            'error' => 'broken',
+            'attempts' => 1,
+        ]);
+
+        $tester = new CommandTester(new WorkCommand($backend, $logger, $container));
+
+        $this->assertSame(Command::SUCCESS, $tester->execute(['--once' => true]));
     }
 }

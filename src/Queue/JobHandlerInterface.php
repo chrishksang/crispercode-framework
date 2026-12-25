@@ -16,7 +16,7 @@ interface JobHandlerInterface
      *
      * @param array<string, mixed> $payload Job data
      * @return void
-     * @throws \Exception If job processing fails
+     * @throws \Throwable If job processing fails
      */
     public function handle(array $payload): void;
 }
