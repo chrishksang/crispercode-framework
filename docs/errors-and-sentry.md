@@ -21,7 +21,7 @@ Query strings are left out. These can still put a secret in the log:
 
 - a path segment, such as `/reset/{token}`;
 - an exception's message, such as a database error that quotes a value;
-- a trace, which shows the start of each argument unless `zend.exception_ignore_args` is on. Keep it on in production.
+- a trace in development, which shows the start of each argument. Elsewhere the framework turns arguments off, except in console commands that do not start Sentry: there `zend.exception_ignore_args` in `php.ini` decides.
 
 ## Sentry
 
@@ -81,7 +81,7 @@ Cookies, query strings, the client IP from `REMOTE_ADDR` and bound database valu
 
 - request headers, so also `X-Forwarded-For`, and headers that hold a whole URL, such as htmx's `HX-Current-URL`;
 - the request body, on errors;
-- function arguments in traces, when `zend.exception_ignore_args` is off. Mark secrets in the app's own code `#[\SensitiveParameter]`;
+- in development, function arguments in traces, unless marked `#[\SensitiveParameter]`;
 - exception messages, unfiltered;
 - with logs on, each log record's context, unfiltered.
 

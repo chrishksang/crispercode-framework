@@ -11,7 +11,7 @@ Inline scripts run only with the nonce. Inline event handlers (`onclick="…"`, 
 
 ## Adding it
 
-Add it last, after the error middleware, or error pages go out without the header. Nothing checks this for you: request a page that does not exist in a test, and assert on the header.
+Add it last, after the error middleware, or error pages go out without the header. The [worker stack test](workers.md#testing-the-apps-stack) checks this.
 
 Remove any `Content-Security-Policy` that a reverse proxy sets on responses from PHP. It would replace this one or be enforced as well, and block the page's scripts. Set the header in the proxy only for what PHP does not serve, such as static files.
 

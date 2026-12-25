@@ -63,7 +63,7 @@ class EmailVerificationService
      * which starts with the configured base URL.
      *
      * @param User $user The user to send verification to.
-     * @return bool True if email was sent successfully.
+     * @return bool True if the email was sent, or was not needed because the user is verified.
      * @throws \LogicException If no base URL is configured.
      */
     public function sendVerificationEmail(User $user): bool
@@ -74,6 +74,11 @@ class EmailVerificationService
         if (!isset($user->id)) {
             $this->logger->error('Cannot send verification email: user has no ID');
             return false;
+        }
+
+        if ($user->emailVerified) {
+            $this->logger->info('Verification email not sent: already verified', ['userId' => $user->id]);
+            return true;
         }
 
         // Create verification token
@@ -176,45 +181,6 @@ class EmailVerificationService
         ]);
 
         return $user;
-    }
-
-    /**
-     * Resends verification email to a user by email address.
-     *
-     * This method does not reveal whether the email exists for security reasons.
-     *
-     * @param string $email The email address.
-     * @return bool True if email was sent (or would have been sent if user existed).
-     * @throws \LogicException If no base URL is configured.
-     */
-    public function resendVerificationEmail(string $email): bool
-    {
-        // Failing only once an unverified account is found would reveal which addresses have one.
-        $this->config->getBaseUrl();
-
-        $email = strtolower(trim($email));
-
-        // Find user by email
-        /** @var User|null $user */
-        $user = $this->entityFactory->findOneBy(User::class, ['email' => $email]);
-
-        if ($user === null) {
-            // Don't reveal that email doesn't exist
-            $this->logger->info('Resend verification requested for non-existent email', [
-                'email' => $email,
-            ]);
-            return true;
-        }
-
-        if ($user->emailVerified) {
-            // Don't reveal that email is already verified
-            $this->logger->info('Resend verification requested for already verified email', [
-                'email' => $email,
-            ]);
-            return true;
-        }
-
-        return $this->sendVerificationEmail($user);
     }
 
     /**

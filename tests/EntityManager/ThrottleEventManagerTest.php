@@ -7,13 +7,16 @@ namespace Tests\CrisperCode\EntityManager;
 use CrisperCode\Database\SchemaManager;
 use CrisperCode\Entity\LoginAttempt;
 use CrisperCode\Entity\ThrottleEvent;
+use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\LoginAttemptManager;
 use CrisperCode\EntityManager\ThrottleEventManager;
 use MeekroDB;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
+use Psr\Log\NullLogger;
 use Tests\CrisperCode\Fixtures\RecordingLogger;
 
 /**
@@ -45,7 +48,7 @@ class ThrottleEventManagerTest extends TestCase
         $schemaManager->syncTable(LoginAttempt::class);
 
         $entityFactory = new EntityFactory($this->db);
-        $this->manager = new ThrottleEventManager($this->db, $entityFactory);
+        $this->manager = new ThrottleEventManager($this->db, $entityFactory, new NullLogger());
         $this->loginAttemptManager = new LoginAttemptManager($this->db, $entityFactory);
     }
 
@@ -113,6 +116,7 @@ class ThrottleEventManagerTest extends TestCase
         $this->assertTrue($this->manager->recordIfAllowed('password_reset', self::IP_A));
     }
 
+    #[IgnoreDeprecations]
     public function testThrottleEventsDoNotAffectLoginLockoutOrTheLegacyRegistrationCount(): void
     {
         $this->insertEvents(ThrottleEventManager::KIND_REGISTRATION, self::IP_A, 30);
@@ -125,8 +129,8 @@ class ThrottleEventManagerTest extends TestCase
 
     public function testEventsWithoutASubjectCountForTheIpAndForNoSubject(): void
     {
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_A);
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, null);
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, null));
 
         $this->assertSame(
             [null, null],
@@ -138,8 +142,8 @@ class ThrottleEventManagerTest extends TestCase
 
     public function testABlankSubjectIsTreatedAsNoSubject(): void
     {
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, '');
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_B, " \t ");
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, ''));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_B, " \t "));
 
         $this->assertSame(
             [null, null],
@@ -151,9 +155,9 @@ class ThrottleEventManagerTest extends TestCase
 
     public function testSubjectsDifferingOnlyInCaseOrSurroundingWhitespaceAreCountedTogether(): void
     {
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, 'First@Example.com');
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, "  FIRST@EXAMPLE.COM\n");
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A);
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, 'First@Example.com'));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, "  FIRST@EXAMPLE.COM\n"));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A));
 
         $this->assertSame(3, $this->manager->getRecentCountForSubject(self::RESEND, ' first@EXAMPLE.com '));
         $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, self::IP_B, 'FIRST@example.COM', 3));
@@ -167,12 +171,23 @@ class ThrottleEventManagerTest extends TestCase
         );
     }
 
+    public function testAnAccountIsCountedByItsStoredEmail(): void
+    {
+        $user = new User($this->db);
+        $user->email = 'First@Example.com';
+
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, $user, 5, 60, 1));
+
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, self::IP_B, self::SUBJECT_A, 5, 60, 1));
+        $this->assertSame(1, $this->manager->getRecentCountForSubject(self::RESEND, $user));
+    }
+
     public function testTheSubjectIsStoredAsAHashAndNeverAsGiven(): void
     {
         $long = str_repeat('a', 500) . '@example.com';
 
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A);
-        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, $long);
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, $long));
 
         $stored = $this->db->queryFirstColumn('SELECT subject FROM throttle_events ORDER BY id');
         $this->assertSame(hash('sha256', self::SUBJECT_A), $stored[0]);
@@ -507,13 +522,6 @@ class ThrottleEventManagerTest extends TestCase
         $this->assertStringNotContainsString(hash('sha256', self::SUBJECT_A), (string) $logged);
     }
 
-    public function testALockNotObtainedIsRefusedWithoutALoggerToo(): void
-    {
-        [, $manager] = $this->createManagerOnPretendMysql('0');
-
-        $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A));
-    }
-
     public function testNothingIsLoggedWhenTheLockIsObtained(): void
     {
         $logger = new RecordingLogger();
@@ -532,7 +540,7 @@ class ThrottleEventManagerTest extends TestCase
 
         $thrown = null;
         try {
-            $manager->recordIfAllowed(self::RESEND, self::IP_A);
+            $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A));
         } catch (\Throwable $e) {
             $thrown = $e;
         }
@@ -548,7 +556,7 @@ class ThrottleEventManagerTest extends TestCase
         $sent = count($statements);
 
         try {
-            $manager->recordIfAllowed(self::RESEND, self::IP_A);
+            $this->assertFalse($manager->recordIfAllowed(self::RESEND, self::IP_A));
             $this->fail('Expected a LogicException.');
         } catch (\LogicException) {
             $this->assertCount($sent, $statements);
@@ -578,7 +586,7 @@ class ThrottleEventManagerTest extends TestCase
 
         $thrown = null;
         try {
-            $this->manager->recordIfAllowed(self::RESEND, self::IP_A);
+            $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A));
         } catch (\LogicException $e) {
             $thrown = $e;
         }
@@ -776,7 +784,7 @@ class ThrottleEventManagerTest extends TestCase
         date_default_timezone_set('Asia/Tokyo');
 
         try {
-            $this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A);
+            $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A));
             $stored = (string) $this->db->queryFirstField('SELECT occurred_at FROM throttle_events');
             $this->insertEvents(self::RESEND, self::IP_A, 1, 59 * 60, self::SUBJECT_A);
             $this->insertEvents(self::RESEND, self::IP_A, 1, 61 * 60, self::SUBJECT_A);
@@ -919,7 +927,7 @@ class ThrottleEventManagerTest extends TestCase
     private function createManagerOnPretendMysql(
         string $lockResult,
         int $staleHolds = 0,
-        ?LoggerInterface $logger = null
+        LoggerInterface $logger = new NullLogger()
     ): array {
         $pdo = new class ('sqlite::memory:') extends \PDO {
             public bool $reportMysql = false;

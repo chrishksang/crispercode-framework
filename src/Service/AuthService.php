@@ -71,8 +71,8 @@ class AuthService
     private bool $userLoaded = false;
 
     /**
-     * @param bool $requireVerifiedEmail Refuse unverified users at login, at remember-me login and,
-     *   through AuthMiddleware, in existing sessions.
+     * @param bool $requireVerifiedEmail Refuse unverified users at login, at remember-me login and in
+     *   existing sessions.
      */
     public function __construct(
         EntityFactory $entityFactory,
@@ -356,32 +356,6 @@ class AuthService
     }
 
     /**
-     * Logs the current user out if a verified email is required and theirs is not verified.
-     *
-     * Call it before any output: it sends a cookie and a new session ID.
-     *
-     * @return bool True if the user was logged out.
-     */
-    public function logoutIfEmailUnverified(): bool
-    {
-        if (!$this->requireVerifiedEmail) {
-            return false;
-        }
-
-        $user = $this->getUser();
-        if (!$user instanceof User || $user->emailVerified) {
-            return false;
-        }
-
-        $this->logger->info('Session ended: email not verified', [
-            'user_id' => $user->id,
-        ]);
-        $this->logout();
-
-        return true;
-    }
-
-    /**
      * Attempts to authenticate using the remember me cookie.
      *
      * @param string|null $userAgent Current user agent.
@@ -476,13 +450,41 @@ class AuthService
     }
 
     /**
-     * Gets the currently authenticated user.
-     *
-     * Checks session timeout and returns null if expired.
-     *
-     * @return User|null The authenticated user, or null if not logged in.
+     * The logged-in user. With requireVerifiedEmail on, a user whose email is not verified is logged out
+     * here, so no caller can get one.
      */
     public function getUser(): ?User
+    {
+        $user = $this->loadUser();
+        if (!$user instanceof User || !$this->requireVerifiedEmail || $user->emailVerified) {
+            return $user;
+        }
+
+        $this->logger->info('Session ended: email not verified', ['user_id' => $user->id]);
+        $this->endUnverifiedSession();
+
+        return null;
+    }
+
+    private function endUnverifiedSession(): void
+    {
+        if (!headers_sent()) {
+            $this->logout();
+
+            return;
+        }
+
+        // Too late for a cookie or a new session ID; without its token the cookie logs nobody in.
+        $series = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
+        if ($series !== null) {
+            $this->rememberTokenManager->revokeToken($series);
+        }
+        $this->clearSessionData();
+        $this->currentUser = null;
+        $this->userLoaded = true;
+    }
+
+    private function loadUser(): ?User
     {
         if ($this->userLoaded) {
             return $this->currentUser;

@@ -40,7 +40,7 @@ A malformed value stops the app. There is no default, in development either: wit
 
 `IpAddressHelper::getClientIp($request)` gives the client's address, which login lockouts and rate limits count by.
 
-**By default no proxy is trusted**, and the client is whatever connected to PHP. An app behind a reverse proxy, load balancer, CDN or tunnel has to name its proxies, or every visitor has the proxy's address and shares one lockout:
+**By default no proxy is trusted**, and the client is whatever connected to PHP. An app behind a reverse proxy, load balancer, CDN or tunnel has to name its proxies, or every visitor has the proxy's address and shares one lockout. A warning is logged when that seems to be the case:
 
 ```php
 new FrameworkConfig(

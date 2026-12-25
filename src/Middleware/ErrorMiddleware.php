@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrisperCode\Middleware;
 
 use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Utils\TraceArguments;
 use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -44,6 +45,7 @@ class ErrorMiddleware implements MiddlewareInterface
         FrameworkConfig $config,
         private array $jsonPathPrefixes = [],
     ) {
+        TraceArguments::hideWhereDeployed($config->getEnvironment());
         $this->displayErrorDetails = $config->isDevelopment();
         $this->appName = $config->getAppName();
     }

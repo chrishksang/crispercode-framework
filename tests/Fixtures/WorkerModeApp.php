@@ -51,6 +51,7 @@ final class WorkerModeApp
 
     /**
      * @param bool $requestReset False leaves RequestResetMiddleware out, as in an app that has not adopted it.
+     * @param bool $cspBeforeError Adds the policy middleware too early, inside the error middleware.
      * @param string $environment "development" makes ErrorMiddleware rethrow what it catches.
      *
      * @return App<Container>
@@ -60,6 +61,7 @@ final class WorkerModeApp
         ?LoggerInterface $logger = null,
         string $environment = 'production',
         bool $csp = false,
+        bool $cspBeforeError = false,
     ): App {
         $logger ??= new NullLogger();
 
@@ -128,6 +130,9 @@ final class WorkerModeApp
                 }
             }
         );
+        if ($cspBeforeError) {
+            $app->add(ContentSecurityPolicyMiddleware::class);
+        }
         $app->add(ErrorMiddleware::class);
         if ($csp) {
             $app->add(ContentSecurityPolicyMiddleware::class);

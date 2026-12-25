@@ -6,6 +6,7 @@ namespace CrisperCode\Utils;
 
 use CrisperCode\Config\FrameworkConfig;
 use Psr\Http\Message\ServerRequestInterface;
+use Psr\Log\LoggerInterface;
 
 /**
  * Works out the client IP address of a request.
@@ -28,7 +29,9 @@ class IpAddressHelper
 
     private ?string $clientIpHeader;
 
-    public function __construct(FrameworkConfig $config)
+    private bool $warned = false;
+
+    public function __construct(FrameworkConfig $config, private readonly LoggerInterface $logger)
     {
         $this->trustedProxies = $config->getTrustedProxies();
         $this->clientIpHeader = $config->getClientIpHeader();
@@ -47,6 +50,8 @@ class IpAddressHelper
         }
 
         if (!$this->isTrustedProxy($peer)) {
+            $this->warnOfUntrustedProxy($request, $peer);
+
             return $peer;
         }
 
@@ -110,6 +115,25 @@ class IpAddressHelper
         }
 
         return $client;
+    }
+
+    /**
+     * Only for a peer on a private network, which is where a proxy is; from anywhere else the header is
+     * a stranger's. Once per instance, as every request through that proxy would repeat it.
+     */
+    private function warnOfUntrustedProxy(ServerRequestInterface $request, string $peer): void
+    {
+        $public = filter_var($peer, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) !== false;
+        if ($this->warned || $public || !$request->hasHeader('X-Forwarded-For')) {
+            return;
+        }
+
+        $this->warned = true;
+        $this->logger->warning(
+            'X-Forwarded-For was ignored, as its sender is not a trusted proxy. If it is this app\'s proxy, add it to'
+            . ' trustedProxies (TRUSTED_PROXIES): until then all visitors share its address and one login lockout.',
+            ['peer' => $peer]
+        );
     }
 
     private function isTrustedProxy(string $ip): bool

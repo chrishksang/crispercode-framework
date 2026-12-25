@@ -6,6 +6,7 @@ namespace CrisperCode\EntityManager;
 
 use CrisperCode\Attribute\EntityManagerAttribute;
 use CrisperCode\Entity\ThrottleEvent;
+use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
 use CrisperCode\Utils\IpAddressHelper;
 use MeekroDB;
@@ -44,18 +45,18 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
     private const MAX_LOCK_RELEASES = 5;
 
     /**
-     * @param LoggerInterface|null $logger Warned when a request is refused because the lock was not obtained.
+     * @param LoggerInterface $logger Warned when a request is refused because the lock was not obtained.
      */
     public function __construct(
         MeekroDB $db,
         EntityFactory $entityFactory,
-        private ?LoggerInterface $logger = null
+        private LoggerInterface $logger
     ) {
         parent::__construct($db, $entityFactory);
     }
 
     /**
-     * Records the event if every limit allows it. Act only when this returns true.
+     * Records the event if every limit allows it.
      *
      * Atomic on MySQL and MariaDB, under a per-kind named lock; failing to get it within two seconds is
      * a refusal. Other drivers take no lock, so simultaneous requests can overshoot a limit.
@@ -68,18 +69,19 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      * @param string $kind 1 to 32 characters from a-z, 0-9, '_', '.' and '-'.
      * @param string $ipKey The address from IpAddressHelper::getClientIp(), counted by its rateLimitKey(). Any
      *                      other 1 to 45 printable ASCII characters without spaces are a key as given.
-     * @param string|null $subject Null or blank for no subject limit. If the action looks up an account by
-     *                             email, pass the account's stored email: see hashSubject().
+     * @param User|string|null $subject What the action is aimed at. If it looks up an account, pass that:
+     *                                  see hashSubject(). Null or blank for no subject limit.
      * @param int|null $maxEventsPerSubject From all IP keys together; null for the same as $maxEvents.
      * @param int|null $maxEventsTotal For the kind as a whole; null for no such limit.
      *
      * @throws \InvalidArgumentException If the kind, the IP key or the window is not valid.
      * @throws \LogicException If called inside a transaction.
      */
+    #[\NoDiscard('the action is allowed only if this returns true')]
     public function recordIfAllowed(
         string $kind,
         string $ipKey,
-        ?string $subject = null,
+        User|string|null $subject = null,
         int $maxEvents = self::DEFAULT_MAX_EVENTS,
         int $minutes = self::DEFAULT_WINDOW_MINUTES,
         ?int $maxEventsPerSubject = null,
@@ -145,7 +147,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      */
     public function getRecentCountForSubject(
         string $kind,
-        string $subject,
+        User|string $subject,
         int $minutes = self::DEFAULT_WINDOW_MINUTES
     ): int {
         $this->assertValidKind($kind);
@@ -171,14 +173,15 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      * Null for a blank subject: counting blanks together would let one sender use up everyone's allowance.
      *
      * Only trimmed and lower-cased, while MySQL matches 'víctim@' to the account 'victim@': an action that
-     * looks up an account must count under the email stored for it, or each spelling gets its own limit.
+     * looks up an account must pass the account, or each spelling gets its own limit.
      *
      * The digest is unkeyed, so anyone who can read the table can test guessed addresses against it. To
      * prevent that, normalise the address the same way and pass a keyed hexadecimal digest of it.
      */
-    public static function hashSubject(?string $subject): ?string
+    public static function hashSubject(User|string|null $subject): ?string
     {
-        $normalised = strtolower(trim($subject ?? ''));
+        $email = $subject instanceof User ? $subject->email : ($subject ?? '');
+        $normalised = strtolower(trim($email));
 
         return $normalised === '' ? null : hash('sha256', $normalised);
     }
@@ -293,7 +296,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
             self::LOCK_WAIT_SECONDS
         );
         if ((string) $obtained !== '1') {
-            $this->logger?->warning('Throttle lock not obtained; the request was refused.', ['kind' => $kind]);
+            $this->logger->warning('Throttle lock not obtained; the request was refused.', ['kind' => $kind]);
 
             return false;
         }

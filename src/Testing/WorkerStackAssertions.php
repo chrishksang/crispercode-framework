@@ -6,6 +6,7 @@ namespace CrisperCode\Testing;
 
 use Closure;
 use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
 use Psr\Container\ContainerInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
@@ -57,6 +58,11 @@ final class WorkerStackAssertions
     private const string DEVELOPMENT = 'The app is built for the development environment, where the framework\'s'
         . ' ErrorMiddleware rethrows what it catches: build it for another environment in the factory.';
 
+    private const string NO_SUCH_PAGE = '/worker-stack-check-no-such-page';
+
+    private const string POLICY_LAST = '$app->add(ContentSecurityPolicyMiddleware::class) must come after'
+        . ' $app->add(ErrorMiddleware::class). See docs/content-security-policy.md in crispercode/framework.';
+
     private const string FAILURE_PAGE_FIRST = 'forms work after a failure page is rendered first';
 
     private readonly Closure $isCsrfRejection;
@@ -105,6 +111,7 @@ final class WorkerStackAssertions
         $this->assertFormsWorkAfterFailurePageFirst();
         $this->assertTokensAreBoundToTheirSession();
         $this->assertFailurePageDoesNotLeakTokens();
+        $this->assertErrorPagesCarryThePolicy();
         // Last: it passes on any error response, which says most once the others have shown the stack works.
         $this->assertResetRunsInsideErrorMiddleware();
     }
@@ -189,6 +196,27 @@ final class WorkerStackAssertions
                         'The failure page was rendered with the csrf Twig global of an earlier request.'
                         . self::ADD_RESET
                     );
+                }
+            }
+        });
+    }
+
+    /**
+     * If pages carry a Content-Security-Policy with a nonce, so does the page for a URL that does not exist.
+     */
+    public function assertErrorPagesCarryThePolicy(): void
+    {
+        $this->check('error pages carry the Content-Security-Policy', function (): void {
+            $headers = [ContentSecurityPolicyMiddleware::HEADER, ContentSecurityPolicyMiddleware::REPORT_ONLY_HEADER];
+            $page = $this->send('GET', $this->formUri, 'in a new session');
+            foreach ($headers as $header) {
+                if (!str_contains($page->getHeaderLine($header), "'nonce-")) {
+                    continue;
+                }
+
+                $missing = $this->send('GET', self::NO_SUCH_PAGE, 'as a page that does not exist');
+                if (!$missing->hasHeader($header)) {
+                    throw $this->failure($missing, "the {$header} header that {$this->formUri} has", self::POLICY_LAST);
                 }
             }
         });

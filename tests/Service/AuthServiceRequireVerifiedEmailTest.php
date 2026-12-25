@@ -91,8 +91,6 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertTrue($authService->isLoggedIn());
-        $this->assertFalse($authService->logoutIfEmailUnverified());
-        $this->assertTrue($authService->isLoggedIn());
     }
 
     public function testByDefaultAnUnverifiedUsersRememberMeLoginIsAccepted(): void
@@ -158,8 +156,6 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
         $this->assertTrue($result['success']);
         $this->assertTrue($authService->isLoggedIn());
-        $this->assertFalse($authService->logoutIfEmailUnverified());
-        $this->assertTrue($authService->isLoggedIn());
         $this->assertSame(1, $this->tokenCount());
     }
 
@@ -201,6 +197,29 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
         $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
         $this->assertFalse($authService->isLoggedIn());
+        $this->assertSame(0, $this->tokenCount());
+    }
+
+    public function testNoCallerGetsAnUnverifiedUser(): void
+    {
+        $this->authService()->login($this->user, true, 'Mozilla/5.0', self::IP);
+        $authService = $this->authService(true);
+
+        $this->assertNull($authService->getUser());
+        $this->assertFalse($authService->isLoggedIn());
+        $this->assertNoAuthenticatedSession($authService);
+        $this->assertSame(0, $this->tokenCount());
+        $this->assertSame('', end($authService->cookies)['value']);
+    }
+
+    public function testLoggingAnUnverifiedUserInDirectlyDoesNotLastEvenForTheRequest(): void
+    {
+        $authService = $this->authService(true);
+
+        $authService->login($this->user, true, 'Mozilla/5.0', self::IP);
+
+        $this->assertNull($authService->getUser());
+        $this->assertNoAuthenticatedSession($authService);
         $this->assertSame(0, $this->tokenCount());
     }
 
@@ -309,7 +328,7 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
             return $response;
         })->add(function (ServerRequestInterface $request, $handler) use ($newAuthService): ResponseInterface {
-            $ipAddressHelper = new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp'));
+            $ipAddressHelper = new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp'), new NullLogger());
 
             return (new AuthMiddleware($newAuthService(), new ResponseFactory(), $ipAddressHelper))(
                 $request,

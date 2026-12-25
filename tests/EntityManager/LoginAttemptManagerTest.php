@@ -10,6 +10,7 @@ use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\LoginAttemptManager;
 use MeekroDB;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -65,6 +66,7 @@ class LoginAttemptManagerTest extends TestCase
         $this->assertEqualsWithDelta(time(), strtotime((string) $rows[0]['attempted_at']), 5);
     }
 
+    #[IgnoreDeprecations]
     public function testEveryMethodCountsAnIpv6ClientByItsNetwork(): void
     {
         for ($i = 1; $i <= 5; $i++) {
@@ -340,6 +342,7 @@ class LoginAttemptManagerTest extends TestCase
         $this->assertTrue($this->manager->isLoginAllowed(self::EMAIL_A, self::IP_A));
     }
 
+    #[IgnoreDeprecations]
     public function testRegistrationIsBlockedAfterFiveAttemptsFromAnIp(): void
     {
         $this->insertAttempts(self::EMAIL_A, self::IP_A, 4);
@@ -352,6 +355,7 @@ class LoginAttemptManagerTest extends TestCase
         $this->assertTrue($this->manager->isRegistrationAllowed(self::IP_B));
     }
 
+    #[IgnoreDeprecations]
     public function testLegacyRegistrationCountStillCountsEveryAttemptFromTheIp(): void
     {
         // Successes and failures both count.
@@ -364,6 +368,7 @@ class LoginAttemptManagerTest extends TestCase
         $this->assertFalse($this->manager->isRegistrationAllowed(self::IP_A));
     }
 
+    #[IgnoreDeprecations]
     public function testLoginAttemptMethodsNeedNoTableOtherThanLoginAttempts(): void
     {
         // An app that upgrades the code before syncing its schema must still be able to log users in.

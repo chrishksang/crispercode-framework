@@ -8,7 +8,7 @@ For changes in earlier 0.5.x versions, see the [releases](https://github.com/chr
 
 | If the app | Do this | Otherwise |
 |---|---|---|
-| **is behind a reverse proxy, load balancer, CDN or tunnel** | **Set `TRUSTED_PROXIES`, and `CLIENT_IP_HEADER` if the proxy sends one. See [Trusted proxies](docs/configuration.md#trusted-proxies)** | **Nothing fails, but all visitors share one login lockout: anyone's failed logins can lock everyone out** |
+| **is behind a reverse proxy, load balancer, CDN or tunnel** | **Set `TRUSTED_PROXIES`, and `CLIENT_IP_HEADER` if the proxy sends one. See [Trusted proxies](docs/configuration.md#trusted-proxies)** | **All visitors share one login lockout: anyone's failed logins can lock everyone out. Only a logged warning says so** |
 | sets `ENVIRONMENT` | Use `production`, `staging`, `test` or `development`, exactly | The app does not start |
 | is served over plain HTTP, as in local development | Set `ENVIRONMENT=development` | Nobody stays logged in |
 | runs as `staging` | Give it a writable cache directory, cleared on deploy: templates are now cached as in production | Every page fails, or old templates are served |
@@ -30,13 +30,14 @@ PHP needs the `mbstring` extension, and MeekroDB has to be 3.1.6 or later.
 
 **Client addresses**
 
-- `IpAddressHelper::getClientIp()` is no longer static. Inject the helper.
+- `IpAddressHelper::getClientIp()` is no longer static. Inject the helper, which PHP-DI can autowire.
 - `X-Forwarded-For` is read from the right, private addresses in it count, and `X-Real-IP` is read only as the configured header.
 - Forwarded headers are read from the PSR-7 request. Tests that set `HTTP_*` server params have to use `withHeader()`.
 
 **Verification emails**
 
-- `sendVerificationEmail()` and `resendVerificationEmail()` no longer take a base URL. Remove the argument, and any code that built it from the request.
+- `sendVerificationEmail()` no longer takes a base URL. Remove the argument, and any code that built it from the request.
+- `resendVerificationEmail()` is gone: a typed address can match an account in many spellings, which defeats a limit per address. Look the user up and call `sendVerificationEmail()`, [with a limit](docs/authentication.md#limiting-other-actions).
 - `EmailVerificationService` takes `FrameworkConfig` as its last argument. Autowiring handles it.
 
 **Logins**
@@ -45,7 +46,7 @@ PHP needs the `mbstring` extension, and MeekroDB has to be 3.1.6 or later.
 - `AuthService::findUserByEmail()` returns `null` for a malformed address. Validate the format before using it to check whether an address is taken.
 - `LoginAttemptManager` stores and counts an IPv6 client by its /64 network. Code that reads `login_attempts.ip_address` has to look up `IpAddressHelper::rateLimitKey($ip)`. Code that passes the manager or `AuthService` something other than an IP address, such as a hash, has to pass the address, or all its clients share one count.
 - A subclass of `AuthService` with its own constructor has to pass on the new optional `requireVerifiedEmail`, if the app uses it.
-- `isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated: they count logins. Use [`ThrottleEventManager`](docs/authentication.md#limiting-other-actions).
+- `isRegistrationAllowed()` and `getRecentRegistrationCount()` are deprecated, and PHP says so on every call: they count logins. Use [`ThrottleEventManager`](docs/authentication.md#limiting-other-actions).
 
 **Overridden methods**
 
@@ -56,6 +57,7 @@ PHP needs the `mbstring` extension, and MeekroDB has to be 3.1.6 or later.
 - Logged exceptions have `path` in place of `uri`, without the host and query string. Update processors, filters and alerts that use `uri`. **One that removes secrets has to cover `path`**, which can still hold them.
 - A 404 or 405 is a `notice` named `Not found` or `Method not allowed`. It was an `error` named `Unhandled exception`, with a `message` and `trace` that are gone.
 - Sentry events carry no query strings.
+- Outside development and tests, traces no longer show function arguments.
 
 ### 4. Test
 

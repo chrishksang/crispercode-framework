@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\Middleware;
 
 use CrisperCode\Testing\MultiRequestHarness;
+use CrisperCode\Testing\WorkerStackAssertionFailed;
 use CrisperCode\Testing\WorkerStackAssertions;
 use DI\Container;
 use PHPUnit\Framework\TestCase;
@@ -196,6 +197,20 @@ class ContentSecurityPolicyAcrossRequestsTest extends TestCase
 
         $checks->assertAll();
         $this->addToAssertionCount(1);
+    }
+
+    public function testWorkerStackChecksReportThePolicyMiddlewareInsideTheErrorMiddleware(): void
+    {
+        $checks = new WorkerStackAssertions(
+            static fn (): App => WorkerModeApp::create(cspBeforeError: true),
+            '/form',
+            '/submit'
+        );
+
+        $this->expectException(WorkerStackAssertionFailed::class);
+        $this->expectExceptionMessage('ContentSecurityPolicyMiddleware::class) must come after');
+
+        $checks->assertAll();
     }
 
     /**
