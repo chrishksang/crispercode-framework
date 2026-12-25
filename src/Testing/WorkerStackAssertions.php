@@ -50,9 +50,10 @@ final class WorkerStackAssertions
     private const string NO_GUARD = 'Slim\\Csrf\\Guard could not be taken from the app\'s container after a request.'
         . ' The app must have a container that defines Guard::class, and the guard must be in its middleware stack.';
 
-    private const string ERROR_LAST = ' $app->add(ErrorMiddleware::class) must come last, after'
-        . ' $app->add(RequestResetMiddleware::class). An error middleware of the app\'s own that rethrows in'
-        . ' development has the same effect: build the app for another environment in the factory.' . self::SEE;
+    private const string ERROR_LAST = ' $app->add(ErrorMiddleware::class) must come after'
+        . ' $app->add(Guard::class) and $app->add(RequestResetMiddleware::class); only'
+        . ' ContentSecurityPolicyMiddleware may be added after it. An error middleware of the app\'s own that rethrows'
+        . ' in development has the same effect: build the app for another environment in the factory.' . self::SEE;
 
     private const string DEVELOPMENT = 'The app is built for the development environment, where the framework\'s'
         . ' ErrorMiddleware rethrows what it catches: build it for another environment in the factory.';
@@ -281,7 +282,7 @@ final class WorkerStackAssertions
         } catch (Throwable $e) {
             throw $this->escaped(
                 $e,
-                'If the app threw it, the error middleware is not the outermost one.' . self::ERROR_LAST
+                'If the app threw it, it was thrown outside the error middleware.' . self::ERROR_LAST
             );
         }
     }
