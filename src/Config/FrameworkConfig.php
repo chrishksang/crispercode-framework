@@ -38,6 +38,25 @@ use CrisperCode\Utils\IpRange;
  */
 class FrameworkConfig
 {
+    public const string ENVIRONMENT_PRODUCTION = 'production';
+    public const string ENVIRONMENT_STAGING = 'staging';
+    public const string ENVIRONMENT_TEST = 'test';
+    public const string ENVIRONMENT_DEVELOPMENT = 'development';
+
+    /**
+     * The only values the environment may take, compared exactly.
+     *
+     * Development alone relaxes security: it shows error details and drops the session cookie's Secure flag.
+     *
+     * @var list<string>
+     */
+    public const array ENVIRONMENTS = [
+        self::ENVIRONMENT_PRODUCTION,
+        self::ENVIRONMENT_STAGING,
+        self::ENVIRONMENT_TEST,
+        self::ENVIRONMENT_DEVELOPMENT,
+    ];
+
     private string $rootPath;
     private string $environment;
     private string $appName;
@@ -80,13 +99,14 @@ class FrameworkConfig
      * @param string|null $clientIpHeader A header in which the trusted proxies send the client address as a
      *     single value, such as `Cf-Connecting-Ip`. Null reads `X-Forwarded-For` instead.
      *
-     * @throws \InvalidArgumentException If the system master key is empty or the base URL is not valid.
+     * @throws \InvalidArgumentException If the environment is not supported, the system master key is empty or the
+     *                                   base URL is not valid.
      * @throws \InvalidArgumentException If a trusted proxy is not an address or CIDR range, the header name
      *     is not a valid header name, or a header is named while no proxy is trusted.
      */
     public function __construct(
         string $rootPath,
-        string $environment = 'production',
+        string $environment = self::ENVIRONMENT_PRODUCTION,
         string $appName = 'Application',
         ?string $sessionName = null,
         ?string $templatesPath = null,
@@ -99,15 +119,24 @@ class FrameworkConfig
         ?string $dbHost = null,
         ?string $dbName = null,
         ?string $dbUser = null,
-        ?string $dbPassword = null,
+        #[\SensitiveParameter] ?string $dbPassword = null,
         ?int $dbPort = null,
-        ?string $dbDsn = null,
-        ?string $systemMasterKey = null,
-        ?string $baseUrl = null,
+        #[\SensitiveParameter] ?string $dbDsn = null,
+        #[\SensitiveParameter] ?string $systemMasterKey = null,
+        #[\SensitiveParameter] ?string $baseUrl = null,
         array $trustedProxies = [],
         ?string $clientIpHeader = null,
     ) {
         $this->rootPath = rtrim($rootPath, '/');
+
+        // A misspelt environment must stop the app, not run as an unintended one
+        if (!in_array($environment, self::ENVIRONMENTS, true)) {
+            throw new \InvalidArgumentException(sprintf(
+                'Environment %s is not supported. Use one of: %s.',
+                json_encode($environment, JSON_INVALID_UTF8_SUBSTITUTE | JSON_UNESCAPED_SLASHES),
+                implode(', ', self::ENVIRONMENTS)
+            ));
+        }
         $this->environment = $environment;
         $this->appName = $appName;
 
@@ -164,24 +193,27 @@ class FrameworkConfig
      * Create a configuration instance from environment variables.
      * Useful for quick setup where all config comes from env.
      *
-     * Reads from $_ENV (preferred) with fallback to $_SERVER.
+     * Reads $_ENV, then $_SERVER, and for ENVIRONMENT alone then getenv(). An unset or empty ENVIRONMENT means
+     * production.
      *
      * TRUSTED_PROXIES is a comma-separated list of addresses or CIDR ranges and
      * CLIENT_IP_HEADER one header name; each counts as unset when blank.
      *
-     * @throws \InvalidArgumentException If TRUSTED_PROXIES or CLIENT_IP_HEADER is malformed.
+     * @throws \InvalidArgumentException If the constructor refuses a value.
      */
     public static function fromEnvironment(
         string $rootPath,
         string $appName = 'Application',
         ?string $vendorPath = null
     ): self {
+        // Only here: a DB_HOST found by getenv() alone would override a MYSQL_HOST in $_ENV
+        $environment = self::getEnv('ENVIRONMENT') ?? getenv('ENVIRONMENT');
         $baseUrl = self::getEnv('BASE_URL');
         $clientIpHeader = trim(self::getEnv('CLIENT_IP_HEADER') ?? '');
 
         return new self(
             rootPath: $rootPath,
-            environment: self::getEnv('ENVIRONMENT') ?? 'production',
+            environment: in_array($environment, [false, ''], true) ? self::ENVIRONMENT_PRODUCTION : $environment,
             appName: $appName,
             vendorPath: $vendorPath,
             dbDriver: self::getEnv('DB_DRIVER'),
@@ -248,12 +280,15 @@ class FrameworkConfig
 
     public function isDevelopment(): bool
     {
-        return $this->environment === 'development';
+        return $this->environment === self::ENVIRONMENT_DEVELOPMENT;
     }
 
+    /**
+     * False for staging too. To decide whether to relax a safeguard, use isDevelopment().
+     */
     public function isProduction(): bool
     {
-        return $this->environment === 'production';
+        return $this->environment === self::ENVIRONMENT_PRODUCTION;
     }
 
     public function getAppName(): string
@@ -378,7 +413,7 @@ class FrameworkConfig
      * @throws \InvalidArgumentException If the value is not an absolute http(s) URL made of scheme,
      *                                   host, optional port and optional path.
      */
-    private static function normaliseBaseUrl(string $baseUrl): string
+    private static function normaliseBaseUrl(#[\SensitiveParameter] string $baseUrl): string
     {
         $invalid = static fn (string $reason): \InvalidArgumentException => new \InvalidArgumentException(
             'Base URL ' . $reason . '. Expected an absolute http:// or https:// URL such as ' .

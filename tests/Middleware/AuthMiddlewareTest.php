@@ -199,4 +199,27 @@ class AuthMiddlewareTest extends TestCase
         // Assert - login path should not be stored as intended URL
         $this->assertArrayNotHasKey('intended_url', $_SESSION);
     }
+
+    public function testASessionEndedForAnUnverifiedEmailIsAnsweredLikeAnAnonymousRequest(): void
+    {
+        $this->authServiceMock->method('getUser')->willReturn($this->createMock(User::class));
+        $this->authServiceMock->expects($this->once())->method('logoutIfEmailUnverified')->willReturn(true);
+        $this->authServiceMock->expects($this->never())->method('attemptRememberMeLogin');
+        $this->handlerMock->expects($this->never())->method('handle');
+
+        $uriMock = $this->createMock(UriInterface::class);
+        $uriMock->method('__toString')->willReturn('/login');
+        $this->requestMock->method('getUri')->willReturn($uriMock);
+
+        $responseMock = $this->createMock(ResponseInterface::class);
+        $responseMock->expects($this->once())
+            ->method('withHeader')
+            ->with('Location', '/login')
+            ->willReturnSelf();
+        $this->responseFactoryMock->method('createResponse')->with(302)->willReturn($responseMock);
+
+        $middleware = new AuthMiddleware($this->authServiceMock, $this->responseFactoryMock, $this->ipAddressHelper);
+
+        $this->assertSame($responseMock, $middleware($this->requestMock, $this->handlerMock));
+    }
 }

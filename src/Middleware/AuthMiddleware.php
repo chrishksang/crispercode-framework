@@ -46,8 +46,10 @@ class AuthMiddleware
     {
         $user = $this->authService->getUser();
 
-        // If no session user, try remember me
-        if (!$user instanceof \CrisperCode\Entity\User) {
+        if ($this->authService->logoutIfEmailUnverified()) {
+            // Remember me is not tried: the logout has just cleared its cookie.
+            $user = null;
+        } elseif (!$user instanceof \CrisperCode\Entity\User) {
             $userAgent = $request->getHeaderLine('User-Agent');
             $ipAddress = $this->ipAddressHelper->getClientIp($request);
 
