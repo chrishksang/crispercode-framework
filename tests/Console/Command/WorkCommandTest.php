@@ -14,6 +14,7 @@ use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Console\Command\Command;
 use Symfony\Component\Console\Tester\CommandTester;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 
 class WorkCommandTest extends TestCase
 {
@@ -82,8 +83,9 @@ class WorkCommandTest extends TestCase
         };
 
         $backend = $this->createMock(QueueBackendInterface::class);
-        $backend->method('claim')->willReturn(new QueueJobData('7', 'default', $handler::class, [], 1, 3));
-        $backend->expects($this->once())->method('fail')->with('7', 'broken', 3);
+        $job = new QueueJobData('7', 'default', $handler::class, [], 1, 3);
+        $backend->method('claim')->willReturn($job);
+        $backend->expects($this->once())->method('fail')->with($job, 'broken')->willReturn(true);
         $backend->expects($this->never())->method('complete');
 
         $container = $this->createMock(ContainerInterface::class);
@@ -101,5 +103,76 @@ class WorkCommandTest extends TestCase
         $tester = new CommandTester(new WorkCommand($backend, $logger, $container));
 
         $this->assertSame(Command::SUCCESS, $tester->execute(['--once' => true]));
+    }
+
+    /**
+     * @param array<string, string> $errorContext
+     */
+    #[DataProvider('lostJobs')]
+    public function testAJobThisWorkerNoLongerHoldsIsOnlyWarnedAbout(?\Throwable $failure, array $errorContext): void
+    {
+        $handler = new class ($failure) implements JobHandlerInterface {
+            public function __construct(private ?\Throwable $failure)
+            {
+            }
+
+            public function handle(array $payload): void
+            {
+                if ($payload['lost'] && $this->failure !== null) {
+                    throw $this->failure;
+                }
+            }
+        };
+
+        $lost = new QueueJobData('7', 'default', $handler::class, ['lost' => true], 1, 3);
+        $next = new QueueJobData('8', 'default', $handler::class, ['lost' => false], 1, 3);
+
+        $backend = $this->createMock(QueueBackendInterface::class);
+        $backend->method('complete')->willReturnCallback(static fn (QueueJobData $job): bool => $job === $next);
+        $backend->expects($this->exactly($failure === null ? 0 : 1))->method('fail')->willReturn(false);
+
+        $container = $this->createMock(ContainerInterface::class);
+        $container->method('has')->willReturn(true);
+        $container->method('get')->willReturn($handler);
+
+        $logger = new RecordingLogger();
+        $command = new WorkCommand($backend, $logger, $container);
+        $jobs = [$lost, $next];
+        $backend->method('claim')->willReturnCallback(static function () use (&$jobs, $command): ?QueueJobData {
+            if ($jobs === []) {
+                $command->signalHandler(15);
+            }
+
+            return array_shift($jobs);
+        });
+
+        $tester = new CommandTester($command);
+
+        $this->assertSame(Command::SUCCESS, $tester->execute(['--sleep' => 0, '--max-sleep' => 0]));
+        $this->assertSame([
+            [
+                'level' => 'warning',
+                'message' => 'Job no longer held by this worker',
+                'context' => ['job_id' => '7', 'handler' => $handler::class, 'attempts' => 1] + $errorContext,
+            ],
+            [
+                'level' => 'info',
+                'message' => 'Job completed',
+                'context' => ['job_id' => '8', 'handler' => $handler::class],
+            ],
+        ], array_slice($logger->records, 0, 2));
+        $this->assertStringNotContainsString('Job 7 completed', $tester->getDisplay());
+        $this->assertStringNotContainsString('Job 7 failed', $tester->getDisplay());
+    }
+
+    /**
+     * @return array<string, array{?\Throwable, array<string, string>}>
+     */
+    public static function lostJobs(): array
+    {
+        return [
+            'handler succeeded' => [null, []],
+            'handler failed' => [new \RuntimeException('broken'), ['error' => 'broken']],
+        ];
     }
 }

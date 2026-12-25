@@ -240,15 +240,30 @@ class QueueJobManager extends EntityManagerBase
     /**
      * Mark a job as successfully completed.
      *
-     * Clears the failure: a slow worker can finish a job already marked failed.
+     * Also accepts a job marked failed: a poll can time out the last attempt
+     * while its slow worker is still running.
+     *
+     * @return bool False if this attempt no longer holds the job.
      */
-    public function markCompleted(QueueJob $job): void
+    public function markCompleted(QueueJob $job): bool
     {
-        $job->status = QueueJob::STATUS_COMPLETED;
-        $job->completedAt = date('Y-m-d H:i:s');
-        $job->failedAt = null;
-        $job->error = null;
-        $job->save();
+        $completedAt = date('Y-m-d H:i:s');
+
+        $held = $this->updateHeld($job, [
+            'status' => QueueJob::STATUS_COMPLETED,
+            'completed_at' => $completedAt,
+            'failed_at' => null,
+            'error' => null,
+        ], [QueueJob::STATUS_PROCESSING, QueueJob::STATUS_FAILED]);
+
+        if ($held) {
+            $job->status = QueueJob::STATUS_COMPLETED;
+            $job->completedAt = $completedAt;
+            $job->failedAt = null;
+            $job->error = null;
+        }
+
+        return $held;
     }
 
     /**
@@ -256,36 +271,94 @@ class QueueJobManager extends EntityManagerBase
      *
      * If max attempts not exceeded, returns to pending for retry.
      * Otherwise marks as permanently failed.
+     *
+     * @return bool False if this attempt no longer holds the job.
      */
-    public function markFailed(QueueJob $job, string $error): void
+    public function markFailed(QueueJob $job, string $error): bool
     {
-        $job->error = $error;
-
-        if ($job->attempts >= $job->maxAttempts) {
-            // Permanently failed
-            $job->status = QueueJob::STATUS_FAILED;
-            $job->failedAt = date('Y-m-d H:i:s');
-        } else {
-            // Retry - return to pending
-            $job->status = QueueJob::STATUS_PENDING;
-            $job->reservedAt = null;
+        if ($job->attempts < $job->maxAttempts) {
             // Exponential backoff: 2^attempts minutes
-            $delay = pow(2, $job->attempts) * 60;
-            $job->availableAt = date('Y-m-d H:i:s', time() + $delay);
+            return $this->returnToPending($job, pow(2, $job->attempts) * 60, $error);
         }
 
-        $job->save();
+        $failedAt = date('Y-m-d H:i:s');
+
+        $held = $this->updateHeld($job, [
+            'status' => QueueJob::STATUS_FAILED,
+            'failed_at' => $failedAt,
+            'error' => $error,
+        ]);
+
+        if ($held) {
+            $job->status = QueueJob::STATUS_FAILED;
+            $job->failedAt = $failedAt;
+            $job->error = $error;
+        }
+
+        return $held;
     }
 
     /**
      * Release a job back to the queue for retry.
+     *
+     * @return bool False if this attempt no longer holds the job.
      */
-    public function releaseJob(QueueJob $job, int $delay = 0): void
+    public function releaseJob(QueueJob $job, int $delay = 0): bool
     {
-        $job->status = QueueJob::STATUS_PENDING;
-        $job->reservedAt = null;
-        $job->availableAt = date('Y-m-d H:i:s', time() + $delay);
-        $job->save();
+        return $this->returnToPending($job, $delay);
+    }
+
+    /**
+     * @param string|null $error Null keeps the error of an earlier attempt.
+     */
+    private function returnToPending(QueueJob $job, int $delay, ?string $error = null): bool
+    {
+        $availableAt = date('Y-m-d H:i:s', time() + $delay);
+        $changes = [
+            'status' => QueueJob::STATUS_PENDING,
+            'reserved_at' => null,
+            'available_at' => $availableAt,
+        ];
+        if ($error !== null) {
+            $changes['error'] = $error;
+        }
+
+        $held = $this->updateHeld($job, $changes);
+
+        if ($held) {
+            $job->status = QueueJob::STATUS_PENDING;
+            $job->reservedAt = null;
+            $job->availableAt = $availableAt;
+            $job->error = $error ?? $job->error;
+        }
+
+        return $held;
+    }
+
+    /**
+     * Every claim adds an attempt, so id and attempts identify one reservation.
+     *
+     * $changes must move the job out of $statuses: MariaDB does not count a
+     * matched row whose values stay the same.
+     *
+     * @param array<string, string|null> $changes
+     * @param list<string> $statuses
+     */
+    private function updateHeld(
+        QueueJob $job,
+        array $changes,
+        array $statuses = [QueueJob::STATUS_PROCESSING]
+    ): bool {
+        $this->db->update(
+            'queue_jobs',
+            $changes,
+            'id = %i AND attempts = %i AND status IN %ls',
+            $job->id,
+            $job->attempts,
+            $statuses
+        );
+
+        return $this->db->affectedRows() === 1;
     }
 
     /**

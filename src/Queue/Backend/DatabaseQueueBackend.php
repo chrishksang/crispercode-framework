@@ -59,23 +59,19 @@ class DatabaseQueueBackend implements QueueBackendInterface
         return $this->toJobData($job);
     }
 
-    public function complete(string $jobId): void
+    public function complete(QueueJobData $job): bool
     {
-        $job = $this->loadJob($jobId);
-        $this->queueJobManager->markCompleted($job);
+        return $this->queueJobManager->markCompleted($this->toJob($job));
     }
 
-    public function fail(string $jobId, string $error, int $maxAttempts = 3): void
+    public function fail(QueueJobData $job, string $error): bool
     {
-        $job = $this->loadJob($jobId);
-        $job->maxAttempts = $maxAttempts;
-        $this->queueJobManager->markFailed($job, $error);
+        return $this->queueJobManager->markFailed($this->toJob($job), $error);
     }
 
-    public function release(string $jobId, int $delay = 0): void
+    public function release(QueueJobData $job, int $delay = 0): bool
     {
-        $job = $this->loadJob($jobId);
-        $this->queueJobManager->releaseJob($job, $delay);
+        return $this->queueJobManager->releaseJob($this->toJob($job), $delay);
     }
 
     public function getStats(string $queue): QueueStats
@@ -96,22 +92,16 @@ class DatabaseQueueBackend implements QueueBackendInterface
     }
 
     /**
-     * Load a job by ID.
+     * Only what the manager needs to finish the job; not an entity to save().
      */
-    private function loadJob(string $jobId): QueueJob
+    private function toJob(QueueJobData $data): QueueJob
     {
-        $row = $this->db->queryFirstRow(
-            'SELECT * FROM queue_jobs WHERE id = %i',
-            (int) $jobId
-        );
+        $job = new QueueJob($this->db);
+        $job->id = (int) $data->id;
+        $job->attempts = $data->attempts;
+        $job->maxAttempts = $data->maxAttempts;
 
-        if ($row === null) {
-            throw new \RuntimeException("Job {$jobId} not found");
-        }
-
-        // Use the manager's entity factory to properly hydrate the entity
-        $entityFactory = new \CrisperCode\EntityFactory($this->db);
-        return $entityFactory->create(QueueJob::class, $row);
+        return $job;
     }
 
     /**

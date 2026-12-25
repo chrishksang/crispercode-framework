@@ -6,6 +6,7 @@ namespace CrisperCode\Console\Command;
 
 use CrisperCode\Queue\JobHandlerInterface;
 use CrisperCode\Queue\QueueBackendInterface;
+use CrisperCode\Queue\QueueJobData;
 use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\Console\Attribute\AsCommand;
@@ -133,26 +134,29 @@ class WorkCommand extends Command
                 // Execute job
                 $handler->handle($jobData->payload);
 
-                // Mark as completed
-                $this->backend->complete($jobData->id);
-
-                $output->writeln("<info>✓ Job {$jobData->id} completed</info>");
-                $this->logger->info('Job completed', [
-                    'job_id' => $jobData->id,
-                    'handler' => $jobData->handler,
-                ]);
+                if ($this->backend->complete($jobData)) {
+                    $output->writeln("<info>✓ Job {$jobData->id} completed</info>");
+                    $this->logger->info('Job completed', [
+                        'job_id' => $jobData->id,
+                        'handler' => $jobData->handler,
+                    ]);
+                } else {
+                    $this->warnNotHeld($output, $jobData);
+                }
             } catch (\Throwable $e) {
                 // Mark as failed. Throwable, because an \Error that got out would
                 // stop the worker and leave the job reserved.
-                $this->backend->fail($jobData->id, $e->getMessage(), $jobData->maxAttempts);
-
-                $output->writeln("<error>✗ Job {$jobData->id} failed: {$e->getMessage()}</error>");
-                $this->logger->error('Job failed', [
-                    'job_id' => $jobData->id,
-                    'handler' => $jobData->handler,
-                    'error' => $e->getMessage(),
-                    'attempts' => $jobData->attempts,
-                ]);
+                if ($this->backend->fail($jobData, $e->getMessage())) {
+                    $output->writeln("<error>✗ Job {$jobData->id} failed: {$e->getMessage()}</error>");
+                    $this->logger->error('Job failed', [
+                        'job_id' => $jobData->id,
+                        'handler' => $jobData->handler,
+                        'error' => $e->getMessage(),
+                        'attempts' => $jobData->attempts,
+                    ]);
+                } else {
+                    $this->warnNotHeld($output, $jobData, ['error' => $e->getMessage()]);
+                }
             }
 
             if ($once) {
@@ -162,6 +166,19 @@ class WorkCommand extends Command
 
         $output->writeln('<comment>Worker shutting down...</comment>');
         return Command::SUCCESS;
+    }
+
+    /**
+     * @param array<string, string> $context
+     */
+    private function warnNotHeld(OutputInterface $output, QueueJobData $jobData, array $context = []): void
+    {
+        $output->writeln("<comment>Job {$jobData->id} is no longer held by this worker</comment>");
+        $this->logger->warning('Job no longer held by this worker', [
+            'job_id' => $jobData->id,
+            'handler' => $jobData->handler,
+            'attempts' => $jobData->attempts,
+        ] + $context);
     }
 
     /**

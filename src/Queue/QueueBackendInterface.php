@@ -43,32 +43,32 @@ interface QueueBackendInterface
     /**
      * Mark a job as successfully completed.
      *
-     * @param string $jobId Job identifier
-     * @return void
+     * Also accepts a job that was marked failed when this attempt, its last, timed out.
+     *
+     * @param QueueJobData $job As returned by claim()
+     * @return bool False, with nothing changed, if this worker no longer holds the job
      */
-    public function complete(string $jobId): void;
+    public function complete(QueueJobData $job): bool;
 
     /**
      * Mark a job as failed.
      *
-     * If the job has not exceeded max attempts, it will be retried.
+     * If the job has not exceeded its max attempts, it will be retried.
      * Otherwise, it will be marked as permanently failed.
      *
-     * @param string $jobId Job identifier
-     * @param string $error Error message
-     * @param int $maxAttempts Maximum retry attempts
-     * @return void
+     * @param QueueJobData $job As returned by claim()
+     * @return bool False, with nothing changed, if this worker no longer holds the job
      */
-    public function fail(string $jobId, string $error, int $maxAttempts = 3): void;
+    public function fail(QueueJobData $job, string $error): bool;
 
     /**
      * Release a job back to the queue for retry.
      *
-     * @param string $jobId Job identifier
+     * @param QueueJobData $job As returned by claim()
      * @param int $delay Delay in seconds before retry
-     * @return void
+     * @return bool False, with nothing changed, if this worker no longer holds the job
      */
-    public function release(string $jobId, int $delay = 0): void;
+    public function release(QueueJobData $job, int $delay = 0): bool;
 
     /**
      * Get statistics for a specific queue.

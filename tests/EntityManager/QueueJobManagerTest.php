@@ -416,17 +416,177 @@ class QueueJobManagerTest extends TestCase
 
     public function testASlowWorkerCompletesAJobAlreadyMarkedFailed(): void
     {
-        $id = $this->pushTimedOutJob(['attempts' => 3]);
-        $this->assertNull($this->manager->claimNextJob('default', 60));
+        $id = $this->pushJob('default', ['attempts' => 2]);
+        $backend = new DatabaseQueueBackend($this->manager, $this->db);
+        $slow = $backend->claim('default');
+        $this->assertNotNull($slow);
+        $this->expireReservation($id);
+        $this->assertNull($backend->claim('default'));
         $this->assertNotNull($this->row($id)['failed_at']);
 
-        (new DatabaseQueueBackend($this->manager, $this->db))->complete((string) $id);
+        $this->assertTrue($backend->complete($slow));
 
         $row = $this->row($id);
         $this->assertSame(QueueJob::STATUS_COMPLETED, $row['status']);
         $this->assertNotNull($row['completed_at']);
         $this->assertNull($row['failed_at']);
         $this->assertNull($row['error']);
+    }
+
+    /**
+     * @param callable(QueueJobManager, QueueJob): bool $finish
+     */
+    #[DataProvider('finishProvider')]
+    public function testAWorkerCannotFinishAJobAnotherHasReclaimed(callable $finish): void
+    {
+        $id = $this->pushJob('default');
+        $late = $this->manager->claimNextJob('default');
+        $this->assertNotNull($late);
+        $this->expireReservation($id);
+        $this->assertNotNull($this->manager->claimNextJob('default'));
+        $reclaimed = $this->row($id);
+
+        $held = $finish($this->manager, $late);
+
+        $this->assertSame($reclaimed, $this->row($id));
+        $this->assertFalse($held);
+        $this->assertSame(QueueJob::STATUS_PROCESSING, $late->status);
+    }
+
+    /**
+     * @param callable(QueueJobManager, QueueJob): bool $finish
+     */
+    #[DataProvider('finishProvider')]
+    public function testAReclaimJustBeforeTheUpdateWins(callable $finish): void
+    {
+        $id = $this->pushJob('default');
+        $late = $this->manager->claimNextJob('default');
+        $this->assertNotNull($late);
+
+        $this->beforeEachUpdate(function () use ($id): void {
+            $this->db->update('queue_jobs', ['attempts' => 2], ['id' => $id]);
+        });
+
+        $held = $finish($this->manager, $late);
+
+        $row = $this->row($id);
+        $this->assertSame(QueueJob::STATUS_PROCESSING, $row['status']);
+        $this->assertSame(2, (int) $row['attempts']);
+        $this->assertFalse($held);
+    }
+
+    /**
+     * @param callable(QueueJobManager, QueueJob): bool $finish
+     */
+    #[DataProvider('finishProvider')]
+    public function testAHeldJobIsFinishedOnce(callable $finish): void
+    {
+        $id = $this->pushJob('default');
+        $job = $this->manager->claimNextJob('default');
+        $this->assertNotNull($job);
+        $again = clone $job;
+
+        $this->assertTrue($finish($this->manager, $job));
+
+        $finished = $this->row($id);
+        $this->assertNotSame(QueueJob::STATUS_PROCESSING, $finished['status']);
+        $this->assertSame($finished['status'], $job->status);
+
+        $this->assertFalse($finish($this->manager, $again));
+        $this->assertSame($finished, $this->row($id));
+    }
+
+    /**
+     * @param callable(QueueJobManager, QueueJob): bool $finish
+     */
+    #[DataProvider('finishProvider')]
+    public function testFinishingAPrunedJobChangesNothing(callable $finish): void
+    {
+        $id = $this->pushJob('default');
+        $job = $this->manager->claimNextJob('default');
+        $this->assertNotNull($job);
+        $this->db->delete('queue_jobs', 'id = %i', $id);
+
+        $this->assertFalse($finish($this->manager, $job));
+        $this->assertSame(0, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM queue_jobs'));
+    }
+
+    /**
+     * @return array<string, array{callable(QueueJobManager, QueueJob): bool}>
+     */
+    public static function finishProvider(): array
+    {
+        return [
+            'complete' => [static fn (QueueJobManager $m, QueueJob $job) => $m->markCompleted($job)],
+            'fail' => [static fn (QueueJobManager $m, QueueJob $job) => $m->markFailed($job, 'broken')],
+            'release' => [static fn (QueueJobManager $m, QueueJob $job) => $m->releaseJob($job)],
+        ];
+    }
+
+    public function testAJobMarkedFailedCannotBeFailedAgainOrReleased(): void
+    {
+        $id = $this->pushJob('default', ['attempts' => 2]);
+        $backend = new DatabaseQueueBackend($this->manager, $this->db);
+        $slow = $backend->claim('default');
+        $this->assertNotNull($slow);
+        $this->expireReservation($id);
+        $this->assertNull($backend->claim('default'));
+        $failed = $this->row($id);
+
+        $this->assertFalse($backend->fail($slow, 'broken'));
+        $this->assertFalse($backend->release($slow));
+        $this->assertSame($failed, $this->row($id));
+    }
+
+    #[DataProvider('attemptLimitProvider')]
+    public function testFailingAJobUsesItsOwnAttemptLimit(int $attempts, int $maxAttempts, string $status): void
+    {
+        $id = $this->pushJob('default', ['attempts' => $attempts - 1, 'max_attempts' => $maxAttempts]);
+        $backend = new DatabaseQueueBackend($this->manager, $this->db);
+        $job = $backend->claim('default');
+        $this->assertNotNull($job);
+
+        $earliest = time() + 2 ** $attempts * 60;
+        $this->assertTrue($backend->fail($job, 'broken'));
+
+        $row = $this->row($id);
+        $this->assertSame($status, $row['status']);
+        $this->assertSame('broken', $row['error']);
+        $this->assertSame($maxAttempts, (int) $row['max_attempts']);
+        if ($status === QueueJob::STATUS_PENDING) {
+            $this->assertNull($row['reserved_at']);
+            $this->assertNull($row['failed_at']);
+            $this->assertEqualsWithDelta($earliest, strtotime($row['available_at']), 2);
+        } else {
+            $this->assertNotNull($row['failed_at']);
+        }
+    }
+
+    /**
+     * @return array<string, array{int, int, string}>
+     */
+    public static function attemptLimitProvider(): array
+    {
+        return [
+            'limit above the default' => [3, 5, QueueJob::STATUS_PENDING],
+            'limit below the default' => [1, 1, QueueJob::STATUS_FAILED],
+        ];
+    }
+
+    public function testAReleasedJobWaitsForItsDelay(): void
+    {
+        $id = $this->pushJob('default', ['error' => 'earlier attempt']);
+        $backend = new DatabaseQueueBackend($this->manager, $this->db);
+        $job = $backend->claim('default');
+        $this->assertNotNull($job);
+
+        $this->assertTrue($backend->release($job, 300));
+
+        $row = $this->row($id);
+        $this->assertSame(QueueJob::STATUS_PENDING, $row['status']);
+        $this->assertNull($row['reserved_at']);
+        $this->assertSame('earlier attempt', $row['error']);
+        $this->assertEqualsWithDelta(time() + 300, strtotime($row['available_at']), 2);
     }
 
     /**
@@ -519,6 +679,11 @@ class QueueJobManagerTest extends TestCase
         ], $overrides));
     }
 
+    private function expireReservation(int $id): void
+    {
+        $this->db->update('queue_jobs', ['reserved_at' => date('Y-m-d H:i:s', time() - 600)], 'id = %i', $id);
+    }
+
     /**
      * More than the lost claim races allowed per call, and ahead of other work.
      */
@@ -548,7 +713,7 @@ class QueueJobManagerTest extends TestCase
     private function beforeEachUpdate(callable $rivalWork): void
     {
         $this->db->addHook('pre_run', function (array $args) use ($rivalWork): void {
-            if ($this->inRival || !str_starts_with(ltrim($args['query']), 'UPDATE queue_jobs')) {
+            if ($this->inRival || preg_match('/^\s*UPDATE `?queue_jobs\b/', $args['query']) !== 1) {
                 return;
             }
 
