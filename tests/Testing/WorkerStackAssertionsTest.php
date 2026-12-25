@@ -90,7 +90,7 @@ class WorkerStackAssertionsTest extends TestCase
         self::assertStringContainsString('answered HTTP 200', $message);
         self::assertStringContainsString('expected a CSRF rejection', $message);
         self::assertStringContainsString('$app->add(RequestResetMiddleware::class) straight after', $message);
-        self::assertStringContainsString('"Running under a long-running worker"', $message);
+        self::assertStringContainsString('docs/workers.md', $message);
     }
 
     public function testLeakedTokenIsReportedWithoutTheResetMiddleware(): void

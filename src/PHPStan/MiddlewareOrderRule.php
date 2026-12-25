@@ -30,7 +30,7 @@ use PHPStan\Rules\RuleErrorBuilder;
  */
 final class MiddlewareOrderRule implements Rule
 {
-    private const string TIP = 'See "Running under a long-running worker" in the crispercode/framework README.';
+    private const string TIP = 'See docs/workers.md in crispercode/framework.';
 
     public function getNodeType(): string
     {

@@ -17,12 +17,11 @@ use Throwable;
  * Checks that an app's real middleware stack keeps CSRF tokens and forms right
  * when one app instance serves many sessions, as under a long-running worker,
  * and that RequestResetMiddleware is where it has to be. Every check throws
- * WorkerStackAssertionFailed when it fails. See "Checking the app's own stack"
- * in the README.
+ * WorkerStackAssertionFailed when it fails. See docs/workers.md.
  */
 final class WorkerStackAssertions
 {
-    private const string SEE = ' See "Running under a long-running worker" in the framework README.';
+    private const string SEE = ' See docs/workers.md in crispercode/framework.';
 
     private const string ADD_RESET = ' CrisperCode\\Middleware\\RequestResetMiddleware is probably not registered,'
         . ' or not in the right place: call $app->add(RequestResetMiddleware::class) straight after'
@@ -417,8 +416,8 @@ final class WorkerStackAssertions
         if ($status >= 500) {
             $cause = $causeOfServerError
                 ?? 'The app failed the request; its log has the exception. If that names a Twig global, a'
-                . ' template was rendered before RequestResetMiddleware first ran: see "Twig globals" in the'
-                . ' framework README.';
+                . ' template was rendered before RequestResetMiddleware first ran: see'
+                . ' "Twig globals" in docs/workers.md in crispercode/framework.';
         }
 
         return new WorkerStackAssertionFailed(sprintf(

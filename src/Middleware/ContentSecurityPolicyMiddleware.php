@@ -20,7 +20,7 @@ use Slim\Views\Twig;
  *
  * Add it after the error middleware, or error pages go out without the header.
  * The app must not call Twig's resetGlobals(), which can bring back the nonce
- * of an earlier request. See "Content Security Policy" in the README.
+ * of an earlier request. See docs/content-security-policy.md.
  */
 class ContentSecurityPolicyMiddleware implements MiddlewareInterface
 {
