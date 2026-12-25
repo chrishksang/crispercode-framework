@@ -49,23 +49,15 @@ class ThrottleEventManagerTest extends TestCase
         $this->loginAttemptManager = new LoginAttemptManager($this->db, $entityFactory);
     }
 
-    public function testRecordEventStoresTheEvent(): void
+    public function testAnAllowedEventIsStored(): void
     {
-        $event = $this->manager->recordEvent(ThrottleEventManager::KIND_REGISTRATION, self::IP_A);
-
-        $this->assertGreaterThan(0, $event->id);
+        $this->assertTrue($this->manager->recordIfAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
 
         $rows = $this->db->query('SELECT * FROM throttle_events');
         $this->assertCount(1, $rows);
         $this->assertSame('registration', $rows[0]['kind']);
         $this->assertSame(self::IP_A, $rows[0]['ip_address']);
         $this->assertEqualsWithDelta(time(), strtotime((string) $rows[0]['occurred_at']), 5);
-    }
-
-    public function testNothingIsThrottledBeforeAnyEvent(): void
-    {
-        $this->assertSame(0, $this->manager->getRecentCount(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
-        $this->assertTrue($this->manager->isAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
     }
 
     public function testRegistrationThrottleIgnoresLoginSuccessesAndFailures(): void
@@ -76,21 +68,8 @@ class ThrottleEventManagerTest extends TestCase
         }
 
         $this->assertSame(0, $this->manager->getRecentCount(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
-        $this->assertTrue($this->manager->isAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
-        $this->assertTrue($this->manager->isAllowed(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A));
-    }
-
-    public function testAnIpIsBlockedOnceItReachesTheDefaultLimit(): void
-    {
-        for ($i = 0; $i < ThrottleEventManager::DEFAULT_MAX_EVENTS - 1; $i++) {
-            $this->manager->recordEvent(ThrottleEventManager::KIND_REGISTRATION, self::IP_A);
-        }
-        $this->assertTrue($this->manager->isAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
-
-        $this->manager->recordEvent(ThrottleEventManager::KIND_REGISTRATION, self::IP_A);
-
-        $this->assertFalse($this->manager->isAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
-        $this->assertTrue($this->manager->isAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_B));
+        $this->assertTrue($this->manager->recordIfAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
+        $this->assertTrue($this->manager->recordIfAllowed(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A));
     }
 
     public function testEachKindIsCountedOnlyAgainstItsOwnLimit(): void
@@ -103,12 +82,12 @@ class ThrottleEventManagerTest extends TestCase
             2,
             $this->manager->getRecentCount(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A)
         );
-        $this->assertFalse($this->manager->isAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
-        $this->assertTrue($this->manager->isAllowed(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A));
+        $this->assertFalse($this->manager->recordIfAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
+        $this->assertTrue($this->manager->recordIfAllowed(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A));
 
-        $this->insertEvents(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A, 3);
+        $this->insertEvents(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A, 2);
 
-        $this->assertFalse($this->manager->isAllowed(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A));
+        $this->assertFalse($this->manager->recordIfAllowed(ThrottleEventManager::KIND_VERIFICATION_RESEND, self::IP_A));
         $this->assertSame(5, $this->manager->getRecentCount(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
     }
 
@@ -118,20 +97,20 @@ class ThrottleEventManagerTest extends TestCase
         $this->insertEvents(ThrottleEventManager::KIND_REGISTRATION, self::IP_A, 2, 59 * 60);
 
         $this->assertSame(2, $this->manager->getRecentCount(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
-        $this->assertTrue($this->manager->isAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
         $this->assertSame(
             7,
             $this->manager->getRecentCount(ThrottleEventManager::KIND_REGISTRATION, self::IP_A, 120)
         );
+        $this->assertTrue($this->manager->recordIfAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
     }
 
     public function testLimitAndWindowCanBeChosenPerCall(): void
     {
         $this->insertEvents('password_reset', self::IP_A, 3, 20 * 60);
 
-        $this->assertTrue($this->manager->isAllowed('password_reset', self::IP_A));
-        $this->assertFalse($this->manager->isAllowed('password_reset', self::IP_A, 3));
-        $this->assertTrue($this->manager->isAllowed('password_reset', self::IP_A, 3, 15));
+        $this->assertFalse($this->manager->recordIfAllowed('password_reset', self::IP_A, null, 3));
+        $this->assertTrue($this->manager->recordIfAllowed('password_reset', self::IP_A, null, 3, 15));
+        $this->assertTrue($this->manager->recordIfAllowed('password_reset', self::IP_A));
     }
 
     public function testThrottleEventsDoNotAffectLoginLockoutOrTheLegacyRegistrationCount(): void
@@ -144,46 +123,11 @@ class ThrottleEventManagerTest extends TestCase
         $this->assertTrue($this->loginAttemptManager->isRegistrationAllowed(self::IP_A));
     }
 
-    public function testASubjectIsBlockedOnceItReachesItsLimitWhateverIpTheEventsCameFrom(): void
-    {
-        for ($i = 0; $i < ThrottleEventManager::DEFAULT_MAX_EVENTS; $i++) {
-            $this->assertTrue($this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A));
-            // A different IP every time: no IP comes near its own limit.
-            $this->manager->recordEvent(self::RESEND, "192.0.2.{$i}", self::SUBJECT_A);
-        }
-
-        $this->assertSame(
-            ThrottleEventManager::DEFAULT_MAX_EVENTS,
-            $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A)
-        );
-        $this->assertFalse($this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A));
-        $this->assertTrue($this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_B));
-        $this->assertTrue($this->manager->isAllowed(self::RESEND, '192.0.2.0'));
-        $this->assertTrue($this->manager->isAllowed(self::RESEND, self::IP_B));
-    }
-
-    public function testAnIpIsBlockedOnceItReachesItsLimitWhateverSubjectsTheEventsWereFor(): void
-    {
-        for ($i = 0; $i < ThrottleEventManager::DEFAULT_MAX_EVENTS; $i++) {
-            $this->assertTrue($this->manager->isAllowed(self::RESEND, self::IP_A));
-            $this->manager->recordEvent(self::RESEND, self::IP_A, "user{$i}@example.com");
-        }
-
-        $this->assertSame(
-            ThrottleEventManager::DEFAULT_MAX_EVENTS,
-            $this->manager->getRecentCount(self::RESEND, self::IP_A)
-        );
-        $this->assertFalse($this->manager->isAllowed(self::RESEND, self::IP_A));
-        $this->assertSame(1, $this->manager->getRecentCountForSubject(self::RESEND, 'user0@example.com'));
-        $this->assertTrue($this->manager->isAllowedForSubject(self::RESEND, 'user0@example.com'));
-    }
-
     public function testEventsWithoutASubjectCountForTheIpAndForNoSubject(): void
     {
-        $event = $this->manager->recordEvent(self::RESEND, self::IP_A);
-        $this->manager->recordEvent(self::RESEND, self::IP_A, null);
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_A);
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, null);
 
-        $this->assertNull($event->subject);
         $this->assertSame(
             [null, null],
             $this->db->queryFirstColumn('SELECT subject FROM throttle_events ORDER BY id')
@@ -194,26 +138,25 @@ class ThrottleEventManagerTest extends TestCase
 
     public function testABlankSubjectIsTreatedAsNoSubject(): void
     {
-        $this->manager->recordEvent(self::RESEND, self::IP_A, '');
-        $this->manager->recordEvent(self::RESEND, self::IP_B, " \t ");
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, '');
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_B, " \t ");
 
         $this->assertSame(
             [null, null],
             $this->db->queryFirstColumn('SELECT subject FROM throttle_events ORDER BY id')
         );
-        // With nothing to count, a blank subject is never what holds a request back.
         $this->assertSame(0, $this->manager->getRecentCountForSubject(self::RESEND, ''));
-        $this->assertTrue($this->manager->isAllowedForSubject(self::RESEND, '  ', 1));
+        $this->assertSame(0, $this->manager->getRecentCountForSubject(self::RESEND, '  '));
     }
 
     public function testSubjectsDifferingOnlyInCaseOrSurroundingWhitespaceAreCountedTogether(): void
     {
-        $this->manager->recordEvent(self::RESEND, self::IP_A, 'First@Example.com');
-        $this->manager->recordEvent(self::RESEND, self::IP_A, "  FIRST@EXAMPLE.COM\n");
-        $this->manager->recordEvent(self::RESEND, self::IP_A, self::SUBJECT_A);
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, 'First@Example.com');
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, "  FIRST@EXAMPLE.COM\n");
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A);
 
         $this->assertSame(3, $this->manager->getRecentCountForSubject(self::RESEND, ' first@EXAMPLE.com '));
-        $this->assertFalse($this->manager->isAllowedForSubject(self::RESEND, 'FIRST@example.COM', 3));
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, self::IP_B, 'FIRST@example.COM', 3));
         $this->assertSame(
             1,
             (int) $this->db->queryFirstField('SELECT COUNT(DISTINCT subject) FROM throttle_events')
@@ -228,12 +171,11 @@ class ThrottleEventManagerTest extends TestCase
     {
         $long = str_repeat('a', 500) . '@example.com';
 
-        $event = $this->manager->recordEvent(self::RESEND, self::IP_A, self::SUBJECT_A);
-        $this->manager->recordEvent(self::RESEND, self::IP_A, $long);
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A);
+        $this->manager->recordIfAllowed(self::RESEND, self::IP_A, $long);
 
         $stored = $this->db->queryFirstColumn('SELECT subject FROM throttle_events ORDER BY id');
         $this->assertSame(hash('sha256', self::SUBJECT_A), $stored[0]);
-        $this->assertSame($stored[0], $event->subject);
         $this->assertSame($stored[0], ThrottleEventManager::hashSubject(self::SUBJECT_A));
         // Any length of subject fits the column, and long ones stay distinct.
         $this->assertSame(ThrottleEvent::SUBJECT_LENGTH, strlen((string) $stored[1]));
@@ -246,9 +188,9 @@ class ThrottleEventManagerTest extends TestCase
         $this->insertEvents(ThrottleEventManager::KIND_REGISTRATION, self::IP_A, 5, 5, self::SUBJECT_A);
 
         $this->assertFalse(
-            $this->manager->isAllowedForSubject(ThrottleEventManager::KIND_REGISTRATION, self::SUBJECT_A)
+            $this->manager->recordIfAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_B, self::SUBJECT_A)
         );
-        $this->assertTrue($this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_B, self::SUBJECT_A));
     }
 
     public function testSubjectEventsOutsideTheWindowAreNotCountedAndTheLimitCanBeChosenPerCall(): void
@@ -258,9 +200,9 @@ class ThrottleEventManagerTest extends TestCase
 
         $this->assertSame(2, $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A));
         $this->assertSame(6, $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A, 120));
-        $this->assertTrue($this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A));
-        $this->assertFalse($this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A, 2));
-        $this->assertTrue($this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A, 2, 15));
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', self::SUBJECT_A, 2));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', self::SUBJECT_A, 2, 15));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', self::SUBJECT_A));
     }
 
     public function testSchemaSyncCreatesTheSubjectColumnAndItsIndex(): void
@@ -291,6 +233,7 @@ class ThrottleEventManagerTest extends TestCase
 
     public function testRecordIfAllowedRecordsTheEventAndReportsThatItWasAllowed(): void
     {
+        $this->assertSame(0, $this->manager->getRecentCount(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
         $this->assertTrue($this->manager->recordIfAllowed(ThrottleEventManager::KIND_REGISTRATION, self::IP_A));
         $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_A, ' First@Example.com '));
 
@@ -299,7 +242,7 @@ class ThrottleEventManagerTest extends TestCase
         $this->assertSame(1, $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A));
     }
 
-    public function testRecordIfAllowedAloneEnforcesTheIpLimit(): void
+    public function testRecordIfAllowedEnforcesTheIpLimitAcrossSubjects(): void
     {
         $results = [];
         for ($i = 0; $i < ThrottleEventManager::DEFAULT_MAX_EVENTS + 3; $i++) {
@@ -307,10 +250,12 @@ class ThrottleEventManagerTest extends TestCase
         }
 
         $this->assertSame([true, true, true, true, true, false, false, false], $results);
+        $this->assertSame(5, $this->manager->getRecentCount(self::RESEND, self::IP_A));
+        $this->assertSame(1, $this->manager->getRecentCountForSubject(self::RESEND, 'user0@example.com'));
         $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, self::IP_B, 'user0@example.com'));
     }
 
-    public function testRecordIfAllowedAloneEnforcesTheSubjectLimitAcrossIps(): void
+    public function testRecordIfAllowedEnforcesTheSubjectLimitAcrossIps(): void
     {
         $results = [];
         for ($i = 0; $i < ThrottleEventManager::DEFAULT_MAX_EVENTS + 3; $i++) {
@@ -318,6 +263,7 @@ class ThrottleEventManagerTest extends TestCase
         }
 
         $this->assertSame([true, true, true, true, true, false, false, false], $results);
+        $this->assertSame(5, $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A));
         // The IP that was just refused for that subject may still act for another.
         $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '192.0.2.7', self::SUBJECT_B));
     }
@@ -394,8 +340,9 @@ class ThrottleEventManagerTest extends TestCase
     {
         $this->assertEachIsRejected([
             fn (): mixed => $this->manager->recordIfAllowed($kind, self::IP_A, self::SUBJECT_A),
-            fn (): mixed => $this->manager->recordEvent($kind, self::IP_A),
-            fn (): mixed => $this->manager->isAllowed($kind, self::IP_A),
+            fn (): mixed => $this->manager->getRecentCount($kind, self::IP_A),
+            fn (): mixed => $this->manager->getRecentCountForSubject($kind, self::SUBJECT_A),
+            fn (): mixed => $this->manager->getRecentCountForKind($kind),
         ]);
 
         $this->assertSame(0, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
@@ -411,9 +358,9 @@ class ThrottleEventManagerTest extends TestCase
         $this->assertSame(5, $this->manager->getRecentCountForKind(self::RESEND));
         $this->assertSame(9, $this->manager->getRecentCountForKind(self::RESEND, 120));
         $this->assertSame(0, $this->manager->getRecentCountForKind('password_reset'));
-        $this->assertTrue($this->manager->isAllowedForKind(self::RESEND, 6));
-        $this->assertFalse($this->manager->isAllowedForKind(self::RESEND, 5));
-        $this->assertFalse($this->manager->isAllowedForKind(self::RESEND, 9, 120));
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', null, 5, 60, null, 5));
+        $this->assertFalse($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', null, 5, 120, null, 9));
+        $this->assertTrue($this->manager->recordIfAllowed(self::RESEND, '192.0.2.1', null, 5, 60, null, 6));
     }
 
     public function testRecordIfAllowedEnforcesTheSiteWideLimitAcrossIpsAndSubjects(): void
@@ -675,9 +622,6 @@ class ThrottleEventManagerTest extends TestCase
             fn (): mixed => $this->manager->getRecentCountForSubject(self::RESEND, self::SUBJECT_A, $minutes),
             fn (): mixed => $this->manager->getRecentCountForSubject(self::RESEND, '', $minutes),
             fn (): mixed => $this->manager->getRecentCountForKind(self::RESEND, $minutes),
-            fn (): mixed => $this->manager->isAllowed(self::RESEND, self::IP_A, 5, $minutes),
-            fn (): mixed => $this->manager->isAllowedForSubject(self::RESEND, self::SUBJECT_A, 5, $minutes),
-            fn (): mixed => $this->manager->isAllowedForKind(self::RESEND, 5, $minutes),
         ]);
 
         $this->assertSame(0, (int) $this->db->queryFirstField('SELECT COUNT(*) FROM throttle_events'));
@@ -712,9 +656,7 @@ class ThrottleEventManagerTest extends TestCase
         $statements = $this->logStatements($this->db);
         $this->assertEachIsRejected([
             fn (): mixed => $this->manager->recordIfAllowed(self::RESEND, $ipKey, self::SUBJECT_A),
-            fn (): mixed => $this->manager->recordEvent(self::RESEND, $ipKey),
             fn (): mixed => $this->manager->getRecentCount(self::RESEND, $ipKey),
-            fn (): mixed => $this->manager->isAllowed(self::RESEND, $ipKey),
         ]);
 
         $this->assertCount(0, $statements);
@@ -808,7 +750,7 @@ class ThrottleEventManagerTest extends TestCase
         date_default_timezone_set('Asia/Tokyo');
 
         try {
-            $this->manager->recordEvent(self::RESEND, self::IP_A, self::SUBJECT_A);
+            $this->manager->recordIfAllowed(self::RESEND, self::IP_A, self::SUBJECT_A);
             $stored = (string) $this->db->queryFirstField('SELECT occurred_at FROM throttle_events');
             $this->insertEvents(self::RESEND, self::IP_A, 1, 59 * 60, self::SUBJECT_A);
             $this->insertEvents(self::RESEND, self::IP_A, 1, 61 * 60, self::SUBJECT_A);

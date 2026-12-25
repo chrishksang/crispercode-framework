@@ -14,8 +14,6 @@ use Psr\Log\LoggerInterface;
  * Rate limits for actions other than logging in. Each kind of action is counted on its own: per IP
  * key, per subject (what the action is aimed at, typically an email address) and in total.
  *
- * Only recordIfAllowed() checks and records atomically.
- *
  * @extends EntityManagerBase<ThrottleEvent>
  */
 #[EntityManagerAttribute(entityClass: ThrottleEvent::class)]
@@ -125,19 +123,6 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
     }
 
     /**
-     * Records an event without checking any limit.
-     *
-     * @throws \InvalidArgumentException If the kind or the IP key is not valid.
-     */
-    public function recordEvent(string $kind, string $ipKey, ?string $subject = null): ThrottleEvent
-    {
-        $this->assertValidKind($kind);
-        $this->assertValidIpKey($ipKey);
-
-        return $this->insertEvent($kind, $ipKey, self::hashSubject($subject));
-    }
-
-    /**
      * @throws \InvalidArgumentException If the kind, the IP key or the window is not valid.
      */
     public function getRecentCount(
@@ -179,41 +164,6 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         $this->assertValidWindow($minutes);
 
         return $this->countForKind($kind, $this->cutoff($minutes * 60));
-    }
-
-    /**
-     * @throws \InvalidArgumentException If the kind, the IP key or the window is not valid.
-     */
-    public function isAllowed(
-        string $kind,
-        string $ipKey,
-        int $maxEvents = self::DEFAULT_MAX_EVENTS,
-        int $minutes = self::DEFAULT_WINDOW_MINUTES
-    ): bool {
-        return $this->getRecentCount($kind, $ipKey, $minutes) < $maxEvents;
-    }
-
-    /**
-     * @throws \InvalidArgumentException If the kind or the window is not valid.
-     */
-    public function isAllowedForSubject(
-        string $kind,
-        string $subject,
-        int $maxEvents = self::DEFAULT_MAX_EVENTS,
-        int $minutes = self::DEFAULT_WINDOW_MINUTES
-    ): bool {
-        return $this->getRecentCountForSubject($kind, $subject, $minutes) < $maxEvents;
-    }
-
-    /**
-     * @throws \InvalidArgumentException If the kind or the window is not valid.
-     */
-    public function isAllowedForKind(
-        string $kind,
-        int $maxEvents,
-        int $minutes = self::DEFAULT_WINDOW_MINUTES
-    ): bool {
-        return $this->getRecentCountForKind($kind, $minutes) < $maxEvents;
     }
 
     /**
@@ -270,7 +220,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         return $deleted;
     }
 
-    private function insertEvent(string $kind, string $ipKey, ?string $subjectHash): ThrottleEvent
+    private function insertEvent(string $kind, string $ipKey, ?string $subjectHash): void
     {
         /** @var ThrottleEvent $event */
         $event = $this->entityFactory->create(ThrottleEvent::class);
@@ -279,8 +229,6 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
         $event->subject = $subjectHash;
         $event->setOccurredAtNow();
         $event->save();
-
-        return $event;
     }
 
     private function countForIpKey(string $kind, string $ipKey, string $cutoff): int

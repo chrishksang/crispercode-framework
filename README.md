@@ -707,7 +707,6 @@ if (!$allowed) {
 - Subjects are stored as an unkeyed SHA-256 digest. Anyone who can read the table can test guessed addresses against it, including ones that never registered, and see the IP key. To prevent that, pass `hash_hmac('sha256', strtolower(trim($email)), $key)` as the subject.
 - On MySQL and MariaDB the check and the insert run under a per-kind named lock (`GET_LOCK`), so simultaneous requests cannot overshoot. A request that cannot get the lock within two seconds is refused; pass a PSR-3 logger as the third constructor argument to get a warning when that happens. SQLite and PostgreSQL take no lock and can overshoot.
 - `recordIfAllowed()` throws a `LogicException` inside a transaction, where the counts would miss other requests' events. Do not use it with autocommit off: an implicitly opened transaction may not be detected.
-- `isAllowed()`, `isAllowedForSubject()`, `isAllowedForKind()` and `recordEvent()` are separate steps, never atomic together.
 - Schedule `ThrottleEventManager::cleanupOldEvents()` and `LoginAttemptManager::cleanupOldAttempts()`, or the tables grow for ever. Use an age at least as long as the longest window the app checks.
 
 ### Upgrading to 0.6.0
