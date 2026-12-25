@@ -23,7 +23,7 @@ class EncryptionService
      * @return array{content: string, iv: string} Encrypted data (with appended tag) and IV.
      * @throws \RuntimeException If encryption fails.
      */
-    public function encrypt(string $data, string $key): array
+    public function encrypt(#[\SensitiveParameter] string $data, #[\SensitiveParameter] string $key): array
     {
         if (strlen($key) !== 32) {
             throw new \InvalidArgumentException('Key must be 32 bytes long.');
@@ -62,7 +62,7 @@ class EncryptionService
      * @return string The decrypted plaintext.
      * @throws \RuntimeException If decryption fails.
      */
-    public function decrypt(string $encryptedData, string $key, string $iv): string
+    public function decrypt(string $encryptedData, #[\SensitiveParameter] string $key, string $iv): string
     {
         if (strlen($key) !== 32) {
             throw new \InvalidArgumentException('Key must be 32 bytes long.');
@@ -108,7 +108,7 @@ class EncryptionService
      * @param string $salt A unique salt (e.g. user ID or email).
      * @return string The derived binary key.
      */
-    public function deriveKey(string $password, string $salt): string
+    public function deriveKey(#[\SensitiveParameter] string $password, string $salt): string
     {
         return hash_pbkdf2('sha256', $password, $salt, 100000, 32, true);
     }

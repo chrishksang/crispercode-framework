@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrisperCode\Twig;
 
 use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
 use Slim\Views\Twig;
 use Twig\Extra\Intl\IntlExtension;
 
@@ -36,6 +37,9 @@ class TwigFactory
             'name' => null,
             'value' => null,
         ]);
+
+        // Registered here for the same reason; ContentSecurityPolicyMiddleware sets it for each request.
+        $twig->getEnvironment()->addGlobal(ContentSecurityPolicyMiddleware::TWIG_GLOBAL, '');
 
         return $twig;
     }

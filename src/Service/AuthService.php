@@ -48,10 +48,27 @@ class AuthService
      */
     private const SESSION_TIMEOUT_SECONDS = 86400;
 
+    /**
+     * The longest an address can be, in characters; the email columns hold 255.
+     */
+    private const EMAIL_MAX_LENGTH = 254;
+
+    /**
+     * Recorded for any client whose address is neither an IP address nor a network key. They all
+     * share one lockout.
+     */
+    public const UNKNOWN_IP_ADDRESS = '0.0.0.0';
+
+    /**
+     * Length of the ip_address columns in LoginAttempt and RememberToken.
+     */
+    private const IP_ADDRESS_MAX_LENGTH = 45;
+
     private EntityFactory $entityFactory;
     private LoginAttemptManager $loginAttemptManager;
     private RememberTokenManager $rememberTokenManager;
     private LoggerInterface $logger;
+    private bool $requireVerifiedEmail = false;
 
     /**
      * Cached user instance for the current request.
@@ -63,16 +80,22 @@ class AuthService
      */
     private bool $userLoaded = false;
 
+    /**
+     * @param bool $requireVerifiedEmail Refuse unverified users at login, at remember-me login and,
+     *   through AuthMiddleware, in existing sessions.
+     */
     public function __construct(
         EntityFactory $entityFactory,
         LoginAttemptManager $loginAttemptManager,
         RememberTokenManager $rememberTokenManager,
-        LoggerInterface $logger
+        LoggerInterface $logger,
+        bool $requireVerifiedEmail = false
     ) {
         $this->entityFactory = $entityFactory;
         $this->loginAttemptManager = $loginAttemptManager;
         $this->rememberTokenManager = $rememberTokenManager;
         $this->logger = $logger;
+        $this->requireVerifiedEmail = $requireVerifiedEmail;
 
         if (session_status() === PHP_SESSION_NONE) {
             session_start();
@@ -89,16 +112,18 @@ class AuthService
      * @param string $ipAddress The client IP address.
      * @param bool $rememberMe Whether to create a remember me token.
      * @param string|null $userAgent The browser user agent.
-     * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int}
+     * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int, emailNotVerified?: true}
+     *   emailNotVerified is set only when the password was right.
      */
     public function attemptLogin(
         string $email,
-        string $password,
+        #[\SensitiveParameter] string $password,
         string $ipAddress,
         bool $rememberMe = false,
         ?string $userAgent = null
     ): array {
-        $email = strtolower(trim($email));
+        $ipAddress = $this->storableIpAddress($ipAddress);
+        [$email, $user] = $this->resolveLoginEmail($email);
 
         // Check rate limiting
         $lockoutSeconds = $this->loginAttemptManager->getLockoutSecondsRemaining($email, $ipAddress);
@@ -115,9 +140,6 @@ class AuthService
                 'lockoutSeconds' => $lockoutSeconds,
             ];
         }
-
-        // Find user
-        $user = $this->findUserByEmail($email);
 
         // Use timing-safe comparison to prevent user enumeration
         // Always verify against a dummy hash even if user not found
@@ -142,6 +164,21 @@ class AuthService
             ];
         }
 
+        // Checked after the password, or the answer would reveal that the account exists.
+        // Not recorded as an attempt: it would count towards the owner's lockout.
+        if ($this->requireVerifiedEmail && !$user->emailVerified) {
+            $this->logger->info('Login refused: email not verified', [
+                'user_id' => $user->id,
+                'ip' => $ipAddress,
+            ]);
+
+            return [
+                'success' => false,
+                'error' => 'Please verify your email address before logging in.',
+                'emailNotVerified' => true,
+            ];
+        }
+
         // Successful login
         $this->loginAttemptManager->recordAttempt($email, $ipAddress, true);
         $this->loginAttemptManager->clearFailedAttempts($email, $ipAddress);
@@ -151,18 +188,31 @@ class AuthService
             $this->upgradePasswordHash($user, $password);
         }
 
-        // Derive and store encryption key from password
         $encryptionKey = $this->deriveEncryptionKey($password, $user->id);
-        $_SESSION[self::SESSION_ENCRYPTION_KEY] = $encryptionKey;
+        $earlierSeries = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
 
-        $this->login($user, $rememberMe, $userAgent, $ipAddress);
+        try {
+            $tokenData = $this->startSession($user, $rememberMe, $userAgent, $ipAddress, $encryptionKey);
 
-        $this->logger->info('Login successful', [
-            'user_id' => $user->id,
-            'email' => $email,
-            'ip' => $ipAddress,
-            'remember_me' => $rememberMe,
-        ]);
+            $this->logger->info('Login successful', [
+                'user_id' => $user->id,
+                'email' => $email,
+                'ip' => $ipAddress,
+                'remember_me' => $rememberMe,
+            ]);
+
+            // Last, so that nothing after it can fail and leave the browser a cookie for an abandoned login.
+            if ($tokenData !== null) {
+                $this->sendRememberCookie(
+                    RememberTokenManager::formatCookieValue($tokenData['series'], $tokenData['token']),
+                    $tokenData['expires']
+                );
+            }
+        } catch (\Throwable $e) {
+            $this->abandonLogin($earlierSeries);
+
+            throw $e;
+        }
 
         return [
             'success' => true,
@@ -172,6 +222,8 @@ class AuthService
 
     /**
      * Logs in a user by storing their ID in the session.
+     *
+     * If this throws, the session is left with no login in it.
      *
      * @param User $user The user to log in.
      * @param bool $rememberMe Whether to create a remember me token.
@@ -184,45 +236,97 @@ class AuthService
         ?string $userAgent = null,
         ?string $ipAddress = null
     ): void {
+        $ipAddress = $ipAddress !== null ? $this->storableIpAddress($ipAddress) : null;
+        $earlierSeries = $_SESSION[self::SESSION_SERIES_KEY] ?? null;
+
+        try {
+            $tokenData = $this->startSession(
+                $user,
+                $rememberMe,
+                $userAgent,
+                $ipAddress,
+                $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null
+            );
+
+            if ($tokenData !== null) {
+                $this->sendRememberCookie(
+                    RememberTokenManager::formatCookieValue($tokenData['series'], $tokenData['token']),
+                    $tokenData['expires']
+                );
+            }
+        } catch (\Throwable $e) {
+            $this->abandonLogin($earlierSeries);
+
+            throw $e;
+        }
+    }
+
+    /**
+     * The token is stored before the session is touched because storing it is the step that can
+     * fail. The caller sends the cookie as its last step, and must call abandonLogin() if this or
+     * anything after it throws.
+     *
+     * @return array{series: string, token: string, expires: int}|null The token to send, if one was created.
+     */
+    private function startSession(
+        User $user,
+        bool $rememberMe,
+        ?string $userAgent,
+        ?string $ipAddress,
+        #[\SensitiveParameter] ?string $encryptionKey
+    ): ?array {
+        $tokenData = null;
+        if ($rememberMe) {
+            $tokenData = $this->rememberTokenManager->createToken($user->id, $userAgent, $ipAddress, $encryptionKey);
+            $_SESSION[self::SESSION_SERIES_KEY] = $tokenData['series'];
+        }
+
         $_SESSION[self::SESSION_USER_ID_KEY] = $user->id;
         $_SESSION[self::SESSION_CREATED_AT_KEY] = time();
+        if ($encryptionKey !== null) {
+            $_SESSION[self::SESSION_ENCRYPTION_KEY] = $encryptionKey;
+        }
         $this->currentUser = $user;
         $this->userLoaded = true;
 
         // Regenerate session ID to prevent session fixation attacks
         session_regenerate_id(true);
 
-        // Create remember me token if requested
-        if ($rememberMe) {
-            $encryptionKey = $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null;
+        return $tokenData;
+    }
 
-            $tokenData = $this->rememberTokenManager->createToken(
-                $user->id,
-                $userAgent,
-                $ipAddress,
-                $encryptionKey
-            );
+    /**
+     * Fails closed: an earlier login in the session goes too. Both tokens are revoked, the new one
+     * because its cookie was never sent, the earlier one because its cookie would log back in.
+     */
+    private function abandonLogin(?string $earlierSeries): void
+    {
+        $seriesToRevoke = array_unique(array_filter(
+            [$earlierSeries, $_SESSION[self::SESSION_SERIES_KEY] ?? null],
+            is_string(...)
+        ));
 
-            $_SESSION[self::SESSION_SERIES_KEY] = $tokenData['series'];
+        $this->clearLogin();
 
-            // Set the cookie
-            $cookieValue = RememberTokenManager::formatCookieValue(
-                $tokenData['series'],
-                $tokenData['token']
-            );
-
-            setcookie(
-                RememberTokenManager::COOKIE_NAME,
-                $cookieValue,
-                [
-                    'expires' => $tokenData['expires'],
-                    'path' => '/',
-                    'secure' => true,
-                    'httponly' => true,
-                    'samesite' => 'Lax',
-                ]
-            );
+        foreach ($seriesToRevoke as $series) {
+            try {
+                $this->rememberTokenManager->revokeToken($series);
+            } catch (\Throwable) {
+                // The login's own exception is the one to report.
+            }
         }
+    }
+
+    private function clearLogin(): void
+    {
+        unset(
+            $_SESSION[self::SESSION_USER_ID_KEY],
+            $_SESSION[self::SESSION_CREATED_AT_KEY],
+            $_SESSION[self::SESSION_SERIES_KEY],
+            $_SESSION[self::SESSION_ENCRYPTION_KEY]
+        );
+        $this->currentUser = null;
+        $this->userLoaded = true;
     }
 
     /**
@@ -255,20 +359,36 @@ class AuthService
         $this->userLoaded = true;
 
         // Clear remember me cookie
-        setcookie(
-            RememberTokenManager::COOKIE_NAME,
-            '',
-            [
-                'expires' => time() - 3600,
-                'path' => '/',
-                'secure' => true,
-                'httponly' => true,
-                'samesite' => 'Lax',
-            ]
-        );
+        $this->sendRememberCookie('', time() - 3600);
 
         // Regenerate session ID
         session_regenerate_id(true);
+    }
+
+    /**
+     * Logs the current user out if a verified email is required and theirs is not verified.
+     *
+     * Call it before any output: it sends a cookie and a new session ID.
+     *
+     * @return bool True if the user was logged out.
+     */
+    public function logoutIfEmailUnverified(): bool
+    {
+        if (!$this->requireVerifiedEmail) {
+            return false;
+        }
+
+        $user = $this->getUser();
+        if (!$user instanceof User || $user->emailVerified) {
+            return false;
+        }
+
+        $this->logger->info('Session ended: email not verified', [
+            'user_id' => $user->id,
+        ]);
+        $this->logout();
+
+        return true;
     }
 
     /**
@@ -290,6 +410,8 @@ class AuthService
             return false;
         }
 
+        $ipAddress = $ipAddress !== null ? $this->storableIpAddress($ipAddress) : null;
+
         $result = $this->rememberTokenManager->validateAndRotateToken(
             $parsed['series'],
             $parsed['token'],
@@ -299,65 +421,66 @@ class AuthService
 
         if ($result === null) {
             // Invalid token - clear the cookie
-            setcookie(
-                RememberTokenManager::COOKIE_NAME,
-                '',
-                [
-                    'expires' => time() - 3600,
-                    'path' => '/',
-                    'secure' => true,
-                    'httponly' => true,
-                    'samesite' => 'Lax',
-                ]
-            );
+            $this->sendRememberCookie('', time() - 3600);
             return false;
         }
+
+        // Sent before anything else can throw: the stored token has already changed, and a browser
+        // left holding the old one would look like a thief on its next visit.
+        $this->sendRememberCookie(
+            RememberTokenManager::formatCookieValue($parsed['series'], $result['newToken']),
+            time() + (30 * 86400)
+        );
 
         // Load the user
         $user = $this->entityFactory->findById(User::class, $result['userId']);
         if (!$user instanceof \CrisperCode\Entity\EntityInterface) {
+            // Nobody to log in: without this the token would be rotated again on every request.
+            $this->rememberTokenManager->revokeToken($parsed['series']);
+            $this->sendRememberCookie('', time() - 3600);
+
             return false;
         }
 
-        // Set up session
-        $_SESSION[self::SESSION_USER_ID_KEY] = $user->id;
-        $_SESSION[self::SESSION_CREATED_AT_KEY] = time();
-        $_SESSION[self::SESSION_SERIES_KEY] = $parsed['series'];
+        if ($this->requireVerifiedEmail && !$user->emailVerified) {
+            $this->rememberTokenManager->revokeToken($parsed['series']);
+            $this->sendRememberCookie('', time() - 3600);
+            $this->logger->info('Remember me login refused: email not verified', [
+                'user_id' => $user->id,
+                'ip' => $ipAddress,
+            ]);
 
-        // Restore encryption key if available; never keep a key left behind by an earlier login
-        if ($result['encryptionKey'] !== null) {
-            $_SESSION[self::SESSION_ENCRYPTION_KEY] = $result['encryptionKey'];
-        } else {
-            unset($_SESSION[self::SESSION_ENCRYPTION_KEY]);
+            return false;
         }
 
-        $this->currentUser = $user;
-        $this->userLoaded = true;
+        try {
+            // Set up session
+            $_SESSION[self::SESSION_USER_ID_KEY] = $user->id;
+            $_SESSION[self::SESSION_CREATED_AT_KEY] = time();
+            $_SESSION[self::SESSION_SERIES_KEY] = $parsed['series'];
 
-        // Update cookie with rotated token
-        $cookieValue = RememberTokenManager::formatCookieValue(
-            $parsed['series'],
-            $result['newToken']
-        );
+            // Restore encryption key if available; never keep a key left behind by an earlier login
+            if ($result['encryptionKey'] !== null) {
+                $_SESSION[self::SESSION_ENCRYPTION_KEY] = $result['encryptionKey'];
+            } else {
+                unset($_SESSION[self::SESSION_ENCRYPTION_KEY]);
+            }
 
-        setcookie(
-            RememberTokenManager::COOKIE_NAME,
-            $cookieValue,
-            [
-                'expires' => time() + (30 * 86400),
-                'path' => '/',
-                'secure' => true,
-                'httponly' => true,
-                'samesite' => 'Lax',
-            ]
-        );
+            $this->currentUser = $user;
+            $this->userLoaded = true;
 
-        session_regenerate_id(true);
+            session_regenerate_id(true);
 
-        $this->logger->info('Remember me login successful', [
-            'user_id' => $user->id,
-            'ip' => $ipAddress,
-        ]);
+            $this->logger->info('Remember me login successful', [
+                'user_id' => $user->id,
+                'ip' => $ipAddress,
+            ]);
+        } catch (\Throwable $e) {
+            // The token stays: it was valid and its rotated cookie has already been sent.
+            $this->clearLogin();
+
+            throw $e;
+        }
 
         return true;
     }
@@ -485,7 +608,7 @@ class AuthService
      * @param string $password The plain text password.
      * @return string The hashed password.
      */
-    public function hashPassword(string $password): string
+    public function hashPassword(#[\SensitiveParameter] string $password): string
     {
         return password_hash($password, PASSWORD_DEFAULT);
     }
@@ -497,7 +620,7 @@ class AuthService
      * @param string $hash The stored hash.
      * @return bool True if password matches.
      */
-    public function verifyPassword(string $password, string $hash): bool
+    public function verifyPassword(#[\SensitiveParameter] string $password, #[\SensitiveParameter] string $hash): bool
     {
         return password_verify($password, $hash);
     }
@@ -505,12 +628,20 @@ class AuthService
     /**
      * Finds a user by email address.
      *
+     * Null does not mean the address is free unless its format was checked first: a malformed one is
+     * not looked up, though the database might match it to an account.
+     *
      * @param string $email The email to search for.
      * @return User|null The user if found.
      */
     public function findUserByEmail(string $email): ?User
     {
-        return $this->entityFactory->findOneBy(User::class, ['email' => strtolower(trim($email))]);
+        $email = strtolower(trim($email));
+        if (!self::isStorableEmail($email)) {
+            return null;
+        }
+
+        return $this->entityFactory->findOneBy(User::class, ['email' => $email]);
     }
 
     /**
@@ -522,7 +653,92 @@ class AuthService
      */
     public function getLockoutSeconds(string $email, string $ipAddress): int
     {
-        return $this->loginAttemptManager->getLockoutSecondsRemaining($email, $ipAddress);
+        [$email] = $this->resolveLoginEmail($email);
+
+        return $this->loginAttemptManager->getLockoutSecondsRemaining(
+            $email,
+            $this->storableIpAddress($ipAddress)
+        );
+    }
+
+    /**
+     * The email a login's attempts are counted under, and the account if there is one.
+     *
+     * The database may match several spellings to one account. Counting under the stored one keeps
+     * guesses from being spread across them.
+     *
+     * @return array{string, User|null}
+     */
+    private function resolveLoginEmail(string $email): array
+    {
+        $email = strtolower(trim($email));
+        if (!self::isStorableEmail($email)) {
+            return [self::unstorableEmailStandIn($email), null];
+        }
+
+        $user = $this->findUserByEmail($email);
+
+        return [$user instanceof User ? strtolower(trim($user->email)) : $email, $user];
+    }
+
+    /**
+     * A utf8mb4 VARCHAR refuses invalid UTF-8 and over-long values. Control characters would fit, but
+     * no address has them.
+     */
+    private static function isStorableEmail(string $email): bool
+    {
+        return mb_check_encoding($email, 'UTF-8')
+            && mb_strlen($email, 'UTF-8') <= self::EMAIL_MAX_LENGTH
+            && preg_match('/\p{Cc}/u', $email) !== 1;
+    }
+
+    /**
+     * Derived from the email so that repeats of one value lock out, while different values stay apart.
+     */
+    private static function unstorableEmailStandIn(string $email): string
+    {
+        return 'unstorable:' . substr(hash('sha256', $email), 0, 32);
+    }
+
+    /**
+     * The warning is there to explain a lockout shared by unrelated clients.
+     */
+    private function storableIpAddress(string $ipAddress): string
+    {
+        if (self::isIpAddressOrNetworkKey($ipAddress)) {
+            return $ipAddress;
+        }
+
+        $this->logger->warning('Client address is not an IP address or network key; placeholder recorded', [
+            'length' => strlen($ipAddress),
+            'recorded_as' => self::UNKNOWN_IP_ADDRESS,
+        ]);
+
+        return self::UNKNOWN_IP_ADDRESS;
+    }
+
+    /**
+     * A network key is address/prefix length, for an app that counts a whole network, such as an
+     * IPv6 /64, as one client.
+     */
+    private static function isIpAddressOrNetworkKey(string $value): bool
+    {
+        if (strlen($value) > self::IP_ADDRESS_MAX_LENGTH) {
+            return false;
+        }
+
+        if (filter_var($value, FILTER_VALIDATE_IP) !== false) {
+            return true;
+        }
+
+        if (preg_match('/\A(.+)\/(0|[1-9][0-9]{0,2})\z/', $value, $matches) !== 1) {
+            return false;
+        }
+
+        [, $address, $prefixLength] = $matches;
+
+        return filter_var($address, FILTER_VALIDATE_IP) !== false
+            && (int) $prefixLength <= (str_contains($address, ':') ? 128 : 32);
     }
 
     /**
@@ -538,7 +754,7 @@ class AuthService
      * @param int $userId The user's ID.
      * @return string The derived binary key.
      */
-    private function deriveEncryptionKey(string $password, int $userId): string
+    private function deriveEncryptionKey(#[\SensitiveParameter] string $password, int $userId): string
     {
         return hash_pbkdf2('sha256', $password, (string) $userId, 100000, 32, true);
     }
@@ -548,7 +764,7 @@ class AuthService
      *
      * Best effort: the credentials were valid, so a failed save must not fail the login.
      */
-    private function upgradePasswordHash(User $user, string $password): void
+    private function upgradePasswordHash(User $user, #[\SensitiveParameter] string $password): void
     {
         $previousHash = $user->passwordHash;
 
@@ -562,6 +778,24 @@ class AuthService
                 'error' => $e->getMessage(),
             ]);
         }
+    }
+
+    /**
+     * An empty value with a past expiry removes the cookie.
+     */
+    protected function sendRememberCookie(#[\SensitiveParameter] string $value, int $expires): void
+    {
+        setcookie(
+            RememberTokenManager::COOKIE_NAME,
+            $value,
+            [
+                'expires' => $expires,
+                'path' => '/',
+                'secure' => true,
+                'httponly' => true,
+                'samesite' => 'Lax',
+            ]
+        );
     }
 
     /**

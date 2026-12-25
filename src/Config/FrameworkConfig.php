@@ -106,11 +106,11 @@ class FrameworkConfig
         ?string $dbHost = null,
         ?string $dbName = null,
         ?string $dbUser = null,
-        ?string $dbPassword = null,
+        #[\SensitiveParameter] ?string $dbPassword = null,
         ?int $dbPort = null,
-        ?string $dbDsn = null,
-        ?string $systemMasterKey = null,
-        ?string $baseUrl = null,
+        #[\SensitiveParameter] ?string $dbDsn = null,
+        #[\SensitiveParameter] ?string $systemMasterKey = null,
+        #[\SensitiveParameter] ?string $baseUrl = null,
     ) {
         $this->rootPath = rtrim($rootPath, '/');
 
@@ -346,7 +346,7 @@ class FrameworkConfig
      * @throws \InvalidArgumentException If the value is not an absolute http(s) URL made of scheme,
      *                                   host, optional port and optional path.
      */
-    private static function normaliseBaseUrl(string $baseUrl): string
+    private static function normaliseBaseUrl(#[\SensitiveParameter] string $baseUrl): string
     {
         $invalid = static fn (string $reason): \InvalidArgumentException => new \InvalidArgumentException(
             'Base URL ' . $reason . '. Expected an absolute http:// or https:// URL such as ' .
