@@ -65,15 +65,7 @@ class ErrorMiddleware implements MiddlewareInterface
      */
     private function handleException(ServerRequestInterface $request, \Throwable $exception): ResponseInterface
     {
-        // Always log the error
-        $this->logger->error('Unhandled exception', [
-            'message' => $exception->getMessage(),
-            'file' => $exception->getFile(),
-            'line' => $exception->getLine(),
-            'trace' => $exception->getTraceAsString(),
-            'uri' => (string) $request->getUri(),
-            'method' => $request->getMethod(),
-        ]);
+        $this->log($request, $exception);
 
         $wantsJson = $this->wantsJson($request);
 
@@ -112,6 +104,36 @@ class ErrorMiddleware implements MiddlewareInterface
 
         // In production, show themed error page
         return $this->renderErrorPage($request, $response, 'Oops! Something went wrong', 500);
+    }
+
+    /**
+     * Only the path of the URL is logged: a query string carries tokens and search terms.
+     */
+    private function log(ServerRequestInterface $request, \Throwable $exception): void
+    {
+        $thrownAt = [
+            'file' => $exception->getFile(),
+            'line' => $exception->getLine(),
+        ];
+        $where = [
+            'path' => $request->getUri()->getPath(),
+            'method' => $request->getMethod(),
+        ];
+
+        // A 404 or 405 is routine. Its message and trace are left out because they may quote the
+        // request; file and line are enough to find a controller that threw it.
+        match (true) {
+            $exception instanceof HttpNotFoundException
+                => $this->logger->notice('Not found', ['status' => 404, ...$thrownAt, ...$where]),
+            $exception instanceof HttpMethodNotAllowedException
+                => $this->logger->notice('Method not allowed', ['status' => 405, ...$thrownAt, ...$where]),
+            default => $this->logger->error('Unhandled exception', [
+                'message' => $exception->getMessage(),
+                ...$thrownAt,
+                'trace' => $exception->getTraceAsString(),
+                ...$where,
+            ]),
+        };
     }
 
     /**

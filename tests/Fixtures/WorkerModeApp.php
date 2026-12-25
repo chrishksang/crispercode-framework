@@ -15,12 +15,14 @@ use CrisperCode\Twig\TwigFactory;
 use DI\Bridge\Slim\Bridge;
 use DI\Container;
 use MeekroDB;
+use Psr\Container\ContainerInterface;
 use Psr\Http\Message\ResponseFactoryInterface;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use ReflectionProperty;
 use RuntimeException;
 use Slim\App;
 use Slim\Csrf\Guard;
@@ -29,6 +31,7 @@ use Slim\Views\Twig;
 use Slim\Views\TwigMiddleware;
 use TestDataFactory;
 use Throwable;
+use Twig\Environment;
 
 /**
  * A minimal app wired the way the apps on this framework are: one container
@@ -48,18 +51,23 @@ final class WorkerModeApp
 
     /**
      * @param bool $requestReset False leaves RequestResetMiddleware out, as in an app that has not adopted it.
+     * @param string $environment "development" makes ErrorMiddleware rethrow what it catches.
      * @param bool $csp Adds ContentSecurityPolicyMiddleware outside the error middleware.
      *
      * @return App<Container>
      */
-    public static function create(bool $requestReset = true, ?LoggerInterface $logger = null, bool $csp = false): App
-    {
+    public static function create(
+        bool $requestReset = true,
+        ?LoggerInterface $logger = null,
+        string $environment = 'production',
+        bool $csp = false,
+    ): App {
         $logger ??= new NullLogger();
 
         $container = new Container([
             FrameworkConfig::class => \DI\factory(fn (): FrameworkConfig => new FrameworkConfig(
                 rootPath: __DIR__,
-                environment: 'production',
+                environment: $environment,
                 appName: 'WorkerModeApp',
                 templatesPath: __DIR__ . '/templates/worker-mode',
             )),
@@ -168,6 +176,17 @@ final class WorkerModeApp
         });
 
         return $app;
+    }
+
+    /**
+     * What a worker loop does to keep one request's globals from the next when RequestResetMiddleware does not.
+     *
+     * @param App<covariant ContainerInterface|null> $app
+     */
+    public static function emptyTwigGlobals(App $app): void
+    {
+        $globals = new ReflectionProperty(Environment::class, 'globals');
+        $globals->setValue($app->getContainer()?->get(Twig::class)->getEnvironment(), []);
     }
 
     /**
