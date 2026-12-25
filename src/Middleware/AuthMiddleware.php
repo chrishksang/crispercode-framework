@@ -26,7 +26,8 @@ class AuthMiddleware
 
     public function __construct(
         private AuthService $authService,
-        private ResponseFactoryInterface $responseFactory
+        private ResponseFactoryInterface $responseFactory,
+        private IpAddressHelper $ipAddressHelper
     ) {
     }
 
@@ -50,7 +51,7 @@ class AuthMiddleware
             $user = null;
         } elseif (!$user instanceof \CrisperCode\Entity\User) {
             $userAgent = $request->getHeaderLine('User-Agent');
-            $ipAddress = IpAddressHelper::getClientIp($request);
+            $ipAddress = $this->ipAddressHelper->getClientIp($request);
 
             if ($this->authService->attemptRememberMeLogin($userAgent, $ipAddress)) {
                 $user = $this->authService->getUser();

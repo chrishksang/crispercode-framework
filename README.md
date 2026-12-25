@@ -83,10 +83,11 @@ A full run also creates the table that `DatabaseCacheBackend` stores its entries
 
 ### Environment variables (optional)
 
-If you prefer, you can configure database settings via environment variables:
+If you prefer, you can configure these settings via environment variables:
 
 - `DB_DRIVER`, `DB_HOST`, `DB_NAME`, `DB_USER`, `DB_PASSWORD`, `DB_PORT`
 - `DB_DSN` (overrides the above)
+- `TRUSTED_PROXIES`, `CLIENT_IP_HEADER` (see [Client IP address and trusted proxies](#client-ip-address-and-trusted-proxies))
 
 Legacy `MYSQL_*` variables are also supported.
 
@@ -144,6 +145,51 @@ A config can be built without a base URL, so an app that sends no links needs no
 - `EmailVerificationService::sendVerificationEmail(User $user)` and `resendVerificationEmail(string $email)` no longer take a base URL. Remove the argument, and delete any code that worked the URL out from the request.
 - The `EmailVerificationService` constructor takes `FrameworkConfig` as a new last argument. A container definition that builds the service by hand has to pass it; an app that lets the container autowire the service, with `FrameworkConfig` as a container entry, needs no change.
 - `EmailVerificationTokenManager::formatVerificationUrl()` still takes a base URL as an argument. An app that calls it directly should pass `$config->getBaseUrl()`.
+
+## Client IP address and trusted proxies
+
+`CrisperCode\Utils\IpAddressHelper` gives the client IP address of a request. PHP-DI can autowire it from `FrameworkConfig`. `AuthMiddleware` uses it for the address on remember-me tokens; for login rate limiting the app passes the address to `AuthService` itself:
+
+```php
+$key = IpAddressHelper::rateLimitKey($ipAddressHelper->getClientIp($request));
+$result = $authService->attemptLogin($email, $password, $key, $rememberMe, $userAgent);
+```
+
+`rateLimitKey()` gives an IPv4 address as it is and an IPv6 address as its /64 network (`2001:db8:1:2::/64`). One IPv6 subscriber can use any address in a /64, so counting full addresses would let them avoid the lockout. Give the same key to `getLockoutSeconds()`. Anything that is not an IP address gives `UNKNOWN_IP`.
+
+**By default no proxy is trusted.** The client IP is the address of whatever connected to PHP (`REMOTE_ADDR`), and `X-Forwarded-For` and every other forwarded header are ignored, since anyone can send them. An app behind a reverse proxy, a load balancer, a CDN or a tunnel has to say which peers are its proxies:
+
+```php
+new FrameworkConfig(
+    rootPath: ROOT_PATH,
+    trustedProxies: ['172.16.0.0/12', 'fd00::/8'],
+    clientIpHeader: 'Cf-Connecting-Ip',   // optional
+);
+```
+
+`FrameworkConfig::fromEnvironment()` reads the same two settings from `TRUSTED_PROXIES` (comma-separated) and `CLIENT_IP_HEADER`.
+
+- `trustedProxies` lists the addresses or CIDR ranges, IPv4 or IPv6, that PHP sees the proxies connect from. Behind Docker that is the bridge network, not the CDN's published ranges. A malformed entry throws `InvalidArgumentException` when the config is built. An IPv4-mapped IPv6 peer (`::ffff:172.18.0.5`) matches as IPv4; otherwise IPv4 ranges never match IPv6 peers, nor the reverse.
+- `clientIpHeader` names one header in which the proxy sends the client address as a single value, such as `Cf-Connecting-Ip` or `X-Real-IP`. Set it only if the proxy overwrites that header on every request, and leave it unset to use `X-Forwarded-For`. `X-Forwarded-For` itself, a server variable name (`HTTP_CF_CONNECTING_IP`), or a header without `trustedProxies` throws `InvalidArgumentException`. If the header is missing, repeated or not exactly one IP address, the peer address is used; `X-Forwarded-For` is not read.
+- Without `clientIpHeader`, `X-Forwarded-For` is read from the right and the first entry that is not a trusted proxy is the client. Entries further left were supplied by the client and are never read. An entry that is not a plain IP address (a port, a hostname, an empty item) gives the peer address. If every entry is trusted, the leftmost is returned.
+
+**Anything that connects from a trusted range can claim any address.** Keep `trustedProxies` as narrow as the proxies themselves, and make the app reachable only through them: a container port published on the host can let outside connections arrive from the trusted bridge network. Private addresses are not special: a LAN client is reported as itself, but with `10.0.0.0/8` trusted, `10.0.0.5` sending `X-Forwarded-For: 6.6.6.6` through the proxy is reported as `6.6.6.6`.
+
+Without a valid peer address the result is `IpAddressHelper::UNKNOWN_IP` (`0.0.0.0`) and forwarded headers are not read. That happens under the CLI, and when the web server reaches PHP over a unix socket: every client then shares one key, so rate limiting is not supported there. Addresses are returned in canonical form, IPv4-mapped IPv6 as IPv4.
+
+### Upgrading to 0.6.0
+
+Earlier versions trusted the private IPv4 ranges and Cloudflare's IPv4 ranges without being asked, and took the leftmost `X-Forwarded-For` entry. From 0.6.0 nothing is trusted until it is configured.
+
+**An app behind a proxy that upgrades without setting `trustedProxies` sees every client as the proxy's address.** Nothing fails, but all users share one login rate limit, so anyone's failed logins can lock everyone out, and remember-me tokens record the proxy's address. Set `trustedProxies` (and `clientIpHeader` if the proxy sends one) in the same deploy as the upgrade.
+
+The other breaking changes:
+
+- `IpAddressHelper::getClientIp()` is an instance method; the helper takes `FrameworkConfig` in its constructor. Replace static calls with an injected `IpAddressHelper`.
+- `AuthMiddleware` takes `IpAddressHelper` as a third constructor argument. Nothing changes for an app that lets the container autowire it.
+- `X-Real-IP` is read only if it is the configured `clientIpHeader`.
+- Forwarded values are read from the PSR-7 headers, not the `HTTP_*` server params; tests must set them with `withHeader()`.
+- A private or reserved address in `X-Forwarded-For` is no longer skipped.
 
 ## Diagnostics
 

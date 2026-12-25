@@ -4,120 +4,285 @@ declare(strict_types=1);
 
 namespace Tests\CrisperCode\Utils;
 
+use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Utils\IpAddressHelper;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ServerRequestInterface;
+use Slim\Psr7\Factory\ServerRequestFactory;
 
-/**
- * Tests for IpAddressHelper.
- */
 class IpAddressHelperTest extends TestCase
 {
-    public function testGetClientIpReturnsXForwardedForFromTrustedProxy(): void
-    {
-        $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getServerParams')->willReturn([
-            'REMOTE_ADDR' => '172.18.0.1', // Docker internal IP (in trusted range)
-            'HTTP_X_FORWARDED_FOR' => '203.0.113.42', // Real client IP
-        ]);
+    private const DOCKER = ['172.16.0.0/12'];
+    private const PRIVATE_RANGES = ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16'];
 
-        $ip = IpAddressHelper::getClientIp($request);
+    /**
+     * @param list<string> $trustedProxies
+     * @param array<string, string|list<string>> $headers
+     */
+    #[DataProvider('clientIpCases')]
+    public function testGetClientIp(
+        array $trustedProxies,
+        ?string $clientIpHeader,
+        ?string $peer,
+        array $headers,
+        string $expected
+    ): void {
+        $helper = new IpAddressHelper(new FrameworkConfig(
+            rootPath: '/tmp',
+            trustedProxies: $trustedProxies,
+            clientIpHeader: $clientIpHeader,
+        ));
 
-        // Should return X-Forwarded-For since request is from trusted proxy
-        $this->assertSame('203.0.113.42', $ip);
+        $this->assertSame($expected, $helper->getClientIp(self::request($peer, $headers)));
     }
 
-    public function testGetClientIpReturnsRemoteAddrWhenMissing(): void
+    /**
+     * Each case: trusted proxies, client-IP header, peer address, request headers, expected client IP.
+     *
+     * @return array<string, array{list<string>, ?string, ?string, array<string, string|list<string>>, string}>
+     */
+    public static function clientIpCases(): array
     {
-        $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getServerParams')->willReturn([]);
-
-        $ip = IpAddressHelper::getClientIp($request);
-
-        $this->assertSame('0.0.0.0', $ip);
+        return [
+            'default trusts nothing: X-Forwarded-For ignored' => [
+                [], null, '172.18.0.1', ['X-Forwarded-For' => '203.0.113.9'], '172.18.0.1',
+            ],
+            'default trusts nothing: X-Real-IP ignored' => [
+                [], null, '172.18.0.1', ['X-Real-IP' => '203.0.113.9'], '172.18.0.1',
+            ],
+            'default trusts nothing: Cloudflare peer is not special' => [
+                [], null, '173.245.48.5', ['X-Forwarded-For' => '203.0.113.9'], '173.245.48.5',
+            ],
+            'untrusted peer: X-Forwarded-For ignored' => [
+                ['10.0.0.0/8'], null, '198.51.100.7', ['X-Forwarded-For' => '6.6.6.6'], '198.51.100.7',
+            ],
+            'trusted peer: single entry' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '203.0.113.9'], '203.0.113.9',
+            ],
+            'trusted peer given as a bare address' => [
+                ['172.18.0.1'], null, '172.18.0.1', ['X-Forwarded-For' => '203.0.113.9'], '203.0.113.9',
+            ],
+            'bare address does not trust its neighbours' => [
+                ['172.18.0.1'], null, '172.18.0.2', ['X-Forwarded-For' => '203.0.113.9'], '172.18.0.2',
+            ],
+            'trusted peer: client-supplied leftmost entry is not returned' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '6.6.6.6, 203.0.113.9'], '203.0.113.9',
+            ],
+            'multi-hop: trusted hops on the right are skipped' => [
+                ['172.16.0.0/12', '198.51.100.0/24'],
+                null,
+                '172.18.0.1',
+                ['X-Forwarded-For' => '6.6.6.6, 203.0.113.9, 198.51.100.4'],
+                '203.0.113.9',
+            ],
+            'X-Forwarded-For sent as several header lines' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => ['6.6.6.6', '203.0.113.9']], '203.0.113.9',
+            ],
+            'entries without a space after the comma' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '6.6.6.6,203.0.113.9'], '203.0.113.9',
+            ],
+            'invalid rightmost entry: peer' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '203.0.113.9, garbage'], '172.18.0.1',
+            ],
+            'invalid entry behind a trusted hop: peer' => [
+                ['172.16.0.0/12', '198.51.100.0/24'],
+                null,
+                '172.18.0.1',
+                ['X-Forwarded-For' => '203.0.113.9, garbage, 198.51.100.4'],
+                '172.18.0.1',
+            ],
+            'empty entry: peer' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '203.0.113.9,'], '172.18.0.1',
+            ],
+            'entry with a port: peer' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '203.0.113.9:4711'], '172.18.0.1',
+            ],
+            'invalid entry left of the client is never read' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => 'garbage, 203.0.113.9'], '203.0.113.9',
+            ],
+            'trusted peer without X-Forwarded-For: peer' => [
+                self::DOCKER, null, '172.18.0.1', [], '172.18.0.1',
+            ],
+            'trusted peer: X-Real-IP is not a fallback' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Real-IP' => '203.0.113.9'], '172.18.0.1',
+            ],
+            'private client outside the trusted ranges is kept' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '192.168.1.50'], '192.168.1.50',
+            ],
+            'every entry trusted: leftmost entry, not the peer' => [
+                self::PRIVATE_RANGES,
+                null,
+                '172.18.0.1',
+                ['X-Forwarded-For' => '192.168.1.50, 10.0.0.2'],
+                '192.168.1.50',
+            ],
+            'IPv6 peer inside a trusted IPv6 range' => [
+                ['2400:cb00::/32'], null, '2400:cb00::1', ['X-Forwarded-For' => '203.0.113.9'], '203.0.113.9',
+            ],
+            'IPv6 peer outside the trusted IPv6 range' => [
+                ['2400:cb00::/32'], null, '2400:cb01::1', ['X-Forwarded-For' => '203.0.113.9'], '2400:cb01::1',
+            ],
+            'IPv6 range with a prefix that is not a whole byte: inside' => [
+                ['2001:db8:0:8000::/49'],
+                null,
+                '2001:db8:0:8000::1',
+                ['X-Forwarded-For' => '203.0.113.9'],
+                '203.0.113.9',
+            ],
+            'IPv6 range with a prefix that is not a whole byte: outside' => [
+                ['2001:db8:0:8000::/49'],
+                null,
+                '2001:db8:0:7fff::1',
+                ['X-Forwarded-For' => '203.0.113.9'],
+                '2001:db8:0:7fff::1',
+            ],
+            'IPv6 peer is not matched by an IPv4 range' => [
+                ['0.0.0.0/0'], null, '2001:db8::1', ['X-Forwarded-For' => '203.0.113.9'], '2001:db8::1',
+            ],
+            'IPv6 client entry is returned in canonical form' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '2001:0DB8:0:0:0:0:0:1'], '2001:db8::1',
+            ],
+            'IPv6 trusted hop in X-Forwarded-For is skipped' => [
+                ['172.16.0.0/12', '2400:cb00::/32'],
+                null,
+                '172.18.0.1',
+                ['X-Forwarded-For' => '203.0.113.9, 2400:cb00::5'],
+                '203.0.113.9',
+            ],
+            'IPv4-mapped peer is matched as IPv4' => [
+                self::DOCKER, null, '::ffff:172.18.0.5', ['X-Forwarded-For' => '203.0.113.9'], '203.0.113.9',
+            ],
+            'IPv4-mapped peer is returned as IPv4' => [
+                [], null, '::ffff:198.51.100.7', [], '198.51.100.7',
+            ],
+            'IPv4-mapped trusted hop in X-Forwarded-For is skipped' => [
+                self::DOCKER,
+                null,
+                '172.18.0.1',
+                ['X-Forwarded-For' => '203.0.113.9, ::ffff:172.18.0.9'],
+                '203.0.113.9',
+            ],
+            'IPv4-mapped client entry is returned as IPv4' => [
+                self::DOCKER, null, '172.18.0.1', ['X-Forwarded-For' => '::ffff:203.0.113.9'], '203.0.113.9',
+            ],
+            'missing REMOTE_ADDR: forwarded headers are not read' => [
+                ['0.0.0.0/0', '::/0'], null, null, ['X-Forwarded-For' => '203.0.113.9'], '0.0.0.0',
+            ],
+            'missing REMOTE_ADDR: single header is not read' => [
+                ['0.0.0.0/0', '::/0'], 'Cf-Connecting-Ip', null, ['Cf-Connecting-Ip' => '203.0.113.9'], '0.0.0.0',
+            ],
+            'unparseable REMOTE_ADDR' => [
+                ['0.0.0.0/0', '::/0'], null, 'unix:', ['X-Forwarded-For' => '203.0.113.9'], '0.0.0.0',
+            ],
+            'single header: honoured from a trusted peer, X-Forwarded-For not read' => [
+                self::DOCKER,
+                'Cf-Connecting-Ip',
+                '172.18.0.1',
+                ['Cf-Connecting-Ip' => '203.0.113.9', 'X-Forwarded-For' => '6.6.6.6'],
+                '203.0.113.9',
+            ],
+            'single header: name is case-insensitive' => [
+                self::DOCKER, 'CF-CONNECTING-IP', '172.18.0.1', ['cf-connecting-ip' => '203.0.113.9'], '203.0.113.9',
+            ],
+            'single header: ignored from an untrusted peer' => [
+                self::DOCKER, 'Cf-Connecting-Ip', '198.51.100.7', ['Cf-Connecting-Ip' => '6.6.6.6'], '198.51.100.7',
+            ],
+            'single header: invalid value' => [
+                self::DOCKER, 'Cf-Connecting-Ip', '172.18.0.1', ['Cf-Connecting-Ip' => 'garbage'], '172.18.0.1',
+            ],
+            'single header: comma-separated value' => [
+                self::DOCKER,
+                'Cf-Connecting-Ip',
+                '172.18.0.1',
+                ['Cf-Connecting-Ip' => '6.6.6.6, 203.0.113.9'],
+                '172.18.0.1',
+            ],
+            'single header: sent twice' => [
+                self::DOCKER,
+                'Cf-Connecting-Ip',
+                '172.18.0.1',
+                ['Cf-Connecting-Ip' => ['6.6.6.6', '203.0.113.9']],
+                '172.18.0.1',
+            ],
+            'single header: absent, X-Forwarded-For is not a fallback' => [
+                self::DOCKER, 'Cf-Connecting-Ip', '172.18.0.1', ['X-Forwarded-For' => '203.0.113.9'], '172.18.0.1',
+            ],
+            'single header: private client is kept' => [
+                self::PRIVATE_RANGES, 'Cf-Connecting-Ip', '172.18.0.1', ['Cf-Connecting-Ip' => '10.1.2.3'], '10.1.2.3',
+            ],
+            'single header: IPv6 value in canonical form' => [
+                self::DOCKER,
+                'Cf-Connecting-Ip',
+                '172.18.0.1',
+                ['Cf-Connecting-Ip' => '2001:0DB8:0:0:0:0:0:1'],
+                '2001:db8::1',
+            ],
+            'single header: X-Real-IP when it is the configured header' => [
+                self::DOCKER, 'X-Real-IP', '172.18.0.1', ['X-Real-IP' => '203.0.113.9'], '203.0.113.9',
+            ],
+        ];
     }
 
-    public function testGetClientIpIgnoresInvalidIpAddresses(): void
+    public function testSingleHeaderValueIsTrimmed(): void
     {
+        // A mock, because slim/psr7 trims header values itself
         $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getServerParams')->willReturn([
-            'REMOTE_ADDR' => '172.18.0.1', // Docker internal IP (trusted)
-            'HTTP_X_FORWARDED_FOR' => 'not-an-ip',
-        ]);
+        $request->method('getServerParams')->willReturn(['REMOTE_ADDR' => '172.18.0.1']);
+        $request->method('getHeader')->with('Cf-Connecting-Ip')->willReturn(["  203.0.113.9\t"]);
 
-        $ip = IpAddressHelper::getClientIp($request);
+        $helper = new IpAddressHelper(new FrameworkConfig(
+            rootPath: '/tmp',
+            trustedProxies: self::DOCKER,
+            clientIpHeader: 'Cf-Connecting-Ip',
+        ));
 
-        // Should return REMOTE_ADDR since forwarded IP is invalid
-        $this->assertSame('172.18.0.1', $ip);
+        $this->assertSame('203.0.113.9', $helper->getClientIp($request));
     }
 
-    public function testGetClientIpIgnoresPrivateRangesInXForwardedFor(): void
+    #[DataProvider('rateLimitKeyCases')]
+    public function testRateLimitKey(string $ip, string $expected): void
     {
-        $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getServerParams')->willReturn([
-            'REMOTE_ADDR' => '172.18.0.1', // Docker internal IP (trusted)
-            'HTTP_X_FORWARDED_FOR' => '192.168.1.1', // Private IP in X-Forwarded-For
-        ]);
-
-        $ip = IpAddressHelper::getClientIp($request);
-
-        // Should return REMOTE_ADDR since X-Forwarded-For contains private IP
-        $this->assertSame('172.18.0.1', $ip);
+        $this->assertSame($expected, IpAddressHelper::rateLimitKey($ip));
     }
 
-    public function testGetClientIpHandlesMultipleXForwardedFor(): void
+    /**
+     * @return array<string, array{string, string}>
+     */
+    public static function rateLimitKeyCases(): array
     {
-        $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getServerParams')->willReturn([
-            'REMOTE_ADDR' => '172.18.0.1', // Docker internal IP (trusted)
-            'HTTP_X_FORWARDED_FOR' => '203.0.113.42, 198.51.100.1, 192.0.2.1',
-        ]);
-
-        $ip = IpAddressHelper::getClientIp($request);
-
-        // Should return the first valid public IP from the chain
-        $this->assertSame('203.0.113.42', $ip);
+        return [
+            'IPv4 is its own key' => ['203.0.113.9', '203.0.113.9'],
+            'IPv4-mapped IPv6 keys as IPv4' => ['::ffff:203.0.113.9', '203.0.113.9'],
+            'IPv6 keys on its /64' => ['2001:db8:1:2:3:4:5:6', '2001:db8:1:2::/64'],
+            'another host in the same /64' => ['2001:db8:1:2:ffff:ffff:ffff:ffff', '2001:db8:1:2::/64'],
+            'a neighbouring /64' => ['2001:db8:1:3::1', '2001:db8:1:3::/64'],
+            'IPv6 written in full' => ['2001:0DB8:0001:0002:0000:0000:0000:0001', '2001:db8:1:2::/64'],
+            'IPv6 loopback' => ['::1', '::/64'],
+            'unknown-address placeholder' => ['0.0.0.0', '0.0.0.0'],
+            'not an address' => ['garbage', '0.0.0.0'],
+            'empty string' => ['', '0.0.0.0'],
+            'address with a port' => ['203.0.113.9:4711', '0.0.0.0'],
+        ];
     }
 
-    public function testGetClientIpFromCloudflareProxy(): void
+    /**
+     * @param array<string, string|list<string>> $headers
+     */
+    private static function request(?string $peer, array $headers): ServerRequestInterface
     {
-        $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getServerParams')->willReturn([
-            'REMOTE_ADDR' => '104.16.0.1', // Cloudflare IP (trusted)
-            'HTTP_X_FORWARDED_FOR' => '203.0.113.42',
-        ]);
+        $request = (new ServerRequestFactory())->createServerRequest(
+            'GET',
+            '/',
+            $peer === null ? [] : ['REMOTE_ADDR' => $peer]
+        );
 
-        $ip = IpAddressHelper::getClientIp($request);
+        foreach ($headers as $name => $values) {
+            foreach ((array) $values as $value) {
+                $request = $request->withAddedHeader($name, $value);
+            }
+        }
 
-        // Should return X-Forwarded-For since request is from Cloudflare
-        $this->assertSame('203.0.113.42', $ip);
-    }
-
-    public function testGetClientIpFromUntrustedProxy(): void
-    {
-        $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getServerParams')->willReturn([
-            'REMOTE_ADDR' => '203.0.113.1', // Unknown public IP
-            'HTTP_X_FORWARDED_FOR' => '198.51.100.1',
-        ]);
-
-        $ip = IpAddressHelper::getClientIp($request);
-
-        // Should return REMOTE_ADDR since request is not from trusted proxy
-        $this->assertSame('203.0.113.1', $ip);
-    }
-
-    public function testGetClientIpUsesXRealIpAsFallback(): void
-    {
-        $request = $this->createMock(ServerRequestInterface::class);
-        $request->method('getServerParams')->willReturn([
-            'REMOTE_ADDR' => '172.18.0.1', // Docker internal IP (trusted)
-            'HTTP_X_REAL_IP' => '203.0.113.42',
-        ]);
-
-        $ip = IpAddressHelper::getClientIp($request);
-
-        // Should return X-Real-IP since no X-Forwarded-For
-        $this->assertSame('203.0.113.42', $ip);
+        return $request;
     }
 }

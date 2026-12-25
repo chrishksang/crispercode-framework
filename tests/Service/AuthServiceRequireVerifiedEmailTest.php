@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\CrisperCode\Service;
 
+use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\LoginAttemptManager;
@@ -11,6 +12,7 @@ use CrisperCode\EntityManager\RememberTokenManager;
 use CrisperCode\Middleware\AuthMiddleware;
 use CrisperCode\Sentry\TracedAuthService;
 use CrisperCode\Testing\MultiRequestHarness;
+use CrisperCode\Utils\IpAddressHelper;
 use MeekroDB;
 use PHPUnit\Framework\TestCase;
 use Psr\Http\Message\ResponseInterface;
@@ -307,7 +309,12 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
 
             return $response;
         })->add(function (ServerRequestInterface $request, $handler) use ($newAuthService): ResponseInterface {
-            return (new AuthMiddleware($newAuthService(), new ResponseFactory()))($request, $handler);
+            $ipAddressHelper = new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp'));
+
+            return (new AuthMiddleware($newAuthService(), new ResponseFactory(), $ipAddressHelper))(
+                $request,
+                $handler
+            );
         });
 
         return $app;
