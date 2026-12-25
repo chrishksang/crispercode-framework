@@ -90,11 +90,7 @@ If you prefer, you can configure database settings via environment variables:
 
 Legacy `MYSQL_*` variables are also supported.
 
-`FrameworkConfig::fromEnvironment()` also reads `ENVIRONMENT`, `SYSTEM_MASTER_KEY` and `BASE_URL`.
-
-`FrameworkConfig::fromEnvironment()` reads each variable from `$_ENV`, then `$_SERVER`, then `getenv()`. Read the
-environment from the config it returns (`getEnvironment()`, `isDevelopment()`, `isProduction()`) rather than from
-`getenv('ENVIRONMENT')`, so the app and the framework cannot disagree about it.
+`FrameworkConfig::fromEnvironment()` also reads `ENVIRONMENT`, `SYSTEM_MASTER_KEY` and `BASE_URL`. It looks for each variable in `$_ENV`, then `$_SERVER`, then `getenv()`. Ask the config for the environment, not `getenv('ENVIRONMENT')`, so the app and the framework cannot disagree about it.
 
 ### Environments
 
@@ -107,42 +103,23 @@ The environment is one of `FrameworkConfig::ENVIRONMENTS`, compared exactly:
 | `test` | yes | no | info | no |
 | `development` | no | yes | debug | no |
 
-- `ENVIRONMENT` unset or empty means `production`.
-- Any other value makes `FrameworkConfig` throw `InvalidArgumentException`, from the constructor and from
-  `fromEnvironment()` alike. That includes another case (`Production`), an abbreviation (`prod`, `dev`), `testing`,
-  and surrounding whitespace.
-- `development` is the only value that relaxes a safeguard. `isProduction()` is true for `production` alone; use it for
-  what only the live site does, and `isDevelopment()` to decide whether to relax something.
+- Unset or empty `ENVIRONMENT` means `production`.
+- Any other value, such as `Production`, `prod`, `dev` or `testing`, throws `InvalidArgumentException` when the config is built.
+- Use `isDevelopment()` to decide whether to relax a safeguard. `isProduction()` is false for `staging`; use it for what only the live site does.
 
-`SessionConfig::configure()` marks the session cookie `Secure` in every environment except `development`, so a browser
-sends it over HTTPS only. Some browsers accept a `Secure` cookie on `http://localhost` or `http://127.0.0.1`; do not
-rely on it.
+**To serve the app over plain HTTP (a LAN address, a hostname such as `http://myapp.test`), set `ENVIRONMENT=development`.** Elsewhere the session cookie is `Secure`, so the browser does not send it back over HTTP: login appears to succeed but the next page is logged out, and every form fails its CSRF check. Some browsers make an exception for `http://localhost` and `http://127.0.0.1`; do not rely on it. The remember-me cookie is `Secure` in every environment, so it does not work over plain HTTP.
 
-**On anything else served over plain HTTP (a LAN address such as `http://192.168.1.20:8080`, a custom hostname such as
-`http://myapp.test`, a browser that makes no exception) set `ENVIRONMENT=development`.** Otherwise the browser never
-sends the session cookie back: every request starts a new session, so login appears to succeed and the next page is
-logged out, and every form fails its CSRF check.
-
-`SessionConfig::IDLE_LIFETIME_SECONDS` is how long an unused session is kept (`session.gc_maxlifetime`). Use it in
-anything that collects expired sessions outside PHP's own garbage collection.
+Use `SessionConfig::IDLE_LIFETIME_SECONDS` (also `session.gc_maxlifetime`) in anything that collects expired sessions outside PHP's own garbage collection.
 
 ### Upgrading to 0.6.0
 
-- An `ENVIRONMENT` outside the four values above now throws when the config is built. Before, it ran as a
-  non-production, non-development environment.
-- The session cookie is `Secure` in `staging` and `test`, where it was not before. Only `development` is exempt; see
-  the note above about plain HTTP.
-- `staging` now caches compiled templates like `production`. It needs a writable cache path (`rootPath/cache` by
-  default), cleared on deploy. With a missing or read-only one every page fails with
-  `Unable to create the cache directory`.
-- `fromEnvironment()` falls back to `getenv()`. A variable present in the process environment, or set with `putenv()`,
-  but absent from `$_ENV` and `$_SERVER` is now read. That holds for every variable, including `ENVIRONMENT`, `DB_*`
-  and `SYSTEM_MASTER_KEY`. An app whose SAPI does not copy the environment into `$_SERVER` may therefore start in a
-  different environment, or connect to a different database, than before: check what the process environment holds
-  before upgrading. `$_ENV` and `$_SERVER` still win when they hold the variable.
-  - Such a variable set to an empty string is read as empty, so an empty `SYSTEM_MASTER_KEY` throws.
-  - A test that calls `putenv('ENVIRONMENT=development')` before building the app through `fromEnvironment()` now gets
-    a development config.
+- An `ENVIRONMENT` outside the four values above throws; it used to run as neither production nor development.
+- The session cookie is now `Secure` in `staging` and `test` too; see the note above about plain HTTP.
+- `staging` now caches compiled templates. It needs a writable cache path (`rootPath/cache` by default), cleared on deploy; without one every page fails with `Unable to create the cache directory`.
+- `fromEnvironment()` now falls back to `getenv()`, for every variable. Check what the process environment holds before upgrading, because an app may start in a different environment or connect to a different database:
+  - `$_ENV` and `$_SERVER` win only for the same name. `DB_HOST` in the process environment beats `MYSQL_HOST` in `$_ENV`, and a `DB_DSN` there replaces the driver, host, port and name set anywhere else.
+  - An empty variable counts as set, except `ENVIRONMENT` and `BASE_URL`. An empty `DB_DSN` or `DB_PORT` breaks the connection, and an empty `SYSTEM_MASTER_KEY` throws.
+  - A test that calls `putenv('ENVIRONMENT=development')` first gets a development config.
 
 ## Base URL
 

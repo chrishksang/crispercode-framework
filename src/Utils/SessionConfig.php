@@ -18,7 +18,7 @@ use CrisperCode\Config\FrameworkConfig;
 class SessionConfig
 {
     /**
-     * How long an unused session is kept, for anything that collects sessions outside PHP's own garbage collection.
+     * For anything that collects expired sessions outside PHP's own garbage collection.
      */
     public const int IDLE_LIFETIME_SECONDS = 86400;
 

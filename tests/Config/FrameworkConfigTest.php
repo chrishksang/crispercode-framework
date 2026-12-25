@@ -13,26 +13,30 @@ use PHPUnit\Framework\TestCase;
  */
 class FrameworkConfigTest extends TestCase
 {
-    private ?string $savedEnv = null;
-    private ?string $savedServer = null;
-    private string|false $savedProcess = false;
+    private const array VARIABLES = ['ENVIRONMENT', 'SYSTEM_MASTER_KEY'];
+
+    /** @var array<string, array{string|null, string|null, string|null}> */
+    private array $saved = [];
 
     protected function setUp(): void
     {
         parent::setUp();
 
-        $this->savedEnv = $_ENV['ENVIRONMENT'] ?? null;
-        $this->savedServer = $_SERVER['ENVIRONMENT'] ?? null;
-        $this->savedProcess = getenv('ENVIRONMENT');
+        foreach (self::VARIABLES as $name) {
+            $process = getenv($name);
+            $this->saved[$name] = [
+                $_ENV[$name] ?? null,
+                $_SERVER[$name] ?? null,
+                $process === false ? null : $process,
+            ];
+        }
     }
 
     protected function tearDown(): void
     {
-        $this->setEnvironment(
-            $this->savedEnv,
-            $this->savedServer,
-            $this->savedProcess === false ? null : $this->savedProcess
-        );
+        foreach ($this->saved as $name => $values) {
+            $this->setVariable($name, ...$values);
+        }
 
         parent::tearDown();
     }
@@ -77,9 +81,6 @@ class FrameworkConfigTest extends TestCase
         $this->assertSame('valid_key_12345678', $config->getSystemMasterKey());
     }
 
-    /**
-     * Staging is not production: isProduction() is for what only the live site does.
-     */
     public function testIsProductionReturnsTrueOnlyForProduction(): void
     {
         $prodConfig = new FrameworkConfig(
@@ -358,7 +359,7 @@ class FrameworkConfigTest extends TestCase
     #[DataProvider('unsupportedEnvironmentVariableProvider')]
     public function testFromEnvironmentRejectsAnUnsupportedEnvironment(string $environment): void
     {
-        $this->setEnvironment($environment, null, null);
+        $this->setVariable('ENVIRONMENT', $environment, null, null);
 
         $this->expectException(\InvalidArgumentException::class);
 
@@ -367,30 +368,30 @@ class FrameworkConfigTest extends TestCase
 
     public function testFromEnvironmentTreatsAnEmptyEnvironmentAsUnset(): void
     {
-        $this->setEnvironment('', '', '');
+        $this->setVariable('ENVIRONMENT', '', '', '');
 
         $this->assertSame('production', FrameworkConfig::fromEnvironment('/tmp')->getEnvironment());
     }
 
     public function testFromEnvironmentFallsBackToGetenv(): void
     {
-        $this->setEnvironment(null, null, 'development');
+        $this->setVariable('ENVIRONMENT', null, null, 'development');
 
         $this->assertSame('development', FrameworkConfig::fromEnvironment('/tmp')->getEnvironment());
     }
 
     public function testFromEnvironmentPrefersTheSuperglobalsOverGetenv(): void
     {
-        $this->setEnvironment(null, 'staging', 'development');
+        $this->setVariable('ENVIRONMENT', null, 'staging', 'development');
         $this->assertSame('staging', FrameworkConfig::fromEnvironment('/tmp')->getEnvironment());
 
-        $this->setEnvironment('test', 'staging', 'development');
+        $this->setVariable('ENVIRONMENT', 'test', 'staging', 'development');
         $this->assertSame('test', FrameworkConfig::fromEnvironment('/tmp')->getEnvironment());
     }
 
     public function testFromEnvironmentRejectsAnUnsupportedValueFromGetenv(): void
     {
-        $this->setEnvironment(null, null, 'Production');
+        $this->setVariable('ENVIRONMENT', null, null, 'Production');
 
         $this->expectException(\InvalidArgumentException::class);
 
@@ -407,37 +408,23 @@ class FrameworkConfigTest extends TestCase
 
     public function testFromEnvironmentReadsAnEmptyValueFromGetenvAsEmpty(): void
     {
-        $savedEnv = $_ENV['SYSTEM_MASTER_KEY'] ?? null;
-        $savedServer = $_SERVER['SYSTEM_MASTER_KEY'] ?? null;
-        $savedProcess = getenv('SYSTEM_MASTER_KEY');
-        unset($_ENV['SYSTEM_MASTER_KEY'], $_SERVER['SYSTEM_MASTER_KEY']);
-        putenv('SYSTEM_MASTER_KEY=');
+        $this->setVariable('SYSTEM_MASTER_KEY', null, null, '');
 
-        try {
-            $this->expectException(\InvalidArgumentException::class);
-            $this->expectExceptionMessage('System master key cannot be an empty string');
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('System master key cannot be an empty string');
 
-            FrameworkConfig::fromEnvironment('/tmp');
-        } finally {
-            if ($savedEnv !== null) {
-                $_ENV['SYSTEM_MASTER_KEY'] = $savedEnv;
-            }
-            if ($savedServer !== null) {
-                $_SERVER['SYSTEM_MASTER_KEY'] = $savedServer;
-            }
-            putenv($savedProcess === false ? 'SYSTEM_MASTER_KEY' : 'SYSTEM_MASTER_KEY=' . $savedProcess);
-        }
+        FrameworkConfig::fromEnvironment('/tmp');
     }
 
-    private function setEnvironment(?string $env, ?string $server, ?string $process): void
+    private function setVariable(string $name, ?string $env, ?string $server, ?string $process): void
     {
-        unset($_ENV['ENVIRONMENT'], $_SERVER['ENVIRONMENT']);
+        unset($_ENV[$name], $_SERVER[$name]);
         if ($env !== null) {
-            $_ENV['ENVIRONMENT'] = $env;
+            $_ENV[$name] = $env;
         }
         if ($server !== null) {
-            $_SERVER['ENVIRONMENT'] = $server;
+            $_SERVER[$name] = $server;
         }
-        putenv($process === null ? 'ENVIRONMENT' : 'ENVIRONMENT=' . $process);
+        putenv($process === null ? $name : $name . '=' . $process);
     }
 }

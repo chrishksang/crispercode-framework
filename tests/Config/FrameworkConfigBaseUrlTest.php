@@ -16,6 +16,9 @@ class FrameworkConfigBaseUrlTest extends TestCase
     /** @var array<string, string|null> */
     private array $savedServer = [];
 
+    /** @var array<string, string|false> */
+    private array $savedProcess = [];
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -23,7 +26,9 @@ class FrameworkConfigBaseUrlTest extends TestCase
         foreach (['BASE_URL', 'ENVIRONMENT', 'HTTP_HOST', 'HTTP_X_FORWARDED_HOST', 'SERVER_NAME'] as $key) {
             $this->savedEnv[$key] = $_ENV[$key] ?? null;
             $this->savedServer[$key] = $_SERVER[$key] ?? null;
+            $this->savedProcess[$key] = getenv($key);
             unset($_ENV[$key], $_SERVER[$key]);
+            putenv($key);
         }
     }
 
@@ -40,6 +45,9 @@ class FrameworkConfigBaseUrlTest extends TestCase
             if ($value !== null) {
                 $_SERVER[$key] = $value;
             }
+        }
+        foreach ($this->savedProcess as $key => $value) {
+            putenv($value === false ? $key : $key . '=' . $value);
         }
 
         parent::tearDown();

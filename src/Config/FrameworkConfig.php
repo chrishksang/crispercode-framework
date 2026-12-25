@@ -89,11 +89,12 @@ class FrameworkConfig
      * @param string|null $baseUrl Public URL the app is served from, e.g. https://example.com or
      *                             https://example.com/app. Null means none is configured.
      *
-     * @throws \InvalidArgumentException If the system master key is empty or the base URL is not valid.
+     * @throws \InvalidArgumentException If the environment is not supported, the system master key is empty or the
+     *                                   base URL is not valid.
      */
     public function __construct(
         string $rootPath,
-        string $environment = 'production',
+        string $environment = self::ENVIRONMENT_PRODUCTION,
         string $appName = 'Application',
         ?string $sessionName = null,
         ?string $templatesPath = null,
@@ -114,7 +115,7 @@ class FrameworkConfig
     ) {
         $this->rootPath = rtrim($rootPath, '/');
 
-        // A misspelt environment must stop the app, not run it as some unintended one
+        // A misspelt environment must stop the app, not run as an unintended one
         if (!in_array($environment, self::ENVIRONMENTS, true)) {
             throw new \InvalidArgumentException(sprintf(
                 'Environment %s is not supported. Use one of: %s.',
@@ -161,11 +162,9 @@ class FrameworkConfig
      * Create a configuration instance from environment variables.
      * Useful for quick setup where all config comes from env.
      *
-     * Reads from $_ENV (preferred) with fallback to $_SERVER, then getenv().
+     * Reads $_ENV, then $_SERVER, then getenv(). An unset or empty ENVIRONMENT means production.
      *
-     * ENVIRONMENT must be one of self::ENVIRONMENTS; unset or empty means production.
-     *
-     * @throws \InvalidArgumentException If ENVIRONMENT holds any other value.
+     * @throws \InvalidArgumentException If the constructor refuses a value.
      */
     public static function fromEnvironment(
         string $rootPath,
@@ -203,13 +202,8 @@ class FrameworkConfig
      */
     private static function getEnv(string $key): ?string
     {
-        $value = $_ENV[$key] ?? $_SERVER[$key] ?? null;
-        if ($value !== null) {
-            return $value;
-        }
-
         // $_ENV is empty unless variables_order has E, and neither superglobal sees putenv()
-        $value = getenv($key);
+        $value = $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key);
 
         return $value === false ? null : $value;
     }
@@ -230,7 +224,7 @@ class FrameworkConfig
     }
 
     /**
-     * True for production only, so not for staging. Whether to relax a safeguard is a question for isDevelopment().
+     * False for staging too. To decide whether to relax a safeguard, use isDevelopment().
      */
     public function isProduction(): bool
     {
