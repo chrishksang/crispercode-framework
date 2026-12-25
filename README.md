@@ -239,16 +239,19 @@ Tracing::transaction('queue reports:build', 'queue.process', fn () => $this->bui
 
 Log records sent through `pushLogHandlers()` are buffered. Under FrankenPHP worker mode or in a queue worker, call `\Sentry\flush()` after each request or job, or they are not delivered until the process exits.
 
-Everything here reads the SDK's global client and current isolation scope, so nothing needs a Sentry object injected. Sentry 5 also drops transactions that end in 301, 305-399 or 401-404 by default.
+Everything here reads the SDK's global client and current isolation scope, so nothing needs a Sentry object injected. Sentry 5 drops transactions that end in 301, 305-399 or 401-404 by default.
 
-`SentryConfig::toOptions()` turns off the SDK's collection of user info (the client IP from `REMOTE_ADDR`), cookies, URL query strings, every body but the incoming request's, bound database values, queue data and AI inputs and outputs. With those options an event still carries:
+`SentryConfig::toOptions()` turns off the SDK's collection of user info (the client IP from `REMOTE_ADDR`), cookies, URL query strings, every body but the incoming request's, bound database values, queue data and AI inputs and outputs. An event still carries:
 
-- the request URL without its query string, and the method;
-- the request headers other than cookies. A value is filtered only when the header's name is on the SDK's deny list (`Authorization`, anything containing `token`, `key`, `auth`, ...), so `X-Forwarded-For`, which is the client IP behind a proxy, and an app's own headers go out as sent;
-- on an error event, the request body, with values filtered by field name in the same way;
-- stack-frame variables: the arguments of each function in the trace, when PHP records them (`zend.exception_ignore_args` off). They are filtered only by parameter name, so a secret passed under another name, such as a `$validator` or a `$selector`, reaches Sentry whole.
+- the request method, and the URL without its query string;
+- the request headers other than cookies. A value is filtered only when the header's name is on the SDK's deny list (`Authorization`, anything containing `token`, `key`, `auth`, ...), so `X-Forwarded-For`, which is the client IP behind a proxy, and an app's own headers go out as sent. So do headers that hold a URL, query string included, other than `Referer`: `HX-Current-URL` from htmx, `X-Original-URL` or `X-Forwarded-Uri` from a proxy;
+- on an error event, the request body, filtered by field name in the same way;
+- stack-frame variables: the arguments of each function in the trace, when `zend.exception_ignore_args` is off. They are filtered by parameter name in the same way, so a secret in an app's own parameter such as `$resetCode` reaches Sentry whole unless the parameter is marked `#[\SensitiveParameter]`. A closure's arguments are sent as `param0`, `param1`, ..., which no name filter matches;
+- the exception's message, and those of its previous exceptions, unfiltered. A database error may quote a value.
 
-An app that passes secrets as arguments can turn the last off with the SDK's `stack_frame_variables` data-collection option, and headers with `http_headers`. `SentrySetup::init()` passes `toOptions()` to the SDK as it is, so such an app adds its own `data_collection` entries to that array and calls `\Sentry\init()` itself.
+The SDK's `stack_frame_variables` and `http_headers` data-collection options turn those two off. `SentrySetup::init()` takes no extra options, so an app that needs them adds them to `data_collection` in the array from `toOptions()` and calls `\Sentry\init()` itself. It then has to skip the call when no DSN is set and catch what a malformed one throws, as `SentrySetup::init()` does.
+
+Those options do not apply to Sentry logs, which carry each record's context as it is: for an unhandled exception that is its message and trace (see "Error responses"). Keep `zend.exception_ignore_args` on in production, or set `SENTRY_ENABLE_LOGS=0`.
 
 In the app's test bootstrap, unset `SENTRY_DSN` so a developer's real DSN can never report from a test run.
 
@@ -266,7 +269,7 @@ Every exception is logged, in both environments:
 | 405 | `notice` | `Method not allowed` | `status`, `file`, `line`, `path`, `method` |
 | anything else | `error` | `Unhandled exception` | `message`, `file`, `line`, `trace`, `path`, `method` |
 
-`file` and `line` are where the exception was thrown, which for a 404 an app's controller throws itself is the controller. `path` is the path of the URL only: the scheme, host and query string are not logged, because a query string carries tokens and search terms. The path is logged as received, so a secret in a path segment (`/reset/{token}`) is logged in full, and a client that percent-encodes the `?` (`/reset%3Ftoken=...`) still puts what follows it in the log. The exception's `message` and `trace` are logged as PHP gives them and can quote request data themselves, such as a database error that names a value, or the first characters of a function's arguments unless `zend.exception_ignore_args` is on.
+`file` and `line` are where the exception was thrown: for a 404 that a controller throws, the controller. `path` leaves out the scheme, host and query string, because a query string carries tokens and search terms. It is logged as received, so a secret in a path segment (`/reset/{token}`), or after a `?` that the client percent-encoded (`/reset%3Ftoken=...`), is still logged. So is the host, if the client puts a full URL in the request line and the web server passes it on. `message` and `trace` are logged as PHP gives them and can also quote request data: a database error may name a value, and a trace shows the first characters of each function's arguments unless `zend.exception_ignore_args` is on.
 
 A client that expects JSON gets `{"error": "<message>"}` in place of a page, with the same status. The message is fixed text (`Not found`, `Method not allowed`, `Internal server error`) and never the exception's own. A request counts as expecting JSON when its `Accept` header names `application/json` and not `text/html`, or when its path starts with a prefix the app configures. Browser `fetch()` sends `Accept: */*` unless told otherwise, so an app with JSON routes should name their prefix:
 

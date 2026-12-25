@@ -28,10 +28,9 @@ use Throwable;
 
 class ErrorMiddlewareTest extends TestCase
 {
-    // Unlikely to occur in a checkout path, which the logged file and trace do contain.
+    // Random, so that the checkout path in a logged file or trace does not contain them.
     private const HOST = 'leak-check-4d81.example.test';
     private const QUERY_SECRET = 'q9Zx3kV7pLm2';
-    private const QUERY = 'selector=' . self::QUERY_SECRET . '&x=1';
     private const REFERER_SECRET = 'Rf8wN4tYc6Jd';
 
     public function testPassesAResponseThroughUntouched(): void
@@ -183,19 +182,17 @@ class ErrorMiddlewareTest extends TestCase
 
         $this->assertCount(1, $records);
 
-        // The record as a log file would hold it, so a field added later is searched too.
+        // The whole record, so that a field added later is searched too.
         $formatter = new JsonFormatter();
         $formatter->includeStacktraces();
         $written = $formatter->format($records[0]);
 
         $this->assertStringNotContainsString(self::QUERY_SECRET, $written);
-        $this->assertStringNotContainsString(self::QUERY, $written);
         $this->assertStringNotContainsString(self::REFERER_SECRET, $written);
         $this->assertStringNotContainsString(self::HOST, $written);
 
         $this->assertSame('/a/b', $records[0]->context['path']);
         $this->assertSame('PUT', $records[0]->context['method']);
-        $this->assertArrayNotHasKey('uri', $records[0]->context);
     }
 
     #[DataProvider('loggedCases')]
@@ -230,7 +227,7 @@ class ErrorMiddlewareTest extends TestCase
      */
     private function recordsFor(string $case, string $environment): array
     {
-        $request = $this->request('PUT', 'https://' . self::HOST . '/a/b?' . self::QUERY)
+        $request = $this->request('PUT', 'https://' . self::HOST . '/a/b?selector=' . self::QUERY_SECRET)
             ->withHeader('Referer', 'https://' . self::HOST . '/search?q=' . self::REFERER_SECRET);
         $exception = match ($case) {
             'not found' => new HttpNotFoundException($request),
@@ -258,7 +255,7 @@ class ErrorMiddlewareTest extends TestCase
         string $environment = 'production',
         array $jsonPathPrefixes = [],
         ?Twig $view = null,
-        ?LoggerInterface $logger = null,
+        LoggerInterface $logger = new NullLogger(),
     ): ResponseInterface {
         $handler = $this->createStub(RequestHandlerInterface::class);
         $handler->method('handle')->willThrowException($exception);
@@ -273,7 +270,7 @@ class ErrorMiddlewareTest extends TestCase
         string $environment = 'production',
         array $jsonPathPrefixes = [],
         ?Twig $view = null,
-        ?LoggerInterface $logger = null,
+        LoggerInterface $logger = new NullLogger(),
     ): ErrorMiddleware {
         if (!$view instanceof Twig) {
             // Stands in for the templates: writes which one was asked for, and with which code.
@@ -290,7 +287,7 @@ class ErrorMiddlewareTest extends TestCase
         return new ErrorMiddleware(
             new ResponseFactory(),
             $view,
-            $logger ?? new NullLogger(),
+            $logger,
             new FrameworkConfig(rootPath: sys_get_temp_dir(), environment: $environment, appName: 'Test'),
             $jsonPathPrefixes,
         );

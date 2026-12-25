@@ -66,13 +66,12 @@ final readonly class SentryConfig
             'dsn' => $this->dsn,
             'traces_sample_rate' => $this->tracesSampleRate,
             'environment' => $environment,
-            // Whatever is left out here is collected: the SDK's defaults are on. Headers and
-            // stack-frame variables are left on, filtered by the SDK's deny list of names.
+            // The SDK collects whatever is not turned off here, headers and stack-frame
+            // variables included, and filters those by its deny list of names.
             'data_collection' => [
                 'user_info' => false,
                 'cookies' => ['mode' => 'off'],
-                // The SDK's deny list hides a parameter by name (token, key, ...) and sends the
-                // rest, so a secret under any other name would leave with the event's URL.
+                // Off, because the deny list misses a secret under a name it does not know.
                 'url_query_params' => ['mode' => 'off'],
                 'http_bodies' => ['incomingRequest'],
                 'gen_ai' => ['inputs' => false, 'outputs' => false],

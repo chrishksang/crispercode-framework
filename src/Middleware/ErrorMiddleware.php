@@ -23,10 +23,6 @@ use Slim\Views\Twig;
  * a 405 with an Allow header, in every environment. Anything else is a 500 in
  * production and is rethrown in development, so the full error can be seen.
  *
- * A 404 or 405 is logged as a notice with where it was thrown, anything else
- * as an error with its trace. Neither record holds the host or the query
- * string.
- *
  * A request gets JSON when its path starts with one of the configured
  * prefixes, or when its Accept header names application/json and not
  * text/html. The JSON body is {"error": "<message>"} and never carries the
@@ -111,8 +107,7 @@ class ErrorMiddleware implements MiddlewareInterface
     }
 
     /**
-     * Only the path of the URL is logged: a query string carries tokens and search terms, and the
-     * log is read by more people, and kept for longer, than the request was meant for.
+     * Only the path of the URL is logged: a query string carries tokens and search terms.
      */
     private function log(ServerRequestInterface $request, \Throwable $exception): void
     {
@@ -125,25 +120,20 @@ class ErrorMiddleware implements MiddlewareInterface
             'method' => $request->getMethod(),
         ];
 
-        // Routine, so not an error. A controller throws these too, for a record that is missing:
-        // file and line find that throw, without a message or trace that may quote the request.
-        if ($exception instanceof HttpNotFoundException) {
-            $this->logger->notice('Not found', ['status' => 404] + $thrownAt + $where);
-
-            return;
-        }
-
-        if ($exception instanceof HttpMethodNotAllowedException) {
-            $this->logger->notice('Method not allowed', ['status' => 405] + $thrownAt + $where);
-
-            return;
-        }
-
-        $this->logger->error('Unhandled exception', [
-            'message' => $exception->getMessage(),
-        ] + $thrownAt + [
-            'trace' => $exception->getTraceAsString(),
-        ] + $where);
+        // A 404 or 405 is routine. Its message and trace are left out because they may quote the
+        // request; file and line are enough to find a controller that threw it.
+        match (true) {
+            $exception instanceof HttpNotFoundException
+                => $this->logger->notice('Not found', ['status' => 404, ...$thrownAt, ...$where]),
+            $exception instanceof HttpMethodNotAllowedException
+                => $this->logger->notice('Method not allowed', ['status' => 405, ...$thrownAt, ...$where]),
+            default => $this->logger->error('Unhandled exception', [
+                'message' => $exception->getMessage(),
+                ...$thrownAt,
+                'trace' => $exception->getTraceAsString(),
+                ...$where,
+            ]),
+        };
     }
 
     /**
