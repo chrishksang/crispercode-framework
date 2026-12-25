@@ -8,6 +8,7 @@ use CrisperCode\Attribute\EntityManagerAttribute;
 use CrisperCode\Entity\QueueJob;
 use CrisperCode\EntityFactory;
 use MeekroDB;
+use Psr\Log\LoggerInterface;
 
 /**
  * Entity manager for queue jobs.
@@ -19,29 +20,25 @@ class QueueJobManager extends EntityManagerBase
 {
     public function __construct(
         MeekroDB $db,
-        EntityFactory $entityFactory
+        EntityFactory $entityFactory,
+        private LoggerInterface $logger
     ) {
         parent::__construct($db, $entityFactory);
     }
 
     /**
-     * Retries for a lost claim race, on either claim path. A loser only ever
-     * loses to a winner, so one more look is nearly always enough; the cap
-     * just keeps a pile-up of workers from spinning here.
+     * Caps lost claim races per call, so a crowd of workers cannot keep one spinning.
      */
-    private const CLAIM_ATTEMPTS = 3;
+    private const CLAIM_ATTEMPTS = 6;
 
     /**
      * Atomically claim the next available job from a queue.
      *
-     * The claim is the conditional UPDATE below and nothing else: only one
-     * caller can move a row out of `pending`, and affectedRows() tells it
-     * whether it was that caller.
+     * A timed-out job goes ahead of pending ones only if its priority is
+     * higher. One that timed out on its last attempt is marked failed.
      *
-     * Transaction-free on purpose. Wrapping the poll in one made every empty
-     * poll take a write lock, and in WAL mode writers block writers - three
-     * idle workers were doing that roughly once a second between them,
-     * against the same file the web container commits to.
+     * No transaction, on purpose: polling inside one takes a write lock even when
+     * the queue is empty, blocking all other SQLite writers.
      *
      * @param string $queue Queue name
      * @param int $timeout Reservation timeout in seconds
@@ -50,33 +47,80 @@ class QueueJobManager extends EntityManagerBase
     public function claimNextJob(string $queue, int $timeout = 60): ?QueueJob
     {
         for ($attempt = 0; $attempt < self::CLAIM_ATTEMPTS; $attempt++) {
+            $timeoutCutoff = date('Y-m-d H:i:s', time() - $timeout);
+            $timedOut = $this->findTimedOut($queue, $timeoutCutoff);
+
             $now = date('Y-m-d H:i:s');
+            $pending = $this->findPending($queue, $now);
 
-            $row = $this->db->queryFirstRow(
-                "SELECT * FROM queue_jobs
-                WHERE queue = %s
-                AND status = %s
-                AND available_at <= %s
-                ORDER BY priority DESC, id ASC
-                LIMIT 1",
-                $queue,
-                QueueJob::STATUS_PENDING,
-                $now
-            );
-
-            // Nothing pending: an empty poll is now two SELECTs and no write
-            // at all.
-            if ($row === null) {
-                break;
+            if ($timedOut !== null && ($pending === null || (int) $timedOut['priority'] > (int) $pending['priority'])) {
+                $job = $this->reserveTimedOut($timedOut, $now, $timeoutCutoff);
+            } elseif ($pending !== null) {
+                $job = $this->reservePending($pending, $now);
+            } else {
+                return null;
             }
 
-            $job = $this->reservePending($row, $now);
             if ($job !== null) {
                 return $job;
             }
         }
 
-        return $this->reclaimTimedOutJob($queue, $timeout);
+        return null;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function findPending(string $queue, string $now): ?array
+    {
+        return $this->db->queryFirstRow(
+            "SELECT * FROM queue_jobs
+            WHERE queue = %s
+            AND status = %s
+            AND available_at <= %s
+            ORDER BY priority DESC, id ASC
+            LIMIT 1",
+            $queue,
+            QueueJob::STATUS_PENDING,
+            $now
+        );
+    }
+
+    /**
+     * The best timed-out job with attempts left. Fails the exhausted ones ahead of it.
+     *
+     * @return array<string, mixed>|null
+     */
+    private function findTimedOut(string $queue, string $timeoutCutoff): ?array
+    {
+        // Exhausted rows the UPDATE missed: a stale snapshot in a caller's transaction
+        // can keep returning them. The 0 matches no id and keeps the list non-empty.
+        $skip = [0];
+
+        while (true) {
+            $row = $this->db->queryFirstRow(
+                "SELECT * FROM queue_jobs
+                WHERE queue = %s
+                AND status = %s
+                AND reserved_at <= %s
+                AND id NOT IN %li
+                ORDER BY priority DESC, reserved_at ASC, id ASC
+                LIMIT 1",
+                $queue,
+                QueueJob::STATUS_PROCESSING,
+                $timeoutCutoff,
+                $skip
+            );
+
+            if ($row === null || (int) $row['attempts'] < (int) $row['max_attempts']) {
+                return $row;
+            }
+
+            if (!$this->failTimedOut($row, $timeoutCutoff)) {
+                $skip[] = (int) $row['id'];
+            }
+        }
     }
 
     /**
@@ -107,62 +151,68 @@ class QueueJobManager extends EntityManagerBase
     }
 
     /**
-     * Take over a reservation whose owner has gone past the timeout.
+     * The staleness test is repeated in the UPDATE: the job may have been
+     * finished or reserved again since the SELECT.
      *
-     * Reached only when nothing is pending, so a busy queue never pays for it.
-     * Retried like the pending path: a reclaimer that loses a race would
-     * otherwise report an empty queue and back off with another stale
-     * reservation still sitting there.
+     * @param array<string, mixed> $row
+     * @return QueueJob|null Null if the race was lost.
      */
-    private function reclaimTimedOutJob(string $queue, int $timeout): ?QueueJob
+    private function reserveTimedOut(array $row, string $now, string $timeoutCutoff): ?QueueJob
     {
-        for ($attempt = 0; $attempt < self::CLAIM_ATTEMPTS; $attempt++) {
-            $timeoutCutoff = date('Y-m-d H:i:s', time() - $timeout);
+        $this->db->query(
+            "UPDATE queue_jobs
+            SET reserved_at = %s, attempts = attempts + 1
+            WHERE id = %i
+            AND status = %s
+            AND reserved_at <= %s",
+            $now,
+            (int) $row['id'],
+            QueueJob::STATUS_PROCESSING,
+            $timeoutCutoff
+        );
 
-            $row = $this->db->queryFirstRow(
-                "SELECT * FROM queue_jobs
-                WHERE queue = %s
-                AND status = %s
-                AND reserved_at IS NOT NULL
-                AND reserved_at <= %s
-                ORDER BY reserved_at ASC, priority DESC, id ASC
-                LIMIT 1",
-                $queue,
-                QueueJob::STATUS_PROCESSING,
-                $timeoutCutoff
-            );
-
-            if ($row === null) {
-                return null;
-            }
-
-            $now = date('Y-m-d H:i:s');
-
-            // The staleness test is repeated in the WHERE clause rather than
-            // trusting the SELECT: what makes this row claimable is its old
-            // reserved_at, so a row re-reserved in between - by its original
-            // owner finishing and the job being retried, or by another
-            // reclaimer - must stay with whoever holds it now. That fresh
-            // reserved_at is also what keeps the retry above off this row.
-            $this->db->query(
-                "UPDATE queue_jobs
-                SET reserved_at = %s, attempts = attempts + 1
-                WHERE id = %i
-                AND status = %s
-                AND reserved_at IS NOT NULL
-                AND reserved_at <= %s",
-                $now,
-                (int) $row['id'],
-                QueueJob::STATUS_PROCESSING,
-                $timeoutCutoff
-            );
-
-            if ($this->db->affectedRows() === 1) {
-                return $this->hydrateReserved($row, $now);
-            }
+        if ($this->db->affectedRows() !== 1) {
+            return null;
         }
 
-        return null;
+        return $this->hydrateReserved($row, $now);
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     * @return bool False if the job was finished or reserved again since the SELECT.
+     */
+    private function failTimedOut(array $row, string $timeoutCutoff): bool
+    {
+        $error = 'Worker stopped responding on the final attempt';
+
+        $this->db->query(
+            "UPDATE queue_jobs
+            SET status = %s, failed_at = %s, error = %s
+            WHERE id = %i
+            AND status = %s
+            AND reserved_at <= %s",
+            QueueJob::STATUS_FAILED,
+            date('Y-m-d H:i:s'),
+            $error,
+            (int) $row['id'],
+            QueueJob::STATUS_PROCESSING,
+            $timeoutCutoff
+        );
+
+        if ($this->db->affectedRows() !== 1) {
+            return false;
+        }
+
+        // Same message and context keys as WorkCommand, so that one alert covers both.
+        $this->logger->error('Job failed', [
+            'job_id' => (string) $row['id'],
+            'handler' => $row['handler'],
+            'error' => $error,
+            'attempts' => (int) $row['attempts'],
+        ]);
+
+        return true;
     }
 
     /**
@@ -189,11 +239,15 @@ class QueueJobManager extends EntityManagerBase
 
     /**
      * Mark a job as successfully completed.
+     *
+     * Clears the failure: a slow worker can finish a job already marked failed.
      */
     public function markCompleted(QueueJob $job): void
     {
         $job->status = QueueJob::STATUS_COMPLETED;
         $job->completedAt = date('Y-m-d H:i:s');
+        $job->failedAt = null;
+        $job->error = null;
         $job->save();
     }
 
