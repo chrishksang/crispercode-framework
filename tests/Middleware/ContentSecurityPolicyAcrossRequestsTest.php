@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\Middleware;
 
 use CrisperCode\Testing\MultiRequestHarness;
-use CrisperCode\Testing\WorkerStackAssertionFailed;
 use CrisperCode\Testing\WorkerStackAssertions;
 use DI\Container;
 use PHPUnit\Framework\TestCase;
@@ -15,6 +14,7 @@ use Psr\Http\Server\RequestHandlerInterface;
 use Slim\App;
 use Slim\Psr7\Response;
 use Slim\Views\Twig;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 use Tests\CrisperCode\Fixtures\WorkerModeApp;
 
 /**
@@ -199,18 +199,20 @@ class ContentSecurityPolicyAcrossRequestsTest extends TestCase
         $this->addToAssertionCount(1);
     }
 
-    public function testWorkerStackChecksReportThePolicyMiddlewareInsideTheErrorMiddleware(): void
+    public function testAddedInsideTheErrorMiddlewareItFailsEveryRequest(): void
     {
-        $checks = new WorkerStackAssertions(
-            static fn (): App => WorkerModeApp::create(cspBeforeError: true),
-            '/form',
-            '/submit'
-        );
+        $logger = new RecordingLogger();
+        $harness = new MultiRequestHarness(WorkerModeApp::create(logger: $logger, cspBeforeError: true));
 
-        $this->expectException(WorkerStackAssertionFailed::class);
-        $this->expectExceptionMessage('ContentSecurityPolicyMiddleware::class) must come after');
+        foreach (['/form', '/health'] as $uri) {
+            self::assertSame(500, $harness->get($uri)->getStatusCode());
+            self::assertStringContainsString(
+                'add(ContentSecurityPolicyMiddleware::class) has to come after',
+                (string) (end($logger->records)['context']['message'] ?? '')
+            );
+        }
 
-        $checks->assertAll();
+        $harness->close();
     }
 
     /**

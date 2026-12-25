@@ -176,7 +176,7 @@ class ThrottleEventManager extends EntityManagerBase implements EntityManagerInt
      * looks up an account must pass the account, or each spelling gets its own limit.
      *
      * The digest is unkeyed, so anyone who can read the table can test guessed addresses against it. To
-     * prevent that, normalise the address the same way and pass a keyed hexadecimal digest of it.
+     * prevent that, normalise the stored address the same way and pass a keyed hexadecimal digest of it.
      */
     public static function hashSubject(User|string|null $subject): ?string
     {

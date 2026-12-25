@@ -65,7 +65,7 @@ A liveness probe can retry once: if its query fails and `dropLostConnection()` r
 
 ## Testing the app's stack
 
-One test catches most wiring mistakes, including a missing or misplaced `RequestResetMiddleware` or `ContentSecurityPolicyMiddleware`:
+One test catches most wiring mistakes, including a missing or misplaced `RequestResetMiddleware`:
 
 ```php
 public function testStackKeepsSessionsApartUnderAWorker(): void

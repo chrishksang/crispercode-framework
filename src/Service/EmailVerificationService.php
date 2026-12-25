@@ -36,8 +36,11 @@ class EmailVerificationService
      */
     private string $appName;
 
-    private FrameworkConfig $config;
+    private string $baseUrl;
 
+    /**
+     * @throws \LogicException If no base URL is configured.
+     */
     public function __construct(
         EntityFactory $entityFactory,
         EmailVerificationTokenManager $tokenManager,
@@ -53,7 +56,8 @@ class EmailVerificationService
         $this->twig = $twig;
         $this->logger = $logger;
         $this->appName = $appName;
-        $this->config = $config;
+        // Here and not when sending, which happens only for an address that has an account and would show it
+        $this->baseUrl = $config->getBaseUrl();
     }
 
     /**
@@ -63,22 +67,13 @@ class EmailVerificationService
      * which starts with the configured base URL.
      *
      * @param User $user The user to send verification to.
-     * @return bool True if the email was sent, or was not needed because the user is verified.
-     * @throws \LogicException If no base URL is configured.
+     * @return bool True if email was sent successfully.
      */
     public function sendVerificationEmail(User $user): bool
     {
-        // Read before a token exists, so a missing setting leaves nothing behind.
-        $baseUrl = $this->config->getBaseUrl();
-
         if (!isset($user->id)) {
             $this->logger->error('Cannot send verification email: user has no ID');
             return false;
-        }
-
-        if ($user->emailVerified) {
-            $this->logger->info('Verification email not sent: already verified', ['userId' => $user->id]);
-            return true;
         }
 
         // Create verification token
@@ -86,7 +81,7 @@ class EmailVerificationService
 
         // Build verification URL
         $verificationUrl = EmailVerificationTokenManager::formatVerificationUrl(
-            $baseUrl,
+            $this->baseUrl,
             $tokenData['selector'],
             $tokenData['validator']
         );

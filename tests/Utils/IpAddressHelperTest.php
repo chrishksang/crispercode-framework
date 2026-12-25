@@ -273,7 +273,11 @@ class IpAddressHelperTest extends TestCase
         int $warnings
     ): void {
         $logger = new RecordingLogger();
-        $helper = new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp', trustedProxies: $trustedProxies), $logger);
+        $helper = new IpAddressHelper(new FrameworkConfig(
+            rootPath: '/tmp',
+            cachePath: '/nonexistent',
+            trustedProxies: $trustedProxies,
+        ), $logger);
 
         $helper->getClientIp(self::request($peer, $headers));
         $helper->getClientIp(self::request($peer, $headers));
@@ -283,6 +287,33 @@ class IpAddressHelperTest extends TestCase
             $this->assertSame('warning', $record['level']);
             $this->assertStringContainsString('TRUSTED_PROXIES', $record['message']);
             $this->assertSame(['peer' => $peer], $record['context']);
+        }
+    }
+
+    public function testAProxyThatIsNotTrustedIsReportedOnceAnHourAcrossRequests(): void
+    {
+        $cache = sys_get_temp_dir() . '/ip-helper-' . bin2hex(random_bytes(6));
+        mkdir($cache);
+        $logger = new RecordingLogger();
+        // A new helper each time, as under PHP-FPM.
+        $request = static fn (): string => (new IpAddressHelper(
+            new FrameworkConfig(rootPath: '/tmp', cachePath: $cache),
+            $logger
+        ))->getClientIp(self::request('172.18.0.1', ['X-Forwarded-For' => '203.0.113.9']));
+
+        try {
+            $request();
+            $request();
+            $this->assertCount(1, $logger->records);
+
+            [$marker] = glob($cache . '/*') ?: [''];
+            touch($marker, time() - 3601);
+            clearstatcache();
+            $request();
+            $this->assertCount(2, $logger->records);
+        } finally {
+            array_map(unlink(...), glob($cache . '/*') ?: []);
+            rmdir($cache);
         }
     }
 

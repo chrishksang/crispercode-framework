@@ -78,7 +78,7 @@ class WorkerStackAssertionsTest extends TestCase
         $checks->assertAll();
 
         // One per check, and one more on which the first check looks at the form before any failure page.
-        self::assertSame(6, $built);
+        self::assertSame(5, $built);
     }
 
     public function testTokenAcceptedInAnotherSessionIsReportedWithoutTheResetMiddleware(): void

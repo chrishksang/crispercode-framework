@@ -34,7 +34,7 @@ Use `isDevelopment()` to decide whether to relax a safeguard. `isProduction()` i
 
 Emailed links start with the configured base URL, such as `https://example.com` or `https://example.com/app`. It is never taken from the request, whose `Host` header the sender chooses.
 
-A malformed value stops the app. There is no default, in development either: without one, sending a verification email throws. To refuse to start without it, call `getBaseUrl()` in the bootstrap.
+A malformed value stops the app. There is no default, in development either: without one, `EmailVerificationService` cannot be built.
 
 ## Trusted proxies
 

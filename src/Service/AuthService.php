@@ -60,6 +60,9 @@ class AuthService
     private LoggerInterface $logger;
     private bool $requireVerifiedEmail = false;
 
+    /** In this request, which must then not go on as whoever a remember-me cookie belongs to. */
+    private bool $unverifiedSessionEnded = false;
+
     /**
      * Cached user instance for the current request.
      */
@@ -365,7 +368,7 @@ class AuthService
     public function attemptRememberMeLogin(?string $userAgent = null, ?string $ipAddress = null): bool
     {
         $cookieValue = $_COOKIE[RememberTokenManager::COOKIE_NAME] ?? null;
-        if ($cookieValue === null) {
+        if ($cookieValue === null || $this->unverifiedSessionEnded) {
             return false;
         }
 
@@ -460,6 +463,10 @@ class AuthService
             return $user;
         }
 
+        // Before anything else, which may ask for the user again
+        $this->currentUser = null;
+        $this->unverifiedSessionEnded = true;
+
         $this->logger->info('Session ended: email not verified', ['user_id' => $user->id]);
         $this->endUnverifiedSession();
 
@@ -468,7 +475,7 @@ class AuthService
 
     private function endUnverifiedSession(): void
     {
-        if (!headers_sent()) {
+        if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
             $this->logout();
 
             return;
@@ -480,8 +487,6 @@ class AuthService
             $this->rememberTokenManager->revokeToken($series);
         }
         $this->clearSessionData();
-        $this->currentUser = null;
-        $this->userLoaded = true;
     }
 
     private function loadUser(): ?User
@@ -814,5 +819,6 @@ class AuthService
     {
         $this->currentUser = null;
         $this->userLoaded = false;
+        $this->unverifiedSessionEnded = false;
     }
 }

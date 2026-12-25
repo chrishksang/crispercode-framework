@@ -29,12 +29,14 @@ class IpAddressHelper
 
     private ?string $clientIpHeader;
 
+    private readonly string $warningMarker;
     private bool $warned = false;
 
     public function __construct(FrameworkConfig $config, private readonly LoggerInterface $logger)
     {
         $this->trustedProxies = $config->getTrustedProxies();
         $this->clientIpHeader = $config->getClientIpHeader();
+        $this->warningMarker = $config->getCachePath() . '/untrusted-proxy-warning';
     }
 
     /**
@@ -119,7 +121,7 @@ class IpAddressHelper
 
     /**
      * Only for a peer on a private network, which is where a proxy is; from anywhere else the header is
-     * a stranger's. Once per instance, as every request through that proxy would repeat it.
+     * a stranger's. Every request through that proxy would repeat it, so once an hour is enough.
      */
     private function warnOfUntrustedProxy(ServerRequestInterface $request, string $peer): void
     {
@@ -129,6 +131,12 @@ class IpAddressHelper
         }
 
         $this->warned = true;
+        // A file, because under PHP-FPM nothing else outlives the request. Without a cache directory, it repeats.
+        if ((int) @filemtime($this->warningMarker) > time() - 3600) {
+            return;
+        }
+        @touch($this->warningMarker);
+
         $this->logger->warning(
             'X-Forwarded-For was ignored, as its sender is not a trusted proxy. If it is this app\'s proxy, add it to'
             . ' trustedProxies (TRUSTED_PROXIES): until then all visitors share its address and one login lockout.',

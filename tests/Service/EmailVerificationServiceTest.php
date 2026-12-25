@@ -12,6 +12,7 @@ use CrisperCode\EntityManager\EmailVerificationTokenManager;
 use CrisperCode\Service\Email\EmailServiceInterface;
 use CrisperCode\Service\EmailVerificationService;
 use PHPUnit\Framework\MockObject\MockObject;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Slim\Views\Twig;
@@ -158,40 +159,26 @@ class EmailVerificationServiceTest extends TestCase
         $this->assertSame(['user'], $names($send));
     }
 
-    public function testAVerifiedUserIsSentNothing(): void
-    {
-        $user = $this->unverifiedUser();
-        $user->emailVerified = true;
-
-        $this->tokenManagerMock->expects($this->never())->method('createToken');
-        $this->emailServiceMock->expects($this->never())->method('send');
-
-        $this->assertTrue($this->service->sendVerificationEmail($user));
-    }
-
-    public function testSendWithoutABaseUrlThrowsBeforeCreatingAToken(): void
+    /**
+     * Not only when an email is sent: a page that fails for registered addresses alone shows which those are.
+     */
+    #[DataProvider('environments')]
+    public function testTheServiceCannotBeBuiltWithoutABaseUrl(string $environment): void
     {
         $_SERVER['HTTP_HOST'] = 'evil.example';
-        $service = $this->serviceWith(new FrameworkConfig(rootPath: '/tmp', environment: 'production'));
-
-        $this->tokenManagerMock->expects($this->never())->method('createToken');
-        $this->emailServiceMock->expects($this->never())->method('send');
 
         $this->expectException(\LogicException::class);
 
-        $service->sendVerificationEmail($this->unverifiedUser());
+        $this->serviceWith(new FrameworkConfig(rootPath: '/tmp', environment: $environment));
     }
 
-    public function testSendWithoutABaseUrlThrowsInDevelopmentToo(): void
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function environments(): iterable
     {
-        $_SERVER['HTTP_HOST'] = 'localhost:8182';
-        $service = $this->serviceWith(new FrameworkConfig(rootPath: '/tmp', environment: 'development'));
-
-        $this->emailServiceMock->expects($this->never())->method('send');
-
-        $this->expectException(\LogicException::class);
-
-        $service->sendVerificationEmail($this->unverifiedUser());
+        yield 'production' => ['production'];
+        yield 'development' => ['development'];
     }
 
     public function testSendVerificationEmailCreatesTokenAndSendsEmail(): void

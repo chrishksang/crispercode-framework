@@ -12,7 +12,7 @@ For changes in earlier 0.5.x versions, see the [releases](https://github.com/chr
 | sets `ENVIRONMENT` | Use `production`, `staging`, `test` or `development`, exactly | The app does not start |
 | is served over plain HTTP, as in local development | Set `ENVIRONMENT=development` | Nobody stays logged in |
 | runs as `staging` | Give it a writable cache directory, cleared on deploy: templates are now cached as in production | Every page fails, or old templates are served |
-| sends verification emails, or already has a `BASE_URL` | Set [`BASE_URL`](docs/configuration.md#base-url), in development too | Sending throws. A malformed value stops the app |
+| sends verification emails, or already has a `BASE_URL` | Set [`BASE_URL`](docs/configuration.md#base-url), in development too | Pages that use `EmailVerificationService` fail. A malformed value stops the app |
 | uses `SesEmailService` or the AWS SDK | `composer require aws/aws-sdk-php:^3.371.4` | The service cannot be built: `Class "Aws\Ses\SesClient" not found` |
 
 `ENVIRONMENT` is now also read with `getenv()`. An app that ran as `production` because the variable was visible only there takes its real value. The other variables are read only from `$_ENV` and `$_SERVER`. An app that builds `FrameworkConfig` itself has to pass `trustedProxies`, `clientIpHeader` and `baseUrl`.

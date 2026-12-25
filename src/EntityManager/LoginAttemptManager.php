@@ -223,11 +223,6 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     #[\Deprecated('it counts logins; use ThrottleEventManager::getRecentCount()', '0.6.0')]
     public function getRecentRegistrationCount(string $ipAddress, int $minutes = 60): int
     {
-        return $this->countAttemptsFrom($ipAddress, $minutes);
-    }
-
-    private function countAttemptsFrom(string $ipAddress, int $minutes): int
-    {
         $cutoff = date('Y-m-d H:i:s', time() - ($minutes * 60));
 
         return (int) $this->db->queryFirstField(
@@ -248,7 +243,7 @@ class LoginAttemptManager extends EntityManagerBase implements EntityManagerInte
     #[\Deprecated('it counts logins; use ThrottleEventManager::recordIfAllowed()', '0.6.0')]
     public function isRegistrationAllowed(string $ipAddress): bool
     {
-        return $this->countAttemptsFrom($ipAddress, 60) < 5;
+        return $this->getRecentRegistrationCount($ipAddress, 60) < 5;
     }
 
     /**

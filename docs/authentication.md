@@ -57,7 +57,7 @@ $allowed = $throttleEvents->recordIfAllowed(
     $user ?? $email,
     maxEventsPerSubject: 3,
 );
-if ($allowed && $user !== null) {
+if ($allowed && $user !== null && !$user->emailVerified) {
     $emailVerification->sendVerificationEmail($user);
 }
 // Same answer to the visitor in every case.
@@ -68,7 +68,7 @@ if ($allowed && $user !== null) {
 - Simultaneous requests cannot overshoot a limit on MySQL and MariaDB, where a named lock is held for each kind of action. On SQLite and PostgreSQL they can.
 - A request that waits more than two seconds for the lock is refused, and a warning is logged.
 - It cannot be used inside a transaction, or on a connection with autocommit off.
-- Emails are stored as a plain SHA-256 digest, so anyone who can read the table can test guesses against it. To prevent that, pass `hash_hmac('sha256', strtolower(trim($email)), $key)` in place of the email.
+- Emails are stored as a plain SHA-256 digest, so anyone who can read the table can test guesses against it. To prevent that, pass `hash_hmac('sha256', strtolower(trim($user?->email ?? $email)), $key)` as the subject, with `$user` found as above.
 
 ## Cleaning up
 

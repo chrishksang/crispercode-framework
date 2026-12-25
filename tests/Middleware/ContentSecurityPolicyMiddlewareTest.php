@@ -6,6 +6,7 @@ namespace Tests\CrisperCode\Middleware;
 
 use Closure;
 use CrisperCode\Middleware\ContentSecurityPolicyMiddleware;
+use CrisperCode\Middleware\ErrorMiddleware;
 use CrisperCode\Security\ContentSecurityPolicy;
 use InvalidArgumentException;
 use LogicException;
@@ -333,6 +334,20 @@ class ContentSecurityPolicyMiddlewareTest extends TestCase
             self::assertStringContainsString('TwigFactory', $e->getMessage());
             self::assertInstanceOf(LogicException::class, $e->getPrevious());
         }
+    }
+
+    public function testARequestHandledInsideAnotherIsNotTakenForAWrongOrder(): void
+    {
+        $middleware = new ContentSecurityPolicyMiddleware($this->twig);
+
+        $response = $this->send($middleware, function (ServerRequestInterface $request) use ($middleware) {
+            $handler = $this->createStub(RequestHandlerInterface::class);
+            $handler->method('handle')->willReturn(new Response());
+
+            return $middleware->process($request->withAttribute(ErrorMiddleware::REQUEST_ATTRIBUTE, true), $handler);
+        });
+
+        self::assertTrue($response->hasHeader(self::ENFORCE));
     }
 
     /**

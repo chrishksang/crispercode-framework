@@ -85,4 +85,4 @@ Cookies, query strings, the client IP from `REMOTE_ADDR` and bound database valu
 - exception messages, unfiltered;
 - with logs on, each log record's context, unfiltered.
 
-`SentrySetup::init()` takes no extra options. To send less, change `data_collection` (`http_headers`, `stack_frame_variables`) in the array from `SentryConfig::toOptions()` and call `\Sentry\init()` with it. Skip that call when there is no DSN, and catch what a malformed one throws.
+`SentrySetup::init()` takes no extra options. To send less, do what it does yourself: if there is a DSN, call `TraceArguments::hideWhereDeployed($environment)`, then `\Sentry\init()` with the array from `SentryConfig::toOptions()`, changing its `data_collection` (`http_headers`, `stack_frame_variables`).
