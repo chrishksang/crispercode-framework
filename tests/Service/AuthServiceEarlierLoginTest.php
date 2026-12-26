@@ -5,17 +5,24 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\Service;
 
 use Closure;
+use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\LoginAttemptManager;
 use CrisperCode\EntityManager\RememberTokenManager;
+use CrisperCode\Middleware\AuthMiddleware;
+use CrisperCode\Sentry\TracedAuthService;
+use CrisperCode\Utils\IpAddressHelper;
 use MeekroDB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Psr\Http\Server\RequestHandlerInterface;
 use Psr\Log\AbstractLogger;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
 use RuntimeException;
+use Slim\Psr7\Factory\ResponseFactory;
+use Slim\Psr7\Factory\ServerRequestFactory;
 use TestDataFactory;
 use Tests\CrisperCode\Fixtures\CookieRecordingAuthService;
 
@@ -212,6 +219,67 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->logIn($authService, true, false);
 
         $this->assertTrue($authService->isLoggedIn());
+    }
+
+    /** PHP turns a cookie named remember_me[] into an array. */
+    public function testTheMiddlewareTreatsACookieThatIsNotAStringAsNoLogin(): void
+    {
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = ['x'];
+        $middleware = new AuthMiddleware(
+            $this->authService(),
+            new ResponseFactory(),
+            new IpAddressHelper(new FrameworkConfig(rootPath: '/tmp'), new NullLogger())
+        );
+        $handler = $this->createMock(RequestHandlerInterface::class);
+        $handler->expects($this->never())->method('handle');
+
+        $response = $middleware((new ServerRequestFactory())->createServerRequest('GET', '/me'), $handler);
+
+        $this->assertSame(302, $response->getStatusCode());
+        $this->assertSame('/login', $response->getHeaderLine('Location'));
+    }
+
+    public function testTheTracedServiceTreatsACookieThatIsNotAStringAsNoLogin(): void
+    {
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = ['x'];
+        $authService = new TracedAuthService(
+            $this->entityFactory,
+            new LoginAttemptManager($this->db, $this->entityFactory),
+            $this->tokens,
+            new NullLogger()
+        );
+
+        $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+    }
+
+    public function testLoggingInAndOutWorksWithACookieThatIsNotAString(): void
+    {
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = ['x'];
+        $authService = $this->authService();
+
+        $this->logIn($authService, true, false);
+        $this->assertTrue($authService->isLoggedIn());
+        $this->logIn($authService, false, true);
+        $this->assertSame(1, $this->tokenCount());
+        $authService->logout();
+
+        $this->assertNoSession($authService);
+        $this->assertSame(0, $this->tokenCount());
+    }
+
+    public function testAFailedLoginReportsItsOwnExceptionWithACookieThatIsNotAString(): void
+    {
+        $_COOKIE[RememberTokenManager::COOKIE_NAME] = ['x'];
+        $authService = $this->authService($this->loggerFailingOn('Login successful'));
+
+        try {
+            $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP);
+            $this->fail('The login was expected to throw.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('log failed', $e->getMessage());
+        }
+
+        $this->assertNoSession($authService);
     }
 
     /**

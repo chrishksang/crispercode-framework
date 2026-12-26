@@ -323,6 +323,9 @@ class AuthService
         )));
     }
 
+    /**
+     * Null also when it is not a string: a cookie named remember_me[] arrives as an array.
+     */
     private function presentedCookie(): ?string
     {
         $cookieValue = $_COOKIE[RememberTokenManager::COOKIE_NAME] ?? null;
@@ -448,7 +451,7 @@ class AuthService
      */
     public function attemptRememberMeLogin(?string $userAgent = null, ?string $ipAddress = null): bool
     {
-        $cookieValue = $_COOKIE[RememberTokenManager::COOKIE_NAME] ?? null;
+        $cookieValue = $this->presentedCookie();
         if ($cookieValue === null || $cookieValue === $this->spentCookie) {
             return false;
         }
