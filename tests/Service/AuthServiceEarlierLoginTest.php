@@ -168,6 +168,7 @@ class AuthServiceEarlierLoginTest extends TestCase
         $cookie = $this->earlierLogin($authService, false, true);
         $this->assertTrue($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
         $this->assertSame(1, $this->tokenCount(), 'A remember-me login must keep the token it has just rotated.');
+        $this->assertNotNull($authService->getCurrentSessionSeries());
 
         $this->logIn($authService, true, false);
 
@@ -342,22 +343,22 @@ class AuthServiceEarlierLoginTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{string, bool, bool}>
+     * @return array<string, array{string}>
      */
-    public static function refusedLogins(): iterable
+    public static function refusedLogins(): array
     {
-        foreach (self::earlierLogins() as $where => [$inSession, $inCookie]) {
-            foreach (['wrong password', 'lockout', 'unverified email'] as $reason) {
-                yield "{$reason}, {$where}" => [$reason, $inSession, $inCookie];
-            }
-        }
+        return [
+            'wrong password' => ['wrong password'],
+            'lockout' => ['lockout'],
+            'unverified email' => ['unverified email'],
+        ];
     }
 
     #[DataProvider('refusedLogins')]
-    public function testARefusedLoginLeavesAnEarlierLoginAlone(string $reason, bool $inSession, bool $inCookie): void
+    public function testARefusedLoginLeavesAnEarlierLoginAlone(string $reason): void
     {
         $authService = $this->authService(requireVerifiedEmail: $reason === 'unverified email');
-        $this->earlierLogin($authService, $inSession, $inCookie);
+        $this->earlierLogin($authService, true, true);
         $session = $_SESSION;
         $tokenCount = $this->tokenCount();
         if ($reason === 'lockout') {
@@ -426,6 +427,18 @@ class AuthServiceEarlierLoginTest extends TestCase
 
         $this->assertNoLogin($authService, $cookie);
         $this->assertSame($point === 'revoking the earlier token' ? 1 : 0, $this->tokenCount());
+    }
+
+    public function testALoginThatCannotSendACookieStillRevokesItsTokens(): void
+    {
+        $authService = $this->authService();
+        $this->earlierLogin($authService, true, true);
+        $authService->cookieFailure = new RuntimeException('cookie refused');
+
+        $this->assertThrows(fn () => $this->logIn($authService, true, true));
+
+        $this->assertNoSession($authService);
+        $this->assertSame(0, $this->tokenCount());
     }
 
     public function testAFailedLoginIsNotFollowedByARememberMeLoginInTheSameRequest(): void

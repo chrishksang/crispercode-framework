@@ -17,7 +17,7 @@ PHP does not inherit `#[\SensitiveParameter]`: repeat it when you override a met
 
 ## Earlier logins in the same browser
 
-A successful login, `login()` included, replaces whatever login the browser had. Pass `$rememberMe` again for a user who should stay remembered, even if they were already logged in.
+A successful login, `login()` included, replaces any login the browser had. Pass `$rememberMe` again for a user who should stay remembered.
 
 Call `logout()` before `session_write_close()`, or the next request is still logged in. `logout(true)` revokes the user's remember-me tokens on every device, but sessions already open elsewhere last up to 24 hours after their login.
 

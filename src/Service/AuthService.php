@@ -314,8 +314,7 @@ class AuthService
     }
 
     /**
-     * The session's and the cookie's, which can differ. The cookie's token needs no check: a series is
-     * as hard to guess.
+     * The cookie's token needs no check: a series is as hard to guess.
      *
      * @return list<string>
      */
