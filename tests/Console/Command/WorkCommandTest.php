@@ -57,6 +57,53 @@ class WorkCommandTest extends TestCase
         }
     }
 
+    public function testOnceExitsWhenTheQueueIsEmpty(): void
+    {
+        $backend = $this->createMock(QueueBackendInterface::class);
+        $backend->expects($this->once())->method('claim')->with('default', 60)->willReturn(null);
+
+        $command = new WorkCommand(
+            $backend,
+            new RecordingLogger(),
+            $this->createMock(ContainerInterface::class)
+        );
+        $tester = new CommandTester($command);
+
+        $this->assertSame('queue:work', $command->getName());
+        $this->assertSame(Command::SUCCESS, $tester->execute(['--once' => true, '--sleep' => 0, '--max-sleep' => 0]));
+        $this->assertStringContainsString('No jobs available. Exiting.', $tester->getDisplay());
+    }
+
+    public function testOnceRunsASingleJobFromTheGivenQueue(): void
+    {
+        $handler = new class implements JobHandlerInterface {
+            /** @var list<array<string, mixed>> */
+            public array $handled = [];
+
+            public function handle(array $payload): void
+            {
+                $this->handled[] = $payload;
+            }
+        };
+
+        $job = new QueueJobData('7', 'mail', $handler::class, ['note' => 7], 1, 3);
+        $backend = $this->createMock(QueueBackendInterface::class);
+        $backend->expects($this->once())->method('claim')->with('mail', 90)->willReturn($job);
+        $backend->expects($this->once())->method('complete')->with($job)->willReturn(true);
+        $backend->expects($this->never())->method('fail');
+
+        $container = $this->createMock(ContainerInterface::class);
+        $container->method('has')->with($handler::class)->willReturn(true);
+        $container->method('get')->with($handler::class)->willReturn($handler);
+
+        $tester = new CommandTester(new WorkCommand($backend, new RecordingLogger(), $container));
+
+        $this->assertSame(Command::SUCCESS, $tester->execute(['queue' => 'mail', '--once' => true, '--timeout' => 90]));
+        $this->assertSame([['note' => 7]], $handler->handled);
+        $this->assertStringContainsString('Processing job 7', $tester->getDisplay());
+        $this->assertStringContainsString('Job 7 completed', $tester->getDisplay());
+    }
+
     /**
      * @return array<string, array{\Throwable}>
      */
@@ -103,6 +150,7 @@ class WorkCommandTest extends TestCase
         $tester = new CommandTester(new WorkCommand($backend, $logger, $container));
 
         $this->assertSame(Command::SUCCESS, $tester->execute(['--once' => true]));
+        $this->assertStringContainsString('Job 7 failed: broken', $tester->getDisplay());
     }
 
     /**

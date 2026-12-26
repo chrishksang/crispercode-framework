@@ -10,6 +10,7 @@ use CrisperCode\Entity\QueueJob;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\QueueJobManager;
 use CrisperCode\Queue\Backend\DatabaseQueueBackend;
+use CrisperCode\Queue\QueueStats;
 use MeekroDB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -431,6 +432,7 @@ class QueueJobManagerTest extends TestCase
         $this->assertSame($failed, $this->row($id));
 
         $this->assertTrue($backend->complete($slow));
+        $this->assertFalse($backend->complete($slow));
 
         $row = $this->row($id);
         $this->assertSame(QueueJob::STATUS_COMPLETED, $row['status']);
@@ -647,6 +649,114 @@ class QueueJobManagerTest extends TestCase
         $this->assertNull($row['reserved_at']);
         $this->assertSame('earlier attempt', $row['error']);
         $this->assertEqualsWithDelta(time() + 300, strtotime($row['available_at']), 2);
+    }
+
+    /**
+     * @param callable(QueueJobManager, QueueJob): bool $finish
+     */
+    #[DataProvider('finishedJobProvider')]
+    public function testAFinishedJobMatchesItsRowAndCountsNoFurtherAttempt(callable $finish, int $maxAttempts): void
+    {
+        $id = $this->pushJob('default', ['max_attempts' => $maxAttempts]);
+        $job = $this->manager->claimNextJob('default');
+        $this->assertNotNull($job);
+
+        $this->assertTrue($finish($this->manager, $job));
+
+        $row = $this->row($id);
+        $this->assertSame(1, (int) $row['attempts']);
+        $this->assertSame([
+            'status' => $row['status'],
+            'attempts' => 1,
+            'available_at' => $row['available_at'],
+            'reserved_at' => $row['reserved_at'],
+            'completed_at' => $row['completed_at'],
+            'failed_at' => $row['failed_at'],
+            'error' => $row['error'],
+        ], [
+            'status' => $job->status,
+            'attempts' => $job->attempts,
+            'available_at' => $job->availableAt,
+            'reserved_at' => $job->reservedAt,
+            'completed_at' => $job->completedAt,
+            'failed_at' => $job->failedAt,
+            'error' => $job->error,
+        ]);
+    }
+
+    /**
+     * @return array<string, array{callable(QueueJobManager, QueueJob): bool, int}>
+     */
+    public static function finishedJobProvider(): array
+    {
+        $finish = self::finishProvider();
+
+        return [
+            'complete' => [...$finish['complete'], 3],
+            'fail with attempts left' => [...$finish['fail'], 3],
+            'fail on the last attempt' => [...$finish['fail'], 1],
+            'release' => [...$finish['release'], 3],
+        ];
+    }
+
+    public function testStatsCountOneQueueByStatus(): void
+    {
+        $counts = [
+            QueueJob::STATUS_PENDING => 1,
+            QueueJob::STATUS_PROCESSING => 2,
+            QueueJob::STATUS_COMPLETED => 3,
+            QueueJob::STATUS_FAILED => 4,
+        ];
+        foreach ($counts as $status => $count) {
+            $this->pushJob('other', ['status' => $status]);
+            for ($i = 0; $i < $count; $i++) {
+                $this->pushJob('default', ['status' => $status]);
+            }
+        }
+
+        $stats = (new DatabaseQueueBackend($this->manager, $this->db))->getStats('default');
+
+        $this->assertEquals(new QueueStats(pending: 1, processing: 2, completed: 3, failed: 4), $stats);
+        $this->assertSame(10, $stats->total());
+    }
+
+    /**
+     * SUM() over no rows is NULL, not 0.
+     */
+    public function testStatsOfAnEmptyQueueAreZero(): void
+    {
+        $this->pushJob('other');
+
+        $this->assertSame(
+            ['pending' => 0, 'processing' => 0, 'completed' => 0, 'failed' => 0],
+            $this->manager->getStats('default')
+        );
+    }
+
+    /**
+     * Age counts from when a job finished, and an unfinished job is never too old.
+     */
+    public function testPruneDeletesOnlyJobsThatFinishedBeforeTheCutoff(): void
+    {
+        $old = date('Y-m-d H:i:s', time() - 7200);
+        $recent = date('Y-m-d H:i:s', time() - 1800);
+        $completed = ['status' => QueueJob::STATUS_COMPLETED, 'created_at' => $old];
+        $failed = ['status' => QueueJob::STATUS_FAILED, 'created_at' => $old];
+
+        $this->pushJob('default', ['completed_at' => $old] + $completed);
+        $this->pushJob('other', ['completed_at' => $old] + $completed);
+        $this->pushJob('default', ['failed_at' => $old] + $failed);
+        $kept = [
+            $this->pushJob('default', ['completed_at' => $recent] + $completed),
+            $this->pushJob('default', ['failed_at' => $recent] + $failed),
+            $this->pushJob('default', ['created_at' => $old, 'available_at' => $old]),
+            $this->pushTimedOutJob(['created_at' => $old, 'reserved_at' => $old]),
+        ];
+
+        $this->assertSame(3, (new DatabaseQueueBackend($this->manager, $this->db))->prune(3600));
+
+        $left = $this->db->queryFirstColumn('SELECT id FROM queue_jobs ORDER BY id');
+        $this->assertSame($kept, array_map(intval(...), $left));
     }
 
     /**
