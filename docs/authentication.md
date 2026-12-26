@@ -15,6 +15,22 @@ An IPv6 client is counted by its /64 network, because one subscriber can use any
 
 PHP does not inherit `#[\SensitiveParameter]`: repeat it when you override a method that has it or implement `EmailServiceInterface`.
 
+## Earlier logins in the same browser
+
+A successful login replaces whatever login the browser had. Without "remember me" it is no longer remembered, even if the same user logs in again. This goes for `login()` too: pass `$rememberMe` when calling it for a user who should stay remembered.
+
+A refused login leaves an earlier one alone. If `attemptLogin()` or `login()` throws, nobody is logged in.
+
+`logout()` ends the login in this browser even if it throws. An exception means that tokens may not have been revoked, so after `logout(true)` do not tell the user that other devices are logged out:
+
+```php
+try {
+    $authService->logout(true);
+} catch (\Throwable $e) {
+    // Logged out here; other devices may still be logged in.
+}
+```
+
 ## Requiring a verified email
 
 By default an unverified user can log in. To refuse them:

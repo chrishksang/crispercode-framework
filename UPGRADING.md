@@ -1,5 +1,13 @@
 # Upgrading
 
+## From 0.6.0 to 0.6.1
+
+Nothing has to change to deploy it. Check the app if it does one of these:
+
+- **Calls `login()` for a user who is already logged in**, as after a password change. Without `$rememberMe` the browser is no longer remembered. To keep it, pass `$authService->getCurrentSessionSeries() !== null`.
+- **Catches exceptions from `attemptLogin()` or `login()`.** An earlier login in that browser is now always gone, its remember-me cookie included.
+- **Catches exceptions from `logout()`.** The user is now logged out in that browser, but [tokens may not have been revoked](docs/authentication.md#earlier-logins-in-the-same-browser).
+
 ## From 0.5.5 to 0.6.0
 
 For changes in earlier 0.5.x versions, see the [releases](https://github.com/chrishksang/crispercode-framework/releases).
