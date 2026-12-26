@@ -21,15 +21,11 @@ A successful login replaces whatever login the browser had. Without "remember me
 
 A refused login leaves an earlier one alone. If `attemptLogin()` or `login()` throws, nobody is logged in.
 
-`logout()` ends the login in this browser even if it throws. An exception means that tokens may not have been revoked, so after `logout(true)` do not tell the user that other devices are logged out:
+`logout()` needs an active session, so call it before `session_write_close()`. In a closed session it revokes the tokens and logs a warning, but the next request is still logged in.
 
-```php
-try {
-    $authService->logout(true);
-} catch (\Throwable $e) {
-    // Logged out here; other devices may still be logged in.
-}
-```
+In an active session it ends the login in this browser even if it throws. An exception means that remember-me tokens may not have been revoked.
+
+`logout(true)` revokes the user's remember-me tokens on every device, but does not end sessions already open on other devices, which last up to 24 hours after their login.
 
 ## Requiring a verified email
 

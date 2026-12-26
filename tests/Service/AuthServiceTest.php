@@ -339,7 +339,7 @@ class AuthServiceTest extends TestCase
 
     public function testAttemptRememberMeLoginRestoresEncryptionKey(): void
     {
-        $series = 'test-series';
+        $series = str_repeat('a', 64);
         $token = 'test-token';
         $encryptionKey = 'restored-encryption-key-12345678';
         $cookieValue = base64_encode($series . ':' . $token);
@@ -375,7 +375,7 @@ class AuthServiceTest extends TestCase
 
     public function testAttemptRememberMeLoginWithNullEncryptionKey(): void
     {
-        $series = 'test-series';
+        $series = str_repeat('a', 64);
         $token = 'test-token';
         $cookieValue = base64_encode($series . ':' . $token);
 
@@ -530,7 +530,7 @@ class AuthServiceTest extends TestCase
 
     public function testAttemptRememberMeLoginWithoutStoredKeyDropsStaleSessionKey(): void
     {
-        $cookieValue = base64_encode('test-series:test-token');
+        $cookieValue = base64_encode(str_repeat('a', 64) . ':test-token');
         $_COOKIE[RememberTokenManager::COOKIE_NAME] = $cookieValue;
 
         // A key left behind in this session by a previous login.

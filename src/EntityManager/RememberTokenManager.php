@@ -330,6 +330,8 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
     /**
      * Parses a cookie value into series and token.
      *
+     * Any visitor can send any bytes, so only a series createToken() could have made gets as far as a query.
+     *
      * @param string $cookieValue The raw cookie value.
      * @return array{series: string, token: string}|null Parsed values or null if invalid.
      */
@@ -341,7 +343,7 @@ class RememberTokenManager extends EntityManagerBase implements EntityManagerInt
         }
 
         $parts = explode(':', $decoded, 2);
-        if (count($parts) !== 2) {
+        if (count($parts) !== 2 || preg_match('/\A[0-9a-f]{64}\z/', $parts[0]) !== 1) {
             return null;
         }
 

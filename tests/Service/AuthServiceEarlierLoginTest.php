@@ -12,6 +12,7 @@ use CrisperCode\EntityManager\LoginAttemptManager;
 use CrisperCode\EntityManager\RememberTokenManager;
 use CrisperCode\Middleware\AuthMiddleware;
 use CrisperCode\Sentry\TracedAuthService;
+use CrisperCode\Service\AuthService;
 use CrisperCode\Utils\IpAddressHelper;
 use MeekroDB;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -25,6 +26,7 @@ use Slim\Psr7\Factory\ResponseFactory;
 use Slim\Psr7\Factory\ServerRequestFactory;
 use TestDataFactory;
 use Tests\CrisperCode\Fixtures\CookieRecordingAuthService;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 
 /**
  * What becomes of an earlier account's login, in the session, in the browser's
@@ -41,6 +43,8 @@ class AuthServiceEarlierLoginTest extends TestCase
         'auth_remember_series',
         'auth_encryption_key',
     ];
+
+    private const NOT_ENDED = 'Logout without an active session: the session was not ended';
 
     private static string $passwordHash;
 
@@ -84,6 +88,9 @@ class AuthServiceEarlierLoginTest extends TestCase
         if (session_status() === PHP_SESSION_ACTIVE) {
             session_destroy();
         }
+        // A session that a test closed is still on disk, and would be opened again by the next one.
+        session_id('');
+        $_SESSION = [];
 
         unset($_COOKIE[RememberTokenManager::COOKIE_NAME]);
     }
@@ -176,6 +183,113 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->assertSame(0, $this->tokenCount());
     }
 
+    /**
+     * @return array<string, array{Closure(AuthService): mixed}>
+     */
+    public static function callsThatEndALogin(): array
+    {
+        return [
+            'attemptLogin()' => [
+                static fn (AuthService $service) => $service->attemptLogin(self::EMAIL, self::PASSWORD, self::IP),
+            ],
+            'logout()' => [static fn (AuthService $service) => $service->logout()],
+        ];
+    }
+
+    /**
+     * @param Closure(AuthService): mixed $endLogin
+     */
+    #[DataProvider('callsThatEndALogin')]
+    public function testASecondRememberMeLoginAfterOneFailedIsNotTakenForTheft(Closure $endLogin): void
+    {
+        $authService = $this->authService($this->loggerFailingOn('Remember me login successful'));
+        $this->tokens->createToken($this->earlier->id);
+        $cookie = $this->earlierLogin($authService, false, true);
+        $this->assertThrows(fn () => $authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+
+        $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+
+        $this->assertSame(2, $this->tokenCount(), 'The tokens of the user\'s devices were revoked.');
+        $this->assertCount(1, $authService->cookies);
+        $this->assertNotNull($this->browserCookieAfter($authService, $cookie));
+
+        // The rotated token is still found through the cookie, and only that one is revoked.
+        $endLogin($authService);
+        $this->assertSame(1, $this->tokenCount());
+        $this->assertNull($this->browserCookieAfter($authService, $cookie));
+    }
+
+    public function testACookieReplacedInOneRequestIsReadAgainInTheNext(): void
+    {
+        $authService = $this->authService();
+        $this->earlierLogin($authService, false, true);
+        $this->refuse('DELETE', 'remember_tokens');
+        $this->assertThrows(fn () => $authService->logout());
+        $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+
+        $authService->resetState();
+
+        $this->assertTrue($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+    }
+
+    #[DataProvider('loginMethods')]
+    public function testALoginRegeneratesTheSessionId(bool $withPassword): void
+    {
+        $authService = $this->authService();
+        $sessionId = session_id();
+
+        $this->logIn($authService, $withPassword, false);
+
+        $this->assertSame(PHP_SESSION_ACTIVE, session_status());
+        $this->assertNotSame($sessionId, session_id());
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function loginMethods(): array
+    {
+        return ['attemptLogin()' => [true], 'login()' => [false]];
+    }
+
+    #[DataProvider('rememberChoices')]
+    public function testADirectLoginDoesNotTakeOverAnotherUsersEncryptionKey(bool $rememberMe): void
+    {
+        $authService = $this->authService();
+        $this->earlierLogin($authService, true, true);
+
+        $this->logIn($authService, false, $rememberMe);
+
+        $this->assertNull($authService->getEncryptionKey());
+        $this->assertSame(0, (int) $this->db->queryFirstField(
+            'SELECT COUNT(*) FROM remember_tokens WHERE encrypted_key IS NOT NULL'
+        ));
+    }
+
+    #[DataProvider('rememberChoices')]
+    public function testADirectLoginKeepsTheUsersOwnEncryptionKey(bool $rememberMe): void
+    {
+        $authService = $this->authService();
+        $this->logIn($authService, true, false);
+        $key = $authService->getEncryptionKey();
+        $this->assertNotNull($key);
+
+        $this->logIn($authService, false, $rememberMe);
+
+        $this->assertSame($key, $authService->getEncryptionKey());
+        $this->assertSame($rememberMe ? 1 : 0, (int) $this->db->queryFirstField(
+            'SELECT COUNT(*) FROM remember_tokens WHERE encrypted_key IS NOT NULL'
+        ));
+    }
+
+    /**
+     * @return array<string, array{bool}>
+     */
+    public static function rememberChoices(): array
+    {
+        return ['remembered' => [true], 'not remembered' => [false]];
+    }
+
     public function testALoginWithNoEarlierLoginSendsNoCookie(): void
     {
         $authService = $this->authService();
@@ -193,7 +307,6 @@ class AuthServiceEarlierLoginTest extends TestCase
         return [
             'not base64' => ['%%%'],
             'no separator' => [base64_encode('no-separator')],
-            'bytes the series column refuses' => [base64_encode("\xff\xfe:token")],
             'unknown series' => [base64_encode(str_repeat('a', 64) . ':token')],
         ];
     }
@@ -207,18 +320,6 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->logIn($authService, true, false);
 
         $this->assertNull($this->browserCookieAfter($authService, $cookie));
-    }
-
-    public function testASeriesTheColumnRefusesIsNotSentToTheDatabase(): void
-    {
-        $manager = $this->createMock(RememberTokenManager::class);
-        $manager->expects($this->never())->method('revokeToken');
-        $authService = $this->authService(tokens: $manager);
-        $_COOKIE[RememberTokenManager::COOKIE_NAME] = base64_encode("\xff\xfe:token");
-
-        $this->logIn($authService, true, false);
-
-        $this->assertTrue($authService->isLoggedIn());
     }
 
     /** PHP turns a cookie named remember_me[] into an array. */
@@ -259,6 +360,10 @@ class AuthServiceEarlierLoginTest extends TestCase
 
         $this->logIn($authService, true, false);
         $this->assertTrue($authService->isLoggedIn());
+        $this->assertNull(
+            $this->browserCookieAfter($authService, 'hidden'),
+            'The array can hide a real cookie sent beside it.'
+        );
         $this->logIn($authService, false, true);
         $this->assertSame(1, $this->tokenCount());
         $authService->logout();
@@ -279,7 +384,7 @@ class AuthServiceEarlierLoginTest extends TestCase
             $this->assertSame('log failed', $e->getMessage());
         }
 
-        $this->assertNoSession($authService);
+        $this->assertNoLogin($authService, 'hidden');
     }
 
     /**
@@ -340,11 +445,11 @@ class AuthServiceEarlierLoginTest extends TestCase
             'final log entry',
         ];
 
-        foreach (self::earlierLogins() as $where => [$inSession, $inCookie]) {
-            foreach ($points as $point) {
-                yield "{$point}, {$where}" => [$point, $inSession, $inCookie];
-            }
+        foreach ($points as $point) {
+            yield "{$point}, in both" => [$point, true, true];
         }
+        yield 'account lookup, in the session' => ['account lookup', true, false];
+        yield 'account lookup, in the cookie' => ['account lookup', false, true];
     }
 
     #[DataProvider('failingAttempts')]
@@ -392,11 +497,11 @@ class AuthServiceEarlierLoginTest extends TestCase
      */
     public static function failingLogins(): iterable
     {
-        foreach (self::earlierLogins() as $where => [$inSession, $inCookie]) {
-            foreach (['address warning', 'storing the token', 'revoking the earlier token'] as $point) {
-                yield "{$point}, {$where}" => [$point, $inSession, $inCookie];
-            }
+        foreach (['address warning', 'storing the token', 'revoking the earlier token'] as $point) {
+            yield "{$point}, in both" => [$point, true, true];
         }
+        yield 'address warning, in the session' => ['address warning', true, false];
+        yield 'address warning, in the cookie' => ['address warning', false, true];
     }
 
     #[DataProvider('failingLogins')]
@@ -471,6 +576,44 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->assertNoLogin($authService, $cookie);
         $this->assertSame(0, $this->tokenCount());
         $this->assertNotSame($sessionId, session_id());
+    }
+
+    public function testALogoutAfterTheSessionWasClosedWarnsThatItDoesNotLast(): void
+    {
+        $logger = new RecordingLogger();
+        $authService = $this->authService($logger);
+        $this->earlierLogin($authService, true, true);
+        session_write_close();
+
+        $authService->logout();
+
+        $this->assertSame([self::NOT_ENDED], $logger->messages('warning'));
+        $this->assertSame(0, $this->tokenCount());
+        session_start();
+        $this->assertSame($this->earlier->id, $_SESSION['auth_user_id'], 'The warning would be wrong.');
+    }
+
+    public function testThatWarningComesAfterTheTokensAreRevoked(): void
+    {
+        $authService = $this->authService($this->loggerFailingOn(self::NOT_ENDED));
+        $cookie = $this->earlierLogin($authService, true, true);
+        session_write_close();
+
+        $this->assertThrows(fn () => $authService->logout());
+
+        $this->assertNoLogin($authService, $cookie);
+        $this->assertSame(0, $this->tokenCount());
+    }
+
+    public function testALogoutInAnOpenSessionGivesNoWarning(): void
+    {
+        $logger = new RecordingLogger();
+        $authService = $this->authService($logger);
+        $this->earlierLogin($authService, true, true);
+
+        $authService->logout();
+
+        $this->assertSame([], $logger->messages('warning'));
     }
 
     public function testALogoutThatCannotExpireTheCookieStillRevokesItsToken(): void

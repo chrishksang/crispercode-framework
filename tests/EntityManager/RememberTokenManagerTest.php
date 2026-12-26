@@ -8,6 +8,7 @@ use CrisperCode\Entity\RememberToken;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\RememberTokenManager;
 use MeekroDB;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
@@ -188,13 +189,51 @@ class RememberTokenManagerTest extends TestCase
 
     public function testParseCookieValueDecodesCorrectly(): void
     {
-        $series = 'test-series';
+        $series = bin2hex(random_bytes(32));
         $token = 'test-token';
         $cookieValue = base64_encode($series . ':' . $token);
 
         $result = RememberTokenManager::parseCookieValue($cookieValue);
 
         $this->assertEquals(['series' => $series, 'token' => $token], $result);
+    }
+
+    public function testParseCookieValueAcceptsWhatCreateTokenIssues(): void
+    {
+        $this->entityFactoryMock->method('create')->willReturn($this->createStub(RememberToken::class));
+
+        $issued = $this->manager->createToken(1);
+
+        $this->assertSame(
+            ['series' => $issued['series'], 'token' => $issued['token']],
+            RememberTokenManager::parseCookieValue(
+                RememberTokenManager::formatCookieValue($issued['series'], $issued['token'])
+            )
+        );
+    }
+
+    /**
+     * @return array<string, array{string}>
+     */
+    public static function seriesNeverIssued(): array
+    {
+        return [
+            'empty' => [''],
+            'too short' => [str_repeat('a', 63)],
+            'too long' => [str_repeat('a', 65)],
+            'trailing newline' => [str_repeat('a', 64) . "\n"],
+            'upper case' => [str_repeat('A', 64)],
+            'not hexadecimal' => [str_repeat('g', 64)],
+            'invalid UTF-8' => [str_repeat("\xff", 64)],
+        ];
+    }
+
+    #[DataProvider('seriesNeverIssued')]
+    public function testParseCookieValueRejectsASeriesThatWasNeverIssued(string $series): void
+    {
+        $this->assertNull(
+            RememberTokenManager::parseCookieValue(RememberTokenManager::formatCookieValue($series, 'token'))
+        );
     }
 
     public function testParseCookieValueReturnsNullForInvalidBase64(): void

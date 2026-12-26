@@ -256,7 +256,7 @@ class AuthService
                 $rememberMe,
                 $userAgent,
                 $ipAddress !== null ? $this->storableIpAddress($ipAddress) : null,
-                $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null
+                $this->encryptionKeyFor($user)
             );
             $this->revokeSeries($earlierSeries);
             $this->replaceRememberCookie($tokenData, $earlierSeries);
@@ -265,6 +265,19 @@ class AuthService
 
             throw $e;
         }
+    }
+
+    /**
+     * The session's key, unless it belongs to another user's login. With nobody logged in the app put
+     * it there for this login: the framework never leaves one behind.
+     */
+    private function encryptionKeyFor(User $user): ?string
+    {
+        $sessionUserId = $_SESSION[self::SESSION_USER_ID_KEY] ?? null;
+
+        return $sessionUserId === null || (int) $sessionUserId === $user->id
+            ? $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null
+            : null;
     }
 
     /**
@@ -293,6 +306,8 @@ class AuthService
         $_SESSION[self::SESSION_CREATED_AT_KEY] = time();
         if ($encryptionKey !== null) {
             $_SESSION[self::SESSION_ENCRYPTION_KEY] = $encryptionKey;
+        } else {
+            unset($_SESSION[self::SESSION_ENCRYPTION_KEY]);
         }
         $this->currentUser = $user;
         $this->userLoaded = true;
@@ -318,8 +333,7 @@ class AuthService
 
         return array_values(array_unique(array_filter(
             [$_SESSION[self::SESSION_SERIES_KEY] ?? null, $presented['series'] ?? null],
-            // The database may refuse a query with invalid UTF-8 in it, and any visitor can send that.
-            static fn (mixed $series): bool => is_string($series) && mb_check_encoding($series, 'UTF-8')
+            is_string(...)
         )));
     }
 
@@ -363,7 +377,8 @@ class AuthService
                 RememberTokenManager::formatCookieValue($tokenData['series'], $tokenData['token']),
                 $tokenData['expires']
             );
-        } elseif ($earlierSeries !== [] || $this->presentedCookie() !== null) {
+        } elseif ($earlierSeries !== [] || isset($_COOKIE[RememberTokenManager::COOKIE_NAME])) {
+            // Also when it is an array, which can hide a real cookie sent beside it
             $this->expireRememberCookie();
         }
     }
@@ -408,10 +423,14 @@ class AuthService
     /**
      * Logs out the current user.
      *
-     * This browser is logged out first, so that holds even if this throws. An exception means that
-     * tokens may not have been revoked: after logout(true), other devices may still be logged in.
+     * Needs an active session: one closed earlier, as by session_write_close(), is not ended, and the
+     * next request is still logged in. That is logged as a warning.
      *
-     * @param bool $everywhere If true, revokes all remember me tokens (logout everywhere).
+     * This browser is logged out first, so that holds even if this throws. An exception means that
+     * tokens may not have been revoked.
+     *
+     * @param bool $everywhere If true, revokes all of the user's remember me tokens. Sessions already
+     *   open on other devices last until they time out.
      */
     public function logout(bool $everywhere = false): void
     {
@@ -432,6 +451,12 @@ class AuthService
                 $this->rememberTokenManager->revokeAllForUser((int) $userId);
             }
             $this->revokeSeries($heldSeries);
+        }
+
+        if (session_status() !== PHP_SESSION_ACTIVE) {
+            $this->logger->warning('Logout without an active session: the session was not ended', [
+                'user_id' => $userId,
+            ]);
         }
 
         if ($userId !== null) {
@@ -475,6 +500,9 @@ class AuthService
             $this->expireRememberCookie();
             return false;
         }
+
+        // The old token, presented again in this request, would look like theft and revoke all the user has
+        $this->spendPresentedCookie();
 
         // Sent before anything else can throw: the stored token has already changed, and a browser
         // left holding the old one would look like a thief on its next visit.
@@ -549,7 +577,6 @@ class AuthService
 
         // Before anything else, which may ask for the user again
         $this->currentUser = null;
-        $this->spendPresentedCookie();
 
         $this->logout();
         $this->logger->info('Session ended: email not verified', ['user_id' => $user->id]);
