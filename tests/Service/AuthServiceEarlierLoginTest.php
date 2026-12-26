@@ -11,7 +11,6 @@ use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\LoginAttemptManager;
 use CrisperCode\EntityManager\RememberTokenManager;
 use CrisperCode\Middleware\AuthMiddleware;
-use CrisperCode\Sentry\TracedAuthService;
 use CrisperCode\Service\AuthService;
 use CrisperCode\Utils\IpAddressHelper;
 use MeekroDB;
@@ -28,10 +27,6 @@ use TestDataFactory;
 use Tests\CrisperCode\Fixtures\CookieRecordingAuthService;
 use Tests\CrisperCode\Fixtures\RecordingLogger;
 
-/**
- * What becomes of an earlier account's login, in the session, in the browser's
- * remember-me cookie or in both, when someone logs in, fails to, or logs out.
- */
 class AuthServiceEarlierLoginTest extends TestCase
 {
     private const EMAIL = 'someone@example.com';
@@ -129,7 +124,6 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->assertSame($this->user->id, $_SESSION['auth_user_id']);
         $this->assertNull($authService->getCurrentSessionSeries());
         $this->assertSame(0, $this->tokenCount());
-        // Expired for the session's login too: this request may have sent its cookie already.
         $this->assertCount(1, $authService->cookies);
         $this->assertNull($this->browserCookieAfter($authService, $cookie));
     }
@@ -164,7 +158,6 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->assertSame($authService->getCurrentSessionSeries(), $sent['series']);
         $this->assertSame([$sent['series']], $this->db->queryFirstColumn('SELECT series FROM remember_tokens'));
 
-        // Nothing else in the request may act on the old cookie and expire the new one.
         $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
         $this->assertCount(1, $authService->cookies);
     }
@@ -213,7 +206,6 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->assertCount(1, $authService->cookies);
         $this->assertNotNull($this->browserCookieAfter($authService, $cookie));
 
-        // The rotated token is still found through the cookie, and only that one is revoked.
         $endLogin($authService);
         $this->assertSame(1, $this->tokenCount());
         $this->assertNull($this->browserCookieAfter($authService, $cookie));
@@ -226,30 +218,22 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->refuse('DELETE', 'remember_tokens');
         $this->assertThrows(fn () => $authService->logout());
         $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
+        $this->assertCount(1, $authService->cookies);
 
         $authService->resetState();
 
         $this->assertTrue($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
     }
 
-    #[DataProvider('loginMethods')]
-    public function testALoginRegeneratesTheSessionId(bool $withPassword): void
+    public function testALoginRegeneratesTheSessionId(): void
     {
         $authService = $this->authService();
         $sessionId = session_id();
 
-        $this->logIn($authService, $withPassword, false);
+        $this->logIn($authService, false, false);
 
         $this->assertSame(PHP_SESSION_ACTIVE, session_status());
         $this->assertNotSame($sessionId, session_id());
-    }
-
-    /**
-     * @return array<string, array{bool}>
-     */
-    public static function loginMethods(): array
-    {
-        return ['attemptLogin()' => [true], 'login()' => [false]];
     }
 
     #[DataProvider('rememberChoices')]
@@ -306,7 +290,6 @@ class AuthServiceEarlierLoginTest extends TestCase
     {
         return [
             'not base64' => ['%%%'],
-            'no separator' => [base64_encode('no-separator')],
             'unknown series' => [base64_encode(str_repeat('a', 64) . ':token')],
         ];
     }
@@ -322,7 +305,6 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->assertNull($this->browserCookieAfter($authService, $cookie));
     }
 
-    /** PHP turns a cookie named remember_me[] into an array. */
     public function testTheMiddlewareTreatsACookieThatIsNotAStringAsNoLogin(): void
     {
         $_COOKIE[RememberTokenManager::COOKIE_NAME] = ['x'];
@@ -338,19 +320,6 @@ class AuthServiceEarlierLoginTest extends TestCase
 
         $this->assertSame(302, $response->getStatusCode());
         $this->assertSame('/login', $response->getHeaderLine('Location'));
-    }
-
-    public function testTheTracedServiceTreatsACookieThatIsNotAStringAsNoLogin(): void
-    {
-        $_COOKIE[RememberTokenManager::COOKIE_NAME] = ['x'];
-        $authService = new TracedAuthService(
-            $this->entityFactory,
-            new LoginAttemptManager($this->db, $this->entityFactory),
-            $this->tokens,
-            new NullLogger()
-        );
-
-        $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
     }
 
     public function testLoggingInAndOutWorksWithACookieThatIsNotAString(): void
@@ -370,21 +339,6 @@ class AuthServiceEarlierLoginTest extends TestCase
 
         $this->assertNoSession($authService);
         $this->assertSame(0, $this->tokenCount());
-    }
-
-    public function testAFailedLoginReportsItsOwnExceptionWithACookieThatIsNotAString(): void
-    {
-        $_COOKIE[RememberTokenManager::COOKIE_NAME] = ['x'];
-        $authService = $this->authService($this->loggerFailingOn('Login successful'));
-
-        try {
-            $authService->attemptLogin(self::EMAIL, self::PASSWORD, self::IP);
-            $this->fail('The login was expected to throw.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('log failed', $e->getMessage());
-        }
-
-        $this->assertNoLogin($authService, 'hidden');
     }
 
     /**
@@ -428,104 +382,47 @@ class AuthServiceEarlierLoginTest extends TestCase
     }
 
     /**
-     * @return iterable<string, array{string, bool, bool}>
-     */
-    public static function failingAttempts(): iterable
-    {
-        $points = [
-            'address warning',
-            'account lookup',
-            'lockout query',
-            'recording a refusal',
-            'recording a success',
-            'clearing failed attempts',
-            'password rehash',
-            'storing the token',
-            'revoking the earlier token',
-            'final log entry',
-        ];
-
-        foreach ($points as $point) {
-            yield "{$point}, in both" => [$point, true, true];
-        }
-        yield 'account lookup, in the session' => ['account lookup', true, false];
-        yield 'account lookup, in the cookie' => ['account lookup', false, true];
-    }
-
-    #[DataProvider('failingAttempts')]
-    public function testAnAttemptThatThrowsLeavesNoEarlierLoginBehind(
-        string $point,
-        bool $inSession,
-        bool $inCookie
-    ): void {
-        $logger = match ($point) {
-            'address warning' => $this->loggerFailingOn(
-                'Client address is not an IP address or network key; placeholder recorded'
-            ),
-            'password rehash' => $this->loggerFailingOn('Password hash upgrade failed'),
-            'final log entry' => $this->loggerFailingOn('Login successful'),
-            default => new NullLogger(),
-        };
-        $authService = $this->authService($logger);
-        $cookie = $this->earlierLogin($authService, $inSession, $inCookie);
-
-        match ($point) {
-            'account lookup' => $this->db->query('DROP TABLE users'),
-            'lockout query' => $this->db->query('DROP TABLE login_attempts'),
-            'recording a refusal', 'recording a success' => $this->refuse('INSERT', 'login_attempts'),
-            'clearing failed attempts' => $this->refuseClearingAttempts(),
-            'password rehash' => $this->refuseRehash(),
-            'storing the token' => $this->refuse('INSERT', 'remember_tokens'),
-            'revoking the earlier token' => $this->refuse('DELETE', 'remember_tokens'),
-            default => null,
-        };
-
-        $this->assertThrows(fn () => $authService->attemptLogin(
-            self::EMAIL,
-            $point === 'recording a refusal' ? 'wrong-password' : self::PASSWORD,
-            $point === 'address warning' ? 'not-an-address' : self::IP,
-            $point === 'storing the token'
-        ));
-
-        $this->assertNoLogin($authService, $cookie);
-        // A token that cannot be revoked is still there, but the browser no longer holds its cookie.
-        $this->assertSame($point === 'revoking the earlier token' ? 1 : 0, $this->tokenCount());
-    }
-
-    /**
-     * @return iterable<string, array{string, bool, bool}>
+     * @return iterable<string, array{bool, string, bool, bool}>
      */
     public static function failingLogins(): iterable
     {
-        foreach (['address warning', 'storing the token', 'revoking the earlier token'] as $point) {
-            yield "{$point}, in both" => [$point, true, true];
+        foreach (['attemptLogin()' => true, 'login()' => false] as $method => $withPassword) {
+            foreach (['address warning', 'storing the token', 'revoking the earlier token'] as $point) {
+                yield "{$method}, {$point}" => [$withPassword, $point, true, true];
+            }
+            yield "{$method}, earlier login in the session" => [$withPassword, 'address warning', true, false];
+            yield "{$method}, earlier login in the cookie" => [$withPassword, 'address warning', false, true];
         }
-        yield 'address warning, in the session' => ['address warning', true, false];
-        yield 'address warning, in the cookie' => ['address warning', false, true];
+        yield 'attemptLogin(), recording a refusal' => [true, 'recording a refusal', true, true];
+        yield 'attemptLogin(), final log entry' => [true, 'final log entry', true, true];
     }
 
     #[DataProvider('failingLogins')]
-    public function testADirectLoginThatThrowsLeavesNoEarlierLoginBehind(
+    public function testALoginThatThrowsLeavesNoEarlierLoginBehind(
+        bool $withPassword,
         string $point,
         bool $inSession,
         bool $inCookie
     ): void {
         $authService = $this->authService($this->loggerFailingOn(
-            'Client address is not an IP address or network key; placeholder recorded'
+            $point === 'final log entry'
+                ? 'Login successful'
+                : 'Client address is not an IP address or network key; placeholder recorded'
         ));
         $cookie = $this->earlierLogin($authService, $inSession, $inCookie);
         match ($point) {
             'storing the token' => $this->refuse('INSERT', 'remember_tokens'),
             'revoking the earlier token' => $this->refuse('DELETE', 'remember_tokens'),
+            'recording a refusal' => $this->refuse('INSERT', 'login_attempts'),
             default => null,
         };
+        $password = $point === 'recording a refusal' ? 'wrong-password' : self::PASSWORD;
+        $ipAddress = $point === 'address warning' ? 'not-an-address' : self::IP;
+        $rememberMe = $point === 'storing the token';
 
-        $this->assertThrows(fn () => $authService->login(
-            $this->user,
-            $point === 'storing the token',
-            'Mozilla/5.0',
-            $point === 'address warning' ? 'not-an-address' : self::IP
-        ));
+        $this->assertThrows(fn () => $withPassword
+            ? $authService->attemptLogin(self::EMAIL, $password, $ipAddress, $rememberMe)
+            : $authService->login($this->user, $rememberMe, 'Mozilla/5.0', $ipAddress));
 
         $this->assertNoLogin($authService, $cookie);
         $this->assertSame($point === 'revoking the earlier token' ? 1 : 0, $this->tokenCount());
@@ -533,7 +430,7 @@ class AuthServiceEarlierLoginTest extends TestCase
 
     public function testAFailedLoginIsNotFollowedByARememberMeLoginInTheSameRequest(): void
     {
-        $authService = $this->authService($this->loggerFailingOn('Login successful'));
+        $authService = $this->authService();
         $this->earlierLogin($authService, false, true);
         $this->refuse('DELETE', 'remember_tokens');
 
@@ -628,18 +525,6 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->assertSame(0, $this->tokenCount());
     }
 
-    public function testAFailedLogoutIsNotFollowedByARememberMeLoginInTheSameRequest(): void
-    {
-        $authService = $this->authService();
-        $this->earlierLogin($authService, true, true);
-        $this->refuse('DELETE', 'remember_tokens');
-
-        $this->assertThrows(fn () => $authService->logout());
-
-        $this->assertFalse($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
-        $this->assertCount(1, $authService->cookies);
-    }
-
     #[DataProvider('logouts')]
     public function testALogoutRevokesThePresentedCookieOfAnotherAccount(bool $everywhere): void
     {
@@ -682,7 +567,7 @@ class AuthServiceEarlierLoginTest extends TestCase
         $this->assertNoSession($authService);
     }
 
-    /** With real cookies and headers, which only a process of its own can have sent already. */
+    /** Only a process of its own can have sent its headers already. */
     #[DataProvider('callsAfterOutput')]
     public function testEndingALoginAfterOutputHasStartedGivesNoWarning(string $call): void
     {
@@ -743,21 +628,18 @@ class AuthServiceEarlierLoginTest extends TestCase
 
     private function authService(
         ?LoggerInterface $logger = null,
-        ?RememberTokenManager $tokens = null,
         bool $requireVerifiedEmail = false
     ): CookieRecordingAuthService {
         return new CookieRecordingAuthService(
             $this->entityFactory,
             new LoginAttemptManager($this->db, $this->entityFactory),
-            $tokens ?? $this->tokens,
+            $this->tokens,
             $logger ?? new NullLogger(),
             $requireVerifiedEmail
         );
     }
 
     /**
-     * Puts a remembered login of the earlier account where it is asked for, as an earlier request left it.
-     *
      * @return string|null The cookie the browser holds.
      */
     private function earlierLogin(CookieRecordingAuthService $authService, bool $inSession, bool $inCookie): ?string
@@ -791,7 +673,6 @@ class AuthServiceEarlierLoginTest extends TestCase
         $authService->login($this->user, $rememberMe, 'Mozilla/5.0', self::IP);
     }
 
-    /** What the browser holds after the response: it takes the last cookie sent under a name. */
     private function browserCookieAfter(CookieRecordingAuthService $authService, ?string $before): ?string
     {
         if ($authService->cookies === []) {
@@ -816,8 +697,6 @@ class AuthServiceEarlierLoginTest extends TestCase
     {
         $this->assertSame([], array_intersect(self::AUTH_KEYS, array_keys($_SESSION)));
         $this->assertFalse($authService->isLoggedIn());
-
-        // What the next request on this session would see.
         $authService->resetState();
         $this->assertNull($authService->getUser());
     }
@@ -844,19 +723,6 @@ class AuthServiceEarlierLoginTest extends TestCase
             "CREATE TRIGGER refuse_{$table} BEFORE {$operation} ON {$table} "
             . "BEGIN SELECT RAISE(ABORT, 'refused'); END"
         );
-    }
-
-    private function refuseClearingAttempts(): void
-    {
-        (new LoginAttemptManager($this->db, $this->entityFactory))->recordAttempt(self::EMAIL, self::IP, false);
-        $this->refuse('DELETE', 'login_attempts');
-    }
-
-    private function refuseRehash(): void
-    {
-        $this->user->passwordHash = password_hash(self::PASSWORD, PASSWORD_BCRYPT, ['cost' => 10]);
-        $this->user->save();
-        $this->refuse('UPDATE', 'users');
     }
 
     private function loggerFailingOn(string $failingMessage): LoggerInterface

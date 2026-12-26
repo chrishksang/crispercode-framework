@@ -35,6 +35,7 @@ class SensitiveParametersTest extends TestCase
             [AuthService::class, 'attemptLogin', 'password'],
             [AuthService::class, 'loginWithPassword', 'password'],
             [AuthService::class, 'startSession', 'encryptionKey'],
+            [AuthService::class, 'writeLogin', 'encryptionKey'],
             [AuthService::class, 'replaceRememberCookie', 'tokenData'],
             [AuthService::class, 'hashPassword', 'password'],
             [AuthService::class, 'verifyPassword', 'password'],

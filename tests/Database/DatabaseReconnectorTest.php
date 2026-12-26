@@ -424,7 +424,6 @@ final class DatabaseReconnectorTest extends TestCase
         $this->assertLogFails(fn () => $reconnector->beforeRequest());
 
         $this->assertNull($this->db->internal_pdo);
-        // The next request gets through.
         $reconnector->beforeRequest();
         $this->assertSame(0, $this->userCount());
     }

@@ -1,16 +1,5 @@
 # Upgrading
 
-## From 0.6.0 to 0.6.1
-
-Nothing has to change to deploy it. Check the app if it does one of these:
-
-- **Calls `login()` or `attemptLogin()` for a user who is already logged in**, as after a password change or to confirm a password. Without `$rememberMe` the browser is no longer remembered. To keep it as it is, pass `$authService->getCurrentSessionSeries() !== null` as `$rememberMe`.
-- **Calls `login()` while another user is logged in.** That user's encryption key is no longer passed on, so `getEncryptionKey()` returns `null`.
-- **Catches exceptions from `attemptLogin()` or `login()`.** An earlier login in that browser is now always gone, its remember-me cookie included.
-- **Catches exceptions from `logout()`.** The user is now logged out in that browser, but [tokens may not have been revoked](docs/authentication.md#earlier-logins-in-the-same-browser).
-- **Calls `logout()` after `session_write_close()`.** The user stays logged in, as before, but the PHP warning is now a logged one. Call it before the session is closed.
-- **Builds remember-me cookies in its tests.** A cookie whose series is not 64 lowercase hexadecimal characters, as `createToken()` makes them, is ignored.
-
 ## From 0.5.5 to 0.6.0
 
 For changes in earlier 0.5.x versions, see the [releases](https://github.com/chrishksang/crispercode-framework/releases).
