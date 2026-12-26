@@ -118,10 +118,11 @@ final class DatabaseReconnector
             return;
         }
 
+        // First, or a logger that throws would stop every later request on this thread.
+        $this->drop();
         $this->logger->debug('Database connection was idle; the next query opens a new one', [
             'idle_seconds' => $idleSeconds,
         ]);
-        $this->drop();
     }
 
     private function drop(): void

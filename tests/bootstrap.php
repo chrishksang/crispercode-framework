@@ -185,7 +185,7 @@ class TestDataFactory
     {
         $defaults = [
             'user_id' => $userId,
-            'series' => bin2hex(random_bytes(16)),
+            'series' => bin2hex(random_bytes(32)),
             'token_hash' => hash('sha256', bin2hex(random_bytes(32))),
             'encrypted_encryption_key' => 'encrypted_key',
             'expires_at' => date('Y-m-d H:i:s', strtotime('+30 days')),

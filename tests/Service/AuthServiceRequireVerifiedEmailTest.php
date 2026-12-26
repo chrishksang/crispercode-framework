@@ -221,12 +221,9 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
         $other = TestDataFactory::createUser($this->db, ['email' => 'other@example.com']);
         $other->markEmailVerified();
         $other->save();
-        // The browser still has the remember-me cookie of whoever used it before.
-        $earlier = $this->authService();
-        $earlier->login($other, true, 'Mozilla/5.0', self::IP);
-        $_COOKIE[RememberTokenManager::COOKIE_NAME] = end($earlier->cookies)['value'];
-        $_SESSION = [];
         $this->authService()->login($this->user, false, 'Mozilla/5.0', self::IP);
+        // The browser still has the remember-me cookie of whoever used it before.
+        $this->presentRememberCookie($other);
         $authService = $this->authService(true);
 
         $this->assertNull($authService->getUser());
@@ -234,6 +231,7 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
         $this->assertNoAuthenticatedSession($authService);
 
         $authService->resetState();
+        $this->presentRememberCookie($other);
         $this->assertTrue($authService->attemptRememberMeLogin('Mozilla/5.0', self::IP));
     }
 
@@ -421,10 +419,10 @@ class AuthServiceRequireVerifiedEmailTest extends TestCase
         $this->user->save();
     }
 
-    private function presentRememberCookie(): string
+    private function presentRememberCookie(?User $user = null): string
     {
         $issued = (new RememberTokenManager($this->db, $this->entityFactory))
-            ->createToken($this->user->id, 'Mozilla/5.0', self::IP, str_repeat('k', 32));
+            ->createToken(($user ?? $this->user)->id, 'Mozilla/5.0', self::IP, str_repeat('k', 32));
         $cookie = RememberTokenManager::formatCookieValue($issued['series'], $issued['token']);
         $_COOKIE[RememberTokenManager::COOKIE_NAME] = $cookie;
 

@@ -13,6 +13,7 @@ use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Psr\Log\NullLogger;
+use RuntimeException;
 use Tests\CrisperCode\Support\LostConnection;
 
 /**
@@ -414,6 +415,31 @@ final class DatabaseReconnectorTest extends TestCase
         $reconnector->beforeRequest();
     }
 
+    public function testIdleConnectionIsDroppedEvenIfThatCannotBeLogged(): void
+    {
+        $reconnector = $this->reconnector($this->db, $this->loggerThatThrows());
+        $this->userCount();
+        $this->now += 5.0;
+
+        $this->assertLogFails(fn () => $reconnector->beforeRequest());
+
+        $this->assertNull($this->db->internal_pdo);
+        $reconnector->beforeRequest();
+        $this->assertSame(0, $this->userCount());
+    }
+
+    public function testLostConnectionIsDroppedEvenIfItCouldNotBeLogged(): void
+    {
+        $reconnector = $this->reconnector($this->db, $this->loggerThatThrows());
+        LostConnection::replace($this->db);
+
+        $this->assertLogFails(fn () => $this->userCount());
+
+        $reconnector->beforeRequest();
+        $this->assertNull($this->db->internal_pdo);
+        $this->assertSame(0, $this->userCount());
+    }
+
     private function reconnector(MeekroDB $db, ?LoggerInterface $logger = null): DatabaseReconnector
     {
         return new DatabaseReconnector($db, $logger ?? new NullLogger(), fn (): float => $this->now);
@@ -425,6 +451,28 @@ final class DatabaseReconnectorTest extends TestCase
         $logger->expects($this->never())->method($this->anything());
 
         return $logger;
+    }
+
+    private function loggerThatThrows(): LoggerInterface
+    {
+        $logger = $this->createStub(LoggerInterface::class);
+        $logger->method('debug')->willThrowException(new RuntimeException('log failed'));
+        $logger->method('warning')->willThrowException(new RuntimeException('log failed'));
+
+        return $logger;
+    }
+
+    private function assertLogFails(Closure $call): void
+    {
+        try {
+            $call();
+        } catch (RuntimeException $e) {
+            $this->assertSame('log failed', $e->getMessage());
+
+            return;
+        }
+
+        $this->fail('The logger did not throw.');
     }
 
     private function createUsersTable(MeekroDB $db): void
