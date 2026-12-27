@@ -559,6 +559,11 @@ class SchemaManager
             }
         }
 
+        // SQLite would store VARBINARY bytes like "7\0..." as the number 7
+        if ($this->isSQLite() && in_array($type, ['VARBINARY', 'BINARY'], true)) {
+            $type = 'BLOB';
+        }
+
         // Handle type-specific formatting
         if ($type === 'DECIMAL' || $type === 'NUMERIC') {
             // Handle DECIMAL/NUMERIC with precision and scale
