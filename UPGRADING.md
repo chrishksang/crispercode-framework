@@ -1,5 +1,9 @@
 # Upgrading
 
+## From 0.6.1 to 0.7.0
+
+`schema:sync` creates a table named `user_keys`. It stays empty unless the app switches on [stored encryption keys](docs/authentication.md#stored-encryption-keys).
+
 ## From 0.5.5 to 0.6.0
 
 For changes in earlier 0.5.x versions, see the [releases](https://github.com/chrishksang/crispercode-framework/releases).

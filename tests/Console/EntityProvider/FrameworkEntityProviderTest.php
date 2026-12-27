@@ -13,6 +13,7 @@ use CrisperCode\Entity\LoginAttempt;
 use CrisperCode\Entity\RememberToken;
 use CrisperCode\Entity\ThrottleEvent;
 use CrisperCode\Entity\User;
+use CrisperCode\Entity\UserKey;
 use CrisperCode\Entity\UserRole;
 use PHPUnit\Framework\TestCase;
 
@@ -61,6 +62,7 @@ class FrameworkEntityProviderTest extends TestCase
 
         $expectedEntities = [
             User::class,
+            UserKey::class,
             UserRole::class,
             LoginAttempt::class,
             ThrottleEvent::class,

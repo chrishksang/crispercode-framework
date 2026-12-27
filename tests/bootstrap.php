@@ -15,6 +15,7 @@ declare(strict_types=1);
 
 // Load Composer autoloader
 require_once __DIR__ . '/../vendor/autoload.php';
+require_once __DIR__ . '/Fixtures/counted_hash_functions.php';
 
 // Suppress warnings in test environment
 error_reporting(E_ALL & ~E_DEPRECATED & ~E_WARNING);

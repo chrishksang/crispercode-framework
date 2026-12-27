@@ -30,6 +30,8 @@
         "aws/aws-sdk-php": "^3.371.4"
     },
     "suggest": {
+        "ext-intl": "Required by CrisperCode\\Service\\UserKeyService (stored user encryption keys)",
+        "ext-sodium": "Required by CrisperCode\\Service\\UserKeyService (stored user encryption keys)",
         "aws/aws-sdk-php": "Required by CrisperCode\\Service\\Email\\SesEmailService (sending email through Amazon SES), ^3.371.4",
         "sentry/sentry": "Required by CrisperCode\\Sentry (error reporting and tracing), ^5.0",
         "phpstan/phpstan": "Runs the rule in extension.neon that checks where RequestResetMiddleware is added, ^2.1"

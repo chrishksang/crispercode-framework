@@ -795,4 +795,28 @@ class SchemaManagerTest extends TestCase
         $this->expectOutputRegex('/Creating table inline_enum_test_pg/');
         $manager->syncTable($testEntity::class);
     }
+
+    public function testBinaryValuesThatStartLikeANumberSurviveInSQLite(): void
+    {
+        if (!isSQLiteAvailable()) {
+            $this->markTestSkipped('SQLite PDO extension not available');
+        }
+
+        $db = createTestDatabase();
+        $entity = new class ($db) extends EntityBase {
+            public const TABLE_NAME = 'binary_test';
+
+            #[Column(type: 'VARBINARY', length: 16)]
+            public string $varbinary = "7\0\xff";
+
+            #[Column(type: 'BINARY', length: 3)]
+            public string $binary = "7\0\xff";
+        };
+        (new SchemaManager($db))->setQuiet(true)->syncTable($entity::class);
+
+        $entity->save();
+
+        $row = $db->queryFirstRow('SELECT * FROM binary_test');
+        $this->assertSame(["7\0\xff", "7\0\xff"], [$row['varbinary'], $row['binary']]);
+    }
 }
