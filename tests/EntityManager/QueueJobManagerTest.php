@@ -793,7 +793,8 @@ class QueueJobManagerTest extends TestCase
             'completed' => [['status' => QueueJob::STATUS_COMPLETED]],
             'reserved again' => [[
                 'status' => QueueJob::STATUS_PROCESSING,
-                'reserved_at' => date('Y-m-d H:i:s', time() + 60),
+                // Providers run when the suite starts, long before the test may
+                'reserved_at' => date('Y-m-d H:i:s', time() + 3600),
             ]],
         ];
     }
