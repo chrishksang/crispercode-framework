@@ -237,7 +237,11 @@ class UserKeyServiceTest extends TestCase
     {
         return [
             'sodium' => ['-d disable_functions=sodium_crypto_pwhash', 'UserKeyService needs the sodium extension'],
-            'intl' => ['-n -d extension=sodium', 'UserKeyService needs the intl extension'],
+            // PHP warns at startup where sodium is built in
+            'intl' => [
+                '-n -d display_startup_errors=0 -d extension=sodium',
+                'UserKeyService needs the intl extension',
+            ],
         ];
     }
 
