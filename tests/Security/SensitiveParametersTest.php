@@ -16,6 +16,7 @@ use CrisperCode\Service\Email\LogEmailService;
 use CrisperCode\Service\Email\SesEmailService;
 use CrisperCode\Service\EmailVerificationService;
 use CrisperCode\Service\EncryptionService;
+use CrisperCode\Service\UserKeyService;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\NullLogger;
@@ -42,7 +43,18 @@ class SensitiveParametersTest extends TestCase
             [AuthService::class, 'verifyPassword', 'hash'],
             [AuthService::class, 'deriveEncryptionKey', 'password'],
             [AuthService::class, 'upgradePasswordHash', 'password'],
+            [AuthService::class, 'mayUseKey', 'encryptionKey'],
+            [AuthService::class, 'bareHash', 'hash'],
             [AuthService::class, 'sendRememberCookie', 'value'],
+            [UserKeyService::class, 'create', 'password'],
+            [UserKeyService::class, 'unlock', 'password'],
+            [UserKeyService::class, 'isCurrent', 'key'],
+            [UserKeyService::class, 'normalize', 'password'],
+            [UserKeyService::class, 'deriveKek', 'password'],
+            [UserKeyService::class, 'wrap', 'key'],
+            [UserKeyService::class, 'wrap', 'kek'],
+            [UserKeyService::class, 'unwrap', 'kek'],
+            [UserKeyService::class, 'keyCheck', 'key'],
             [RememberTokenManager::class, 'createToken', 'encryptionKey'],
             [RememberTokenManager::class, 'validateAndRotateToken', 'token'],
             [RememberTokenManager::class, 'hashToken', 'token'],

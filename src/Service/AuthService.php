@@ -44,6 +44,9 @@ class AuthService
      */
     private const DUMMY_PASSWORD_HASH = '$2y$12$lovgOBLnFtWzXSGRZw6rB.qWBfu6rW5sMxWJKwYgERfikI2BWvqIS';
 
+    /** Makes code without a UserKeyService refuse the hash, instead of encrypting under another key. */
+    private const USER_KEY_HASH_PREFIX = 'uk1$';
+
     /**
      * Session timeout in seconds (24 hours).
      */
@@ -59,6 +62,7 @@ class AuthService
     private RememberTokenManager $rememberTokenManager;
     private LoggerInterface $logger;
     private bool $requireVerifiedEmail = false;
+    private ?UserKeyService $userKeys;
 
     /** This request's cookie once replaced: used again it would look like theft, or expire the newer one. */
     private ?string $spentCookie = null;
@@ -76,19 +80,22 @@ class AuthService
     /**
      * @param bool $requireVerifiedEmail Refuse unverified users at login, at remember-me login and in
      *   existing sessions.
+     * @param UserKeyService|null $userKeys Use stored random keys; accounts made without it cannot log in.
      */
     public function __construct(
         EntityFactory $entityFactory,
         LoginAttemptManager $loginAttemptManager,
         RememberTokenManager $rememberTokenManager,
         LoggerInterface $logger,
-        bool $requireVerifiedEmail = false
+        bool $requireVerifiedEmail = false,
+        ?UserKeyService $userKeys = null
     ) {
         $this->entityFactory = $entityFactory;
         $this->loginAttemptManager = $loginAttemptManager;
         $this->rememberTokenManager = $rememberTokenManager;
         $this->logger = $logger;
         $this->requireVerifiedEmail = $requireVerifiedEmail;
+        $this->userKeys = $userKeys;
 
         if (session_status() === PHP_SESSION_NONE) {
             session_start();
@@ -108,8 +115,8 @@ class AuthService
      * @param string $ipAddress The client IP address, from IpAddressHelper::getClientIp().
      * @param bool $rememberMe Whether to create a remember me token.
      * @param string|null $userAgent The browser user agent.
-     * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int, emailNotVerified?: true}
-     *   emailNotVerified is set only when the password was right.
+     * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int, emailNotVerified?: true, keyUnavailable?: true}
+     *   emailNotVerified and keyUnavailable are set only when the password was right.
      */
     public function attemptLogin(
         string $email,
@@ -131,7 +138,7 @@ class AuthService
 
     /**
      * @param list<string> $earlierSeries
-     * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int, emailNotVerified?: true}
+     * @return array{success: bool, user?: User, error?: string, lockoutSeconds?: int, emailNotVerified?: true, keyUnavailable?: true}
      */
     private function loginWithPassword(
         string $email,
@@ -198,16 +205,33 @@ class AuthService
             ];
         }
 
+        try {
+            $encryptionKey = $this->userKeys instanceof UserKeyService
+                ? $this->userKeys->unlock($user->id, $password)
+                : $this->deriveEncryptionKey($password, $user->id);
+        } catch (UserKeyUnavailable $e) {
+            $this->logger->critical('Login refused: encryption key unavailable', [
+                'user_id' => $user->id,
+                'ip' => $ipAddress,
+                'error' => $e->getMessage(),
+            ]);
+
+            return [
+                'success' => false,
+                'error' => 'Your encryption key could not be unlocked.',
+                'keyUnavailable' => true,
+            ];
+        }
+
         // Successful login
         $this->loginAttemptManager->recordAttempt($email, $ipAddress, true);
         $this->loginAttemptManager->clearFailedAttempts($email, $ipAddress);
 
         // Keep stored hashes at the default cost, so they take as long to verify as the dummy hash
-        if (password_needs_rehash($user->passwordHash, PASSWORD_DEFAULT)) {
+        if (password_needs_rehash((string) $this->bareHash($user->passwordHash), PASSWORD_DEFAULT)) {
             $this->upgradePasswordHash($user, $password);
         }
 
-        $encryptionKey = $this->deriveEncryptionKey($password, $user->id);
         $tokenData = $this->startSession($user, $rememberMe, $userAgent, $ipAddress, $encryptionKey);
         $this->revokeSeries($earlierSeries);
 
@@ -237,6 +261,7 @@ class AuthService
      * @param bool $rememberMe Whether to create a remember me token.
      * @param string|null $userAgent The browser user agent.
      * @param string|null $ipAddress The client IP.
+     * @throws UserKeyUnavailable If there is a UserKeyService and the session does not hold the user's key.
      */
     public function login(
         User $user,
@@ -247,12 +272,19 @@ class AuthService
         $earlierSeries = $this->heldRememberSeries();
 
         try {
+            $encryptionKey = $this->encryptionKeyFor($user);
+            if (!$this->mayUseKey($user, $encryptionKey)) {
+                throw new UserKeyUnavailable(
+                    "The session does not hold the encryption key of user {$user->id}: use attemptLogin()."
+                );
+            }
+
             $tokenData = $this->startSession(
                 $user,
                 $rememberMe,
                 $userAgent,
                 $ipAddress !== null ? $this->storableIpAddress($ipAddress) : null,
-                $this->encryptionKeyFor($user)
+                $encryptionKey
             );
             $this->revokeSeries($earlierSeries);
             $this->replaceRememberCookie($tokenData, $earlierSeries);
@@ -271,6 +303,13 @@ class AuthService
         return $sessionUserId === null || (int) $sessionUserId === $user->id
             ? $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null
             : null;
+    }
+
+    private function mayUseKey(User $user, #[\SensitiveParameter] ?string $encryptionKey): bool
+    {
+        return !$this->userKeys instanceof UserKeyService
+            || ($this->bareHash($user->passwordHash ?? '') !== null
+                && $this->userKeys->isCurrent($user->id, $encryptionKey));
     }
 
     /**
@@ -506,6 +545,17 @@ class AuthService
             return false;
         }
 
+        if (!$this->mayUseKey($user, $result['encryptionKey'])) {
+            $this->rememberTokenManager->revokeToken($parsed['series']);
+            $this->expireRememberCookie();
+            $this->logger->info('Remember me login refused: encryption key not current', [
+                'user_id' => $user->id,
+                'ip' => $ipAddress,
+            ]);
+
+            return false;
+        }
+
         try {
             $this->writeLogin($user, $parsed['series'], $result['encryptionKey']);
 
@@ -525,7 +575,7 @@ class AuthService
 
     /**
      * The logged-in user. With requireVerifiedEmail on, a user whose email is not verified is logged out
-     * here, so no caller can get one.
+     * here, so no caller can get one. With a UserKeyService, so is one whose session holds another key.
      */
     public function getUser(): ?User
     {
@@ -580,6 +630,16 @@ class AuthService
             $this->logger->info('Session refers to a user that no longer exists', [
                 'user_id' => $userId,
             ]);
+
+            return null;
+        }
+
+        if (!$this->mayUseKey($user, $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null)) {
+            // Or this request could continue as whoever the remember-me cookie belongs to
+            $this->spentCookie = $this->presentedCookie();
+            $this->discardSession();
+
+            $this->logger->info('Session ended: encryption key not current', ['user_id' => $userId]);
 
             return null;
         }
@@ -663,7 +723,9 @@ class AuthService
      */
     public function hashPassword(#[\SensitiveParameter] string $password): string
     {
-        return password_hash($password, PASSWORD_DEFAULT);
+        return $this->userKeys instanceof UserKeyService
+            ? self::USER_KEY_HASH_PREFIX . password_hash($this->userKeys->normalize($password), PASSWORD_DEFAULT)
+            : password_hash($password, PASSWORD_DEFAULT);
     }
 
     /**
@@ -675,7 +737,23 @@ class AuthService
      */
     public function verifyPassword(#[\SensitiveParameter] string $password, #[\SensitiveParameter] string $hash): bool
     {
-        return password_verify($password, $hash);
+        $password = $this->userKeys?->normalize($password) ?? $password;
+        $bareHash = $this->bareHash($hash);
+
+        // The dummy, or accounts without the prefix would answer faster than unknown emails
+        return password_verify($password, $bareHash ?? self::DUMMY_PASSWORD_HASH) && $bareHash !== null;
+    }
+
+    /** Null if there is a UserKeyService and the hash was made without one. */
+    private function bareHash(#[\SensitiveParameter] string $hash): ?string
+    {
+        if (!$this->userKeys instanceof UserKeyService) {
+            return $hash;
+        }
+
+        return str_starts_with($hash, self::USER_KEY_HASH_PREFIX)
+            ? substr($hash, strlen(self::USER_KEY_HASH_PREFIX))
+            : null;
     }
 
     /**
@@ -872,6 +950,10 @@ class AuthService
      */
     public function getEncryptionKey(): ?string
     {
+        if ($this->userKeys instanceof UserKeyService && !$this->getUser() instanceof User) {
+            return null;
+        }
+
         return $_SESSION[self::SESSION_ENCRYPTION_KEY] ?? null;
     }
 

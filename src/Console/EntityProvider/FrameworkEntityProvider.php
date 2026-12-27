@@ -10,6 +10,7 @@ use CrisperCode\Entity\LoginAttempt;
 use CrisperCode\Entity\RememberToken;
 use CrisperCode\Entity\ThrottleEvent;
 use CrisperCode\Entity\User;
+use CrisperCode\Entity\UserKey;
 use CrisperCode\Entity\UserRole;
 
 /**
@@ -28,6 +29,7 @@ class FrameworkEntityProvider implements EntityProviderInterface
     {
         return [
             User::class,
+            UserKey::class,
             UserRole::class,
             LoginAttempt::class,
             ThrottleEvent::class,

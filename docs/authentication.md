@@ -35,6 +35,26 @@ A login with the right password then fails with `emailNotVerified` set in the re
 - **Limit resends** as shown below, and do not send one automatically on `emailNotVerified`. Each resend invalidates the link before it.
 - **Do not verify on a GET if the password was set before the address was verified.** Anyone can register someone else's address, and one click by its owner would verify an account whose password they do not hold. Ask for the password, or set a new one, in the confirm step.
 
+## Stored encryption keys
+
+`AuthService::getEncryptionKey()` returns a key derived from the password. With a `UserKeyService`, it is instead a random key that is kept in `user_keys`, encrypted under the password:
+
+```php
+AuthService::class => \DI\autowire()   // or TracedAuthService::class
+    ->constructorParameter('userKeys', \DI\get(UserKeyService::class)),
+```
+
+It needs the `sodium` and `intl` extensions, and `schema:sync` first.
+
+- **Existing accounts cannot log in until the app converts them.** In one transaction: call `create()`, re-encrypt the user's data under the key it returns, and store a new hash from `hashPassword()`.
+- **Losing a user's row in `user_keys` loses their data.** Keep a backup off the host.
+- **Empty the session store and `remember_tokens`** when switching on, before running older code again, and after restoring a database. Older code does not check the keys they hold.
+- To register a user, save the hash from `hashPassword()` and call `create()` in one transaction.
+- Do not offer password changes yet: they lock the user out of their data.
+- Limit new passwords to 72 bytes after `UserKeyService::normalize()`. The hash ignores the rest and the key does not.
+
+`attemptLogin()` sets `keyUnavailable` when the password was right but the key could not be unlocked. It is logged as critical and not counted as a failed login. `login()` throws `UserKeyUnavailable` unless the session already holds the user's key, so users without a password cannot log in.
+
 ## Limiting other actions
 
 `ThrottleEventManager` limits actions such as registering. Its counts are separate from login lockouts:
