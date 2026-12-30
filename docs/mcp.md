@@ -36,6 +36,7 @@ final class ListPosts implements McpToolInterface
 ```
 
 - **Return only what the caller may see.** The framework checks the tool's scope and role, not which rows it reads.
+- **Take the user from `$caller`, never from `AuthService` or `$_SESSION`,** also in the services a tool calls. Under a worker those can still hold the last visitor.
 - Arguments have been checked against `properties`, and top-level defaults are filled in.
 - Throw `McpToolError` to tell the assistant what to do instead. Any other exception is logged, and the assistant is told only that the tool failed.
 - Keep results small, with a limit and a way to get more: clients cap the size of a result.
