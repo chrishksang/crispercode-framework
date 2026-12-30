@@ -11,6 +11,7 @@ use CrisperCode\Mcp\McpScope;
 use InvalidArgumentException;
 use MeekroDB;
 use MeekroDBException;
+use Psr\Log\LoggerInterface;
 
 /**
  * Personal keys that let AI assistants and agents use the app's MCP tools as a user.
@@ -36,6 +37,7 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
     public function __construct(
         MeekroDB $db,
         EntityFactory $entityFactory,
+        private readonly LoggerInterface $logger,
         private readonly string $keyPrefix = 'mcp'
     ) {
         parent::__construct($db, $entityFactory);
@@ -83,19 +85,22 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
     }
 
     /**
-     * Finds the active connection a key belongs to, and notes that it was used.
+     * Finds the active connection a key belongs to, and notes that it was used. Logs why a key is rejected.
      *
      * Needs no rate limit: a key is 256 random bits, and anything of another form never reaches the database.
      */
     public function authenticate(#[\SensitiveParameter] string $key): ?McpConnection
     {
         if (preg_match('/\A' . $this->keyPrefix . '_[0-9a-f]{64}\z/', $key) !== 1) {
-            return null;
+            return $this->reject('malformed');
         }
 
         $connection = $this->entityFactory->findOneBy(McpConnection::class, ['token_hash' => self::hashKey($key)]);
-        if ($connection === null || !$connection->isActive()) {
-            return null;
+        if ($connection === null) {
+            return $this->reject('unknown');
+        }
+        if (!$connection->isActive()) {
+            return $this->reject($connection->revokedAt !== null ? 'revoked' : 'expired', $connection);
         }
 
         $this->noteUse($connection);
@@ -146,6 +151,17 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
         );
 
         return (int) $this->db->affectedRows();
+    }
+
+    private function reject(string $reason, ?McpConnection $connection = null): null
+    {
+        $this->logger->warning('MCP key rejected', [
+            'reason' => $reason,
+            'user_id' => $connection?->userId,
+            'connection_id' => $connection?->id,
+        ]);
+
+        return null;
     }
 
     /**

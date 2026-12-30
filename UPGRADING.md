@@ -1,5 +1,9 @@
 # Upgrading
 
+## From 0.8.0 to 0.8.1
+
+`McpConnectionManager` takes a logger as its third argument, before the key prefix. An app that autowires it has nothing to change.
+
 ## From 0.7.0 to 0.8.0
 
 `schema:sync` creates two tables, `mcp_connections` and `mcp_calls`. They stay empty unless the app offers [tools for AI assistants](docs/mcp.md).

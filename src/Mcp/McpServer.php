@@ -147,6 +147,12 @@ class McpServer
     ): CallToolResult {
         $call = $this->calls->start($caller->connection, $definition->name, $this->maxCallsPerMinute);
         if ($call === null) {
+            $this->logger->warning('MCP call over the limit', [
+                'tool' => $definition->name,
+                'user_id' => $caller->user->id,
+                'connection_id' => $caller->connection->id,
+            ]);
+
             return self::error('Too many calls. Wait a minute, then try again.');
         }
 
@@ -182,8 +188,16 @@ class McpServer
         try {
             $this->calls->finish($call, $outcome, $durationMs);
         } catch (\Throwable $e) {
-            $this->logger->error('MCP call not logged', ['tool' => $call->tool, 'exception' => $e]);
+            $this->logger->error('MCP call not saved', ['tool' => $call->tool, 'exception' => $e]);
         }
+
+        $this->logger->info('MCP tool called', [
+            'tool' => $call->tool,
+            'outcome' => $outcome,
+            'duration_ms' => $durationMs,
+            'user_id' => $call->userId,
+            'connection_id' => $call->connectionId,
+        ]);
     }
 
     private static function error(string $message): CallToolResult

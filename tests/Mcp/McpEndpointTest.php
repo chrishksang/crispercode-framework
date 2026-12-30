@@ -52,11 +52,11 @@ class McpEndpointTest extends TestCase
             $schemaManager->syncTable($entity);
         }
 
+        $this->logger = new RecordingLogger();
         $entityFactory = new EntityFactory($this->db);
-        $this->connections = new McpConnectionManager($this->db, $entityFactory);
+        $this->connections = new McpConnectionManager($this->db, $entityFactory, $this->logger);
         $this->calls = new McpCallManager($this->db, $entityFactory);
         $this->roles = new UserRoleManager($this->db, $entityFactory);
-        $this->logger = new RecordingLogger();
         $this->user = \TestDataFactory::createUser($this->db);
     }
 
@@ -99,6 +99,20 @@ class McpEndpointTest extends TestCase
         $this->assertSame('greet', $call->tool);
         $this->assertSame(McpCall::OUTCOME_OK, $call->outcome);
         $this->assertNotNull($call->durationMs);
+        $this->assertSame(
+            [[
+                'level' => 'info',
+                'message' => 'MCP tool called',
+                'context' => [
+                    'tool' => 'greet',
+                    'outcome' => McpCall::OUTCOME_OK,
+                    'duration_ms' => $call->durationMs,
+                    'user_id' => $this->user->id,
+                    'connection_id' => $call->connectionId,
+                ],
+            ]],
+            $this->logger->records
+        );
     }
 
     #[DataProvider('protocols')]
@@ -167,7 +181,7 @@ class McpEndpointTest extends TestCase
         $this->assertTrue($result['isError']);
         $this->assertSame('Pick another.', $result['content'][0]['text']);
         $this->assertSame(McpCall::OUTCOME_REFUSED, $this->calls->recentForUser($this->user->id)[0]->outcome);
-        $this->assertSame([], $this->logger->records);
+        $this->assertSame(['refused'], array_column(array_column($this->logger->records, 'context'), 'outcome'));
     }
 
     public function testAnUnexpectedFailureIsLoggedAndNotRevealed(): void
@@ -190,6 +204,7 @@ class McpEndpointTest extends TestCase
         $this->assertFalse($isError($this->key()));
         $this->assertFalse($isError($this->key()));
         $this->assertTrue($isError($this->key()));
+        $this->assertSame(['MCP call over the limit'], $this->logger->messages('warning'));
         $this->assertCount(2, $this->calls->recentForUser($this->user->id));
 
         $other = \TestDataFactory::createUser($this->db);
@@ -218,6 +233,7 @@ class McpEndpointTest extends TestCase
         $this->db->query('DELETE FROM users WHERE id = %i', $this->user->id);
 
         $this->assertSame(401, $this->send($key, 'tools/list')->getStatusCode());
+        $this->assertSame('no such user', $this->logger->records[0]['context']['reason']);
     }
 
     public function testAnUnverifiedUserIsRefusedIfTheAppAsks(): void
@@ -227,6 +243,7 @@ class McpEndpointTest extends TestCase
 
         $this->db->query('UPDATE users SET email_verified = 0');
         $this->assertSame(401, $this->send($key, 'tools/list', endpoint: $endpoint)->getStatusCode());
+        $this->assertSame('email not verified', $this->logger->records[0]['context']['reason']);
         $this->assertSame(200, $this->send($key, 'tools/list')->getStatusCode());
 
         $this->db->query('UPDATE users SET email_verified = 1');
@@ -294,7 +311,7 @@ class McpEndpointTest extends TestCase
 
         $this->assertFalse($body['result']['isError'] ?? false);
         $this->assertStringContainsString('hello', $body['result']['content'][0]['text']);
-        $this->assertSame(['MCP call not logged'], $this->logger->messages('error'));
+        $this->assertSame(['MCP call not saved'], $this->logger->messages('error'));
     }
 
     public function testTwoToolsCannotShareAName(): void

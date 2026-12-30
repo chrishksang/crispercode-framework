@@ -13,11 +13,13 @@ use InvalidArgumentException;
 use MeekroDB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Tests\CrisperCode\Fixtures\RecordingLogger;
 
 class McpConnectionManagerTest extends TestCase
 {
     private MeekroDB $db;
     private McpConnectionManager $manager;
+    private RecordingLogger $logger;
 
     protected function setUp(): void
     {
@@ -25,7 +27,8 @@ class McpConnectionManagerTest extends TestCase
         $schemaManager = new SchemaManager($this->db);
         $schemaManager->setQuiet(true);
         $schemaManager->syncTable(McpConnection::class);
-        $this->manager = new McpConnectionManager($this->db, new EntityFactory($this->db), 'myapp');
+        $this->logger = new RecordingLogger();
+        $this->manager = new McpConnectionManager($this->db, new EntityFactory($this->db), $this->logger, 'myapp');
     }
 
     public function testAKeyFindsItsConnectionAndIsNotStored(): void
@@ -76,6 +79,33 @@ class McpConnectionManagerTest extends TestCase
 
         $this->assertSame(2, $this->manager->revokeAllForUser(7));
         $this->assertNotNull($this->manager->authenticate($other['key']));
+    }
+
+    public function testWhyAKeyIsRejectedIsLoggedWithoutTheKey(): void
+    {
+        ['connection' => $revoked, 'key' => $revokedKey] = $this->manager->create(7, 'Old', [McpScope::READ], null);
+        $this->manager->revoke(7, $revoked->id);
+        ['connection' => $expired, 'key' => $expiredKey] = $this->manager->create(8, 'Older', [McpScope::READ], 1);
+        $this->db->query(
+            'UPDATE mcp_connections SET expires_at = %s WHERE id = %i',
+            gmdate('Y-m-d H:i:s', time() - 1),
+            $expired->id
+        );
+
+        foreach (['nonsense', 'myapp_' . str_repeat('0', 64), $revokedKey, $expiredKey] as $key) {
+            $this->assertNull($this->manager->authenticate($key));
+        }
+
+        $this->assertSame(array_fill(0, 4, 'MCP key rejected'), $this->logger->messages('warning'));
+        $this->assertSame(
+            [
+                ['reason' => 'malformed', 'user_id' => null, 'connection_id' => null],
+                ['reason' => 'unknown', 'user_id' => null, 'connection_id' => null],
+                ['reason' => 'revoked', 'user_id' => 7, 'connection_id' => $revoked->id],
+                ['reason' => 'expired', 'user_id' => 8, 'connection_id' => $expired->id],
+            ],
+            array_column($this->logger->records, 'context')
+        );
     }
 
     public function testLastUseIsWrittenAtMostOnceAMinute(): void

@@ -76,6 +76,12 @@ class McpEndpoint implements RequestHandlerInterface
 
         $user = $this->entityFactory->findById(User::class, $connection->userId);
         if (!$user instanceof User || ($this->requireVerifiedEmail && !$user->emailVerified)) {
+            $this->logger->warning('MCP key rejected', [
+                'reason' => $user instanceof User ? 'email not verified' : 'no such user',
+                'user_id' => $connection->userId,
+                'connection_id' => $connection->id,
+            ]);
+
             return null;
         }
 

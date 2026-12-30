@@ -17,9 +17,9 @@ use CrisperCode\Entity\McpConnection;
 class McpCallManager extends EntityManagerBase implements EntityManagerInterface
 {
     /**
-     * Logs a call that is about to run, unless the user has reached the limit over all their connections.
+     * Saves a call that is about to run, unless the user has reached the limit over all their connections.
      *
-     * Simultaneous calls can overshoot the limit slightly. Calls over it are not logged, so they do not
+     * Simultaneous calls can overshoot the limit slightly. Calls over it are not saved, so they do not
      * prolong it.
      *
      * @return McpCall|null Null if the limit is reached.
