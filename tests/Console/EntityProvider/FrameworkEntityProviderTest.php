@@ -10,6 +10,8 @@ use CrisperCode\Entity\EmailVerificationToken;
 use CrisperCode\Entity\EntityBase;
 use CrisperCode\Entity\KeyValue;
 use CrisperCode\Entity\LoginAttempt;
+use CrisperCode\Entity\McpCall;
+use CrisperCode\Entity\McpConnection;
 use CrisperCode\Entity\RememberToken;
 use CrisperCode\Entity\ThrottleEvent;
 use CrisperCode\Entity\User;
@@ -69,6 +71,8 @@ class FrameworkEntityProviderTest extends TestCase
             RememberToken::class,
             EmailVerificationToken::class,
             KeyValue::class,
+            McpConnection::class,
+            McpCall::class,
             \CrisperCode\Entity\QueueJob::class,
         ];
 

@@ -1,5 +1,9 @@
 # Upgrading
 
+## From 0.7.0 to 0.8.0
+
+`schema:sync` creates two tables, `mcp_connections` and `mcp_calls`. They stay empty unless the app offers [tools for AI assistants](docs/mcp.md).
+
 ## From 0.6.1 to 0.7.0
 
 `schema:sync` creates a table named `user_keys`. It stays empty unless the app switches on [stored encryption keys](docs/authentication.md#stored-encryption-keys).

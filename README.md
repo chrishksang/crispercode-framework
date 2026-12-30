@@ -92,6 +92,7 @@ $app->add(ContentSecurityPolicyMiddleware::class);  // optional
 | [Long-running workers](docs/workers.md) | FrankenPHP worker mode: what to reset between requests, and how to test it |
 | [Content Security Policy](docs/content-security-policy.md) | The policy, its nonce, rolling it out |
 | [Errors and Sentry](docs/errors-and-sentry.md) | Error responses, what is logged, what reaches Sentry |
+| [Tools for AI assistants](docs/mcp.md) | An MCP endpoint, personal keys, permissions, writing tools |
 | [Diagnostics](docs/diagnostics.md) | Build, runtime and database facts for a status page |
 
 An app behind a reverse proxy, load balancer or CDN must [configure it as trusted](docs/configuration.md#trusted-proxies), or all its visitors share one login lockout.
