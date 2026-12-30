@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Tests\CrisperCode\Mcp;
 
+use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Database\SchemaManager;
 use CrisperCode\Entity\McpCall;
 use CrisperCode\Entity\McpConnection;
@@ -240,6 +241,62 @@ class McpEndpointTest extends TestCase
         $this->assertSame(405, $this->endpoint()->handle($request)->getStatusCode());
     }
 
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function requestUris(): iterable
+    {
+        yield 'path' => ['/mcp', true];
+        yield 'query' => ['/mcp?x=1', true];
+        yield 'another path to Slim' => ['//evil/mcp', false];
+        yield 'absolute' => ['https://app.example/mcp', false];
+        yield 'below' => ['/mcp/x', false];
+        yield 'longer' => ['/mcpx', false];
+        yield 'trailing slash' => ['/mcp/', false];
+    }
+
+    #[DataProvider('requestUris')]
+    public function testOnlyTheExactPathMatches(string $requestUri, bool $matches): void
+    {
+        $this->assertSame($matches, McpEndpoint::matches($requestUri));
+    }
+
+    public function testAnUnknownMethodIsAnsweredWithoutAPage(): void
+    {
+        $request = (new ServerRequestFactory())->createServerRequest('PROPFIND', 'https://app.example/mcp')
+            ->withHeader('Accept', 'text/html');
+
+        $this->assertSame(401, $this->endpoint()->handle($request)->getStatusCode());
+
+        $response = $this->endpoint()->handle($request->withHeader('Authorization', 'Bearer ' . $this->key()));
+        $this->assertSame(405, $response->getStatusCode());
+        $this->assertStringNotContainsString('html', $response->getHeaderLine('Content-Type'));
+    }
+
+    public function testAFaultIsLoggedAndAnsweredInJson(): void
+    {
+        $key = $this->key();
+        $this->db->query('DROP TABLE mcp_connections');
+
+        $response = $this->send($key, 'tools/list');
+
+        $this->assertSame(500, $response->getStatusCode());
+        $this->assertSame('server_error', $this->json($response)['error']);
+        $this->assertStringNotContainsString('mcp_connections', (string) $response->getBody());
+        $this->assertSame(['MCP request failed'], $this->logger->messages('error'));
+    }
+
+    public function testAFinishedCallSucceedsEvenIfItCannotBeLogged(): void
+    {
+        $this->db->query("CREATE TRIGGER locked BEFORE UPDATE ON mcp_calls BEGIN SELECT RAISE(ABORT, 'locked'); END");
+
+        $body = $this->json($this->send($this->key(), 'tools/call', ['name' => 'greet', 'arguments' => ['who' => 'x']]));
+
+        $this->assertFalse($body['result']['isError'] ?? false);
+        $this->assertStringContainsString('hello', $body['result']['content'][0]['text']);
+        $this->assertSame(['MCP call not logged'], $this->logger->messages('error'));
+    }
+
     public function testTwoToolsCannotShareAName(): void
     {
         $tool = new FixtureTool(new McpToolDefinition('same', 'Same', 'Same.'), static fn (): array => []);
@@ -352,6 +409,8 @@ class McpEndpointTest extends TestCase
                 $tools,
                 $maxCallsPerMinute
             ),
+            $this->logger,
+            new FrameworkConfig('/tmp', environment: FrameworkConfig::ENVIRONMENT_TEST),
             $requireVerifiedEmail
         );
     }

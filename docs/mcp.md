@@ -30,15 +30,15 @@ final class ListPosts implements McpToolInterface
 
     public function call(array $arguments, McpCaller $caller): array
     {
-        return ['posts' => $this->posts->forUser($caller->user->id, $arguments['limit'] ?? 20)];
+        return ['posts' => $this->posts->forUser($caller->user->id, $arguments['limit'])];
     }
 }
 ```
 
 - **Return only what the caller may see.** The framework checks the tool's scope and role, not which rows it reads.
-- Arguments have been checked against `properties`, but defaults are not filled in.
+- Arguments have been checked against `properties`, and top-level defaults are filled in.
 - Throw `McpToolError` to tell the assistant what to do instead. Any other exception is logged, and the assistant is told only that the tool failed.
-- Keep results small, with a limit and a way to get more. Claude Code refuses results over 25,000 tokens by default.
+- Keep results small, with a limit and a way to get more: clients cap the size of a result.
 
 ## Permissions
 
@@ -70,19 +70,16 @@ McpServer::class => \DI\autowire()
     ->constructorParameter('version', '1.0.0')
     ->constructorParameter('instructions', 'My App holds the user\'s posts.')
     ->constructorParameter('tools', [\DI\get(ListPosts::class)]),
+McpEndpoint::class => \DI\autowire()
+    ->constructorParameter('requireVerifiedEmail', false),   // the same as for AuthService
 ```
 
-If `AuthService` has `requireVerifiedEmail`, set it on `McpEndpoint` too.
-
-Clients have no session and no CSRF token, so the endpoint cannot go through the app's normal middleware. Give it a Slim app of its own, and choose between the two before starting a session:
+Clients have no session and no CSRF token, so the endpoint cannot go through the app's middleware. Choose between the two before starting a session:
 
 ```php
-$mcp = new App(new ResponseFactory(), $container);
-$mcp->add(ErrorMiddleware::class);
-$mcp->any('/mcp', McpEndpoint::class);
-
-if (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) === '/mcp') {
-    $mcp->run();
+if (McpEndpoint::matches($_SERVER['REQUEST_URI'])) {
+    $request = ServerRequestCreatorFactory::create()->createServerRequestFromGlobals();
+    (new ResponseEmitter())->emit($container->get(McpEndpoint::class)->handle($request));
 } else {
     session_start();
     $app->run();
@@ -90,6 +87,8 @@ if (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH) === '/mcp') {
 ```
 
 Under a worker, make that choice [inside the loop](workers.md#database-connections), after `beforeRequest()`.
+
+Do not put the endpoint in a Slim app with `ErrorMiddleware`. Under a worker, its error pages would show the last visitor's [Twig globals](workers.md#twig-globals), CSRF token included.
 
 ## Keys
 
@@ -110,6 +109,16 @@ Show the key once: only its hash is stored. Clients send it as `Authorization: B
 
 ## Limits and the log
 
-Each user can make 60 calls a minute over all their connections; `maxCallsPerMinute` changes that. A tool that costs money needs a limit of its own.
+Each user can make 60 calls a minute over all their connections; `maxCallsPerMinute` changes that. A tool that costs money needs a limit of its own, for example ten a day:
+
+```php
+if (!$this->throttle->recordIfAllowed('analyse', 'user:' . $caller->user->id, maxEvents: 10, minutes: 1440)) {
+    throw new McpToolError('The limit of ten a day is reached. Try again tomorrow.');
+}
+```
+
+`$this->throttle` is a `ThrottleEventManager`. Its `cleanupOldEvents()` must keep rows for at least that long.
 
 `mcp_calls` holds which tool was called, when, for how long and how it ended, but not its arguments. `McpCallManager::recentForUser()` reads it. Nothing deletes old rows by itself: schedule `McpCallManager::cleanupOldCalls()`.
+
+With Sentry on, an error report can [include the request body](errors-and-sentry.md#what-reaches-sentry), and so a tool's arguments.

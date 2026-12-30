@@ -12,7 +12,8 @@ interface McpToolInterface
     public function definition(): McpToolDefinition;
 
     /**
-     * Runs only for a caller with the tool's scope and role, with arguments that match its properties.
+     * Runs only for a caller with the tool's scope and role, with arguments that match its properties. Their
+     * defaults are filled in, at the top level only.
      *
      * @param array<string, mixed> $arguments
      * @return array<array-key, mixed> Sent to the assistant as JSON.

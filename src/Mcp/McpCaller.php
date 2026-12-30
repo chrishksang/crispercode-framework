@@ -14,7 +14,7 @@ use CrisperCode\Enum\Roles;
 final readonly class McpCaller
 {
     /**
-     * @param list<Roles> $roles Read from the database for this request.
+     * @param list<Roles> $roles
      */
     public function __construct(
         public User $user,

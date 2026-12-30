@@ -20,7 +20,7 @@ class McpCall extends EntityBase
     public const OUTCOME_STARTED = 'started';
     public const OUTCOME_OK = 'ok';
 
-    /** The tool said no with an McpToolError. */
+    /** The tool threw an McpToolError. */
     public const OUTCOME_REFUSED = 'refused';
 
     /** The tool failed unexpectedly. The exception is in the app's log. */

@@ -4,46 +4,67 @@ declare(strict_types=1);
 
 namespace CrisperCode\Mcp;
 
+use CrisperCode\Config\FrameworkConfig;
 use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\McpConnectionManager;
 use CrisperCode\EntityManager\UserRoleManager;
+use CrisperCode\Utils\TraceArguments;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Server\RequestHandlerInterface;
+use Psr\Log\LoggerInterface;
 use Slim\Psr7\Factory\ResponseFactory;
 
 /**
- * The app's MCP address. Checks the personal key in the Authorization header, then hands over to McpServer.
+ * Answers everything sent to the app's MCP address, always in JSON.
  *
- * Route to it outside the CSRF guard and the session: see docs/mcp.md.
+ * It must run instead of the app's Slim app, not inside it: see docs/mcp.md.
  */
 class McpEndpoint implements RequestHandlerInterface
 {
+    public const PATH = '/mcp';
+
     /**
-     * @param bool $requireVerifiedEmail Set it if AuthService has it.
+     * @param bool $requireVerifiedEmail The same as for AuthService.
      */
     public function __construct(
         private readonly McpConnectionManager $connections,
         private readonly UserRoleManager $userRoles,
         private readonly EntityFactory $entityFactory,
         private readonly McpServer $server,
-        private readonly bool $requireVerifiedEmail = false
+        private readonly LoggerInterface $logger,
+        FrameworkConfig $config,
+        private readonly bool $requireVerifiedEmail
     ) {
+        TraceArguments::hideWhereDeployed($config->getEnvironment());
+    }
+
+    /**
+     * Compares the text as sent: a URL parser takes "//other/mcp" for this path too, and Slim does not.
+     *
+     * @param string $requestUri `$_SERVER['REQUEST_URI']`
+     */
+    public static function matches(string $requestUri): bool
+    {
+        return explode('?', $requestUri, 2)[0] === self::PATH;
     }
 
     public function handle(ServerRequestInterface $request): ResponseInterface
     {
-        $caller = $this->authenticate($request);
-
-        $response = $caller === null ? $this->unauthorised() : $this->server->handle($request, $caller);
+        try {
+            $caller = $this->authenticate($request);
+            $response = $caller === null ? $this->unauthorised() : $this->server->handle($request, $caller);
+        } catch (\Throwable $e) {
+            $this->logger->error('MCP request failed', ['exception' => $e]);
+            $response = $this->error(500, 'server_error', 'The request failed because of a fault. It has been logged.');
+        }
 
         return $response->withHeader('Cache-Control', 'no-store');
     }
 
     private function authenticate(ServerRequestInterface $request): ?McpCaller
     {
-        // The scheme is case-insensitive.
         if (preg_match('/\ABearer +(\S+)\z/i', trim($request->getHeaderLine('Authorization')), $matches) !== 1) {
             return null;
         }
@@ -63,14 +84,19 @@ class McpEndpoint implements RequestHandlerInterface
 
     private function unauthorised(): ResponseInterface
     {
-        $response = (new ResponseFactory())->createResponse(401)
-            ->withHeader('WWW-Authenticate', 'Bearer')
-            ->withHeader('Content-Type', 'application/json');
-        $response->getBody()->write(json_encode([
-            'error' => 'unauthorized',
-            'error_description' => 'Send a valid key as "Authorization: Bearer <key>". It may be missing, wrong,'
-                . ' expired or revoked.',
-        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+        return $this->error(
+            401,
+            'unauthorized',
+            'Send a valid key as "Authorization: Bearer <key>". It may be missing, wrong, expired or revoked.'
+        )->withHeader('WWW-Authenticate', 'Bearer');
+    }
+
+    private function error(int $status, string $code, string $description): ResponseInterface
+    {
+        $response = (new ResponseFactory())->createResponse($status)->withHeader('Content-Type', 'application/json');
+        $response->getBody()->write(
+            json_encode(['error' => $code, 'error_description' => $description], JSON_THROW_ON_ERROR)
+        );
 
         return $response;
     }

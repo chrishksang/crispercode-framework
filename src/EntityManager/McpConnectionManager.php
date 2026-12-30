@@ -7,8 +7,10 @@ namespace CrisperCode\EntityManager;
 use CrisperCode\Attribute\EntityManagerAttribute;
 use CrisperCode\Entity\McpConnection;
 use CrisperCode\EntityFactory;
+use CrisperCode\Mcp\McpScope;
 use InvalidArgumentException;
 use MeekroDB;
+use MeekroDBException;
 
 /**
  * Personal keys that let AI assistants and agents use the app's MCP tools as a user.
@@ -91,13 +93,8 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
             return null;
         }
 
-        $row = $this->db->queryFirstRow('SELECT * FROM mcp_connections WHERE token_hash = %s', self::hashKey($key));
-        if ($row === null) {
-            return null;
-        }
-
-        $connection = $this->loadFromValues($row);
-        if (!$connection->isActive()) {
+        $connection = $this->entityFactory->findOneBy(McpConnection::class, ['token_hash' => self::hashKey($key)]);
+        if ($connection === null || !$connection->isActive()) {
             return null;
         }
 
@@ -154,7 +151,7 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
     /**
      * Fast on purpose: the key is random, not a guessable password.
      */
-    public static function hashKey(#[\SensitiveParameter] string $key): string
+    private static function hashKey(#[\SensitiveParameter] string $key): string
     {
         return hash_hmac('sha256', $key, self::KEY_HASH_KEY);
     }
@@ -170,11 +167,15 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
         }
 
         $connection->lastUsedAt = gmdate('Y-m-d H:i:s');
-        $this->db->query(
-            'UPDATE mcp_connections SET last_used_at = %s WHERE id = %i',
-            $connection->lastUsedAt,
-            $connection->id
-        );
+        try {
+            $this->db->query(
+                'UPDATE mcp_connections SET last_used_at = %s WHERE id = %i',
+                $connection->lastUsedAt,
+                $connection->id
+            );
+        } catch (MeekroDBException) {
+            // Such as a locked SQLite file. Not worth refusing a valid key for.
+        }
     }
 
     /**
@@ -182,11 +183,7 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
      */
     private static function storableScopes(array $scopes): string
     {
-        foreach ($scopes as $scope) {
-            if (preg_match('/\A[a-z0-9_:.-]{1,32}\z/', $scope) !== 1) {
-                throw new InvalidArgumentException("Invalid MCP scope: {$scope}");
-            }
-        }
+        array_walk($scopes, McpScope::assertValid(...));
 
         $stored = implode(' ', array_unique($scopes));
         if ($stored === '' || strlen($stored) > McpConnection::SCOPES_MAX_LENGTH) {

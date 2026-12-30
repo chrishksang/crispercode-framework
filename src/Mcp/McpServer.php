@@ -26,19 +26,17 @@ use Slim\Psr7\Factory\StreamFactory;
 /**
  * Answers MCP requests with the tools the caller may use.
  *
- * The only class that touches mcp/sdk, whose releases still break its API.
+ * Keep mcp/sdk's types in this class and McpSdkLogger: its minor releases can break the API.
  */
 class McpServer
 {
-    public const DEFAULT_MAX_CALLS_PER_MINUTE = 60;
-
     private const MAX_BODY_BYTES = 1024 * 1024;
 
     /** @var array<string, array{McpToolDefinition, McpToolInterface}> */
     private array $tools = [];
 
     /**
-     * @param string $name Identifies the app to clients, such as "rns".
+     * @param string $name Identifies the app to clients, such as "myapp".
      * @param string $title The app's name for people.
      * @param string $instructions Tells the assistant what the app holds and how to use its tools together.
      * @param iterable<McpToolInterface> $tools
@@ -54,7 +52,7 @@ class McpServer
         private readonly string $version,
         private readonly string $instructions,
         iterable $tools,
-        private readonly int $maxCallsPerMinute = self::DEFAULT_MAX_CALLS_PER_MINUTE
+        private readonly int $maxCallsPerMinute = 60
     ) {
         foreach ($tools as $tool) {
             $definition = $tool->definition();
@@ -67,12 +65,13 @@ class McpServer
 
     public function handle(ServerRequestInterface $request, McpCaller $caller): ResponseInterface
     {
+        $logger = new McpSdkLogger($this->logger);
+
         // Built per request: which tools exist depends on the caller.
         $builder = Server::builder()
             ->setServerInfo($this->name, $this->version, title: $this->title)
             ->setInstructions($this->instructions)
-            ->setPaginationLimit(max(1, count($this->tools)))
-            ->setLogger(new McpSdkLogger($this->logger))
+            ->setLogger($logger)
             ->setCapabilities(new ServerCapabilities(tools: true, resources: false, prompts: false));
 
         foreach ($this->tools as [$definition, $tool]) {
@@ -81,13 +80,13 @@ class McpServer
             }
         }
 
-        // The SDK's own middleware allows only localhost, against pages that reach a local server through the
-        // visitor's browser. Here such a page would have no key: browsers do not add one by themselves.
+        // Replaces the SDK's default, which allows only localhost to stop DNS rebinding. That attack gains
+        // nothing here: a browser does not send the key by itself.
         return $builder->build()->run(new StreamableHttpTransport(
             $request,
             new ResponseFactory(),
             new StreamFactory(),
-            new McpSdkLogger($this->logger),
+            $logger,
             [new PassthroughMiddleware()],
             self::MAX_BODY_BYTES
         ));
@@ -156,7 +155,7 @@ class McpServer
 
         try {
             $json = json_encode(
-                $tool->call($arguments, $caller),
+                $tool->call($definition->arguments($arguments), $caller),
                 JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE
             );
             $outcome = McpCall::OUTCOME_OK;
@@ -171,7 +170,19 @@ class McpServer
 
             return self::error('The tool failed because of a fault in ' . $this->title . '. It has been logged.');
         } finally {
-            $this->calls->finish($call, $outcome, intdiv(hrtime(true) - $startedAt, 1_000_000));
+            $this->finish($call, $outcome, intdiv(hrtime(true) - $startedAt, 1_000_000));
+        }
+    }
+
+    /**
+     * Does not throw: told that a finished call failed, the assistant could repeat what it changed.
+     */
+    private function finish(McpCall $call, string $outcome, int $durationMs): void
+    {
+        try {
+            $this->calls->finish($call, $outcome, $durationMs);
+        } catch (\Throwable $e) {
+            $this->logger->error('MCP call not logged', ['tool' => $call->tool, 'exception' => $e]);
         }
     }
 

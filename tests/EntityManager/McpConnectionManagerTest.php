@@ -5,10 +5,8 @@ declare(strict_types=1);
 namespace Tests\CrisperCode\EntityManager;
 
 use CrisperCode\Database\SchemaManager;
-use CrisperCode\Entity\McpCall;
 use CrisperCode\Entity\McpConnection;
 use CrisperCode\EntityFactory;
-use CrisperCode\EntityManager\McpCallManager;
 use CrisperCode\EntityManager\McpConnectionManager;
 use CrisperCode\Mcp\McpScope;
 use InvalidArgumentException;
@@ -27,16 +25,15 @@ class McpConnectionManagerTest extends TestCase
         $schemaManager = new SchemaManager($this->db);
         $schemaManager->setQuiet(true);
         $schemaManager->syncTable(McpConnection::class);
-        $schemaManager->syncTable(McpCall::class);
-        $this->manager = new McpConnectionManager($this->db, new EntityFactory($this->db), 'rns');
+        $this->manager = new McpConnectionManager($this->db, new EntityFactory($this->db), 'myapp');
     }
 
     public function testAKeyFindsItsConnectionAndIsNotStored(): void
     {
         ['connection' => $created, 'key' => $key] = $this->manager->create(7, ' Claude ', [McpScope::READ], 90);
 
-        $this->assertMatchesRegularExpression('/^rns_[0-9a-f]{64}$/', $key);
-        $this->assertStringNotContainsString(substr($key, 4), (string) json_encode($this->row($created->id)));
+        $this->assertMatchesRegularExpression('/^myapp_[0-9a-f]{64}$/', $key);
+        $this->assertStringNotContainsString(substr($key, 6), (string) json_encode($this->row($created->id)));
 
         $found = $this->manager->authenticate($key);
         $this->assertNotNull($found);
@@ -118,16 +115,14 @@ class McpConnectionManagerTest extends TestCase
         $this->manager->create(7, $name, $scopes, $days);
     }
 
-    public function testOldCallsAreDeleted(): void
+    public function testAKeyWorksWhenItsUseCannotBeRecorded(): void
     {
-        $calls = new McpCallManager($this->db, new EntityFactory($this->db));
-        $connection = $this->manager->create(7, 'Claude', [McpScope::READ], null)['connection'];
-        $calls->start($connection, 'old', 10);
-        $this->db->query('UPDATE mcp_calls SET created_at = %s', gmdate('Y-m-d H:i:s', time() - 91 * 86400));
-        $calls->start($connection, 'new', 10);
+        $key = $this->manager->create(7, 'Claude', [McpScope::READ], null)['key'];
+        $this->db->query(
+            "CREATE TRIGGER locked BEFORE UPDATE ON mcp_connections BEGIN SELECT RAISE(ABORT, 'locked'); END"
+        );
 
-        $this->assertSame(1, $calls->cleanupOldCalls());
-        $this->assertSame(['new'], array_column($calls->recentForUser(7), 'tool'));
+        $this->assertNotNull($this->manager->authenticate($key));
     }
 
     /**

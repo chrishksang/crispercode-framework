@@ -31,7 +31,7 @@ class McpConnection extends EntityBase
     public string $name;
 
     /**
-     * McpConnectionManager::hashKey() of the key, never the key itself.
+     * A hash of the key, never the key itself.
      */
     #[Column(type: 'VARCHAR', length: 64)]
     public string $tokenHash;

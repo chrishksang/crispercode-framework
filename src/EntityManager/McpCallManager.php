@@ -19,7 +19,7 @@ class McpCallManager extends EntityManagerBase implements EntityManagerInterface
     /**
      * Logs a call that is about to run, unless the user has reached the limit over all their connections.
      *
-     * Simultaneous calls can overshoot the limit slightly. Refused calls are not logged, so they do not
+     * Simultaneous calls can overshoot the limit slightly. Calls over it are not logged, so they do not
      * prolong it.
      *
      * @return McpCall|null Null if the limit is reached.
@@ -61,7 +61,7 @@ class McpCallManager extends EntityManagerBase implements EntityManagerInterface
         return array_map(
             $this->loadFromValues(...),
             $this->db->query(
-                'SELECT * FROM mcp_calls WHERE user_id = %i ORDER BY id DESC LIMIT %i',
+                'SELECT * FROM mcp_calls WHERE user_id = %i ORDER BY created_at DESC, id DESC LIMIT %i',
                 $userId,
                 $limit
             )

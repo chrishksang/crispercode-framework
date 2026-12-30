@@ -10,8 +10,9 @@ use Psr\Log\LoggerInterface;
 use Psr\Log\LogLevel;
 
 /**
- * Passes on only the SDK's errors, without what the caller sent. An assistant naming a tool that it cannot use
- * is not one.
+ * Passes on only the SDK's errors, and drops their context, which can hold what the caller sent.
+ *
+ * The SDK also logs calls to unknown tools as errors. Those are the assistant's mistake, so they are left out.
  *
  * @internal
  */
