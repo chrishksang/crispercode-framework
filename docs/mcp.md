@@ -122,4 +122,14 @@ if (!$this->throttle->recordIfAllowed('analyse', 'user:' . $caller->user->id, ma
 
 `mcp_calls` holds which tool was called, when, for how long and how it ended, but not its arguments. `McpCallManager::recentForUser()` reads it. Nothing deletes old rows by itself: schedule `McpCallManager::cleanupOldCalls()`.
 
+These go to the app's log, and to Sentry if its logs are on, with the user's and connection's ids:
+
+| Message | Level | Also holds |
+|---|---|---|
+| `MCP tool called` | info | the tool, `outcome` (`ok`, `refused` or `failed`) and `duration_ms` |
+| `MCP call over the limit` | warning | the tool |
+| `MCP key rejected` | warning | `reason` (`unknown`, `revoked`, `expired`, `no such user` or `email not verified`). `unknown` has no ids |
+
+A request without a key is not logged.
+
 With Sentry on, an error report can [include the request body](errors-and-sentry.md#what-reaches-sentry), and so a tool's arguments.

@@ -89,11 +89,7 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
      */
     public function authenticate(#[\SensitiveParameter] string $key): ?McpConnection
     {
-        if (preg_match('/\A' . $this->keyPrefix . '_[0-9a-f]{64}\z/', $key) !== 1) {
-            return null;
-        }
-
-        $connection = $this->entityFactory->findOneBy(McpConnection::class, ['token_hash' => self::hashKey($key)]);
+        $connection = $this->findByKey($key);
         if ($connection === null || !$connection->isActive()) {
             return null;
         }
@@ -101,6 +97,19 @@ class McpConnectionManager extends EntityManagerBase implements EntityManagerInt
         $this->noteUse($connection);
 
         return $connection;
+    }
+
+    /**
+     * Finds the connection a key belongs to, even if it is revoked or expired. To let a caller in, use
+     * authenticate().
+     */
+    public function findByKey(#[\SensitiveParameter] string $key): ?McpConnection
+    {
+        if (preg_match('/\A' . $this->keyPrefix . '_[0-9a-f]{64}\z/', $key) !== 1) {
+            return null;
+        }
+
+        return $this->entityFactory->findOneBy(McpConnection::class, ['token_hash' => self::hashKey($key)]);
     }
 
     /**
