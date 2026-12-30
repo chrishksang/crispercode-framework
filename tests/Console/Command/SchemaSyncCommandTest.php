@@ -260,8 +260,8 @@ class SchemaSyncCommandTest extends TestCase
 
         $this->assertEquals(0, $exitCode);
         $display = $tester->getDisplay();
-        $this->assertStringContainsString('9 entities', $display);
-        $this->assertStringContainsString('Total: 9', $display);
+        $this->assertStringContainsString('11 entities', $display);
+        $this->assertStringContainsString('Total: 11', $display);
     }
 
     public function testCommandHasWithCacheTableOption(): void

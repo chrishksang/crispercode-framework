@@ -27,12 +27,14 @@
         "squizlabs/php_codesniffer": "^3.13.6",
         "rector/rector": "^2.0",
         "sentry/sentry": "^5.0",
-        "aws/aws-sdk-php": "^3.371.4"
+        "aws/aws-sdk-php": "^3.371.4",
+        "mcp/sdk": "^0.10.0"
     },
     "suggest": {
         "ext-intl": "Required by CrisperCode\\Service\\UserKeyService (stored user encryption keys)",
         "ext-sodium": "Required by CrisperCode\\Service\\UserKeyService (stored user encryption keys)",
         "aws/aws-sdk-php": "Required by CrisperCode\\Service\\Email\\SesEmailService (sending email through Amazon SES), ^3.371.4",
+        "mcp/sdk": "Required by CrisperCode\\Mcp (serving tools to AI assistants), ^0.10.0",
         "sentry/sentry": "Required by CrisperCode\\Sentry (error reporting and tracing), ^5.0",
         "phpstan/phpstan": "Runs the rule in extension.neon that checks where RequestResetMiddleware is added, ^2.1"
     },
@@ -46,7 +48,13 @@
     "conflict": {
         "sentry/sentry": "<5.0",
         "aws/aws-sdk-php": "<3.371.4",
+        "mcp/sdk": "<0.10 || >=0.11",
         "mtdowling/jmespath.php": "<2.9.1"
+    },
+    "config": {
+        "allow-plugins": {
+            "php-http/discovery": false
+        }
     },
     "autoload": {
         "psr-4": {
