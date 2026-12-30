@@ -81,7 +81,18 @@ class McpConnection extends EntityBase
 
     public function isActive(): bool
     {
-        return $this->revokedAt === null
-            && ($this->expiresAt === null || $this->expiresAt > gmdate('Y-m-d H:i:s'));
+        return $this->inactiveReason() === null;
+    }
+
+    /**
+     * @return 'revoked'|'expired'|null Null if it is active.
+     */
+    public function inactiveReason(): ?string
+    {
+        return match (true) {
+            $this->revokedAt !== null => 'revoked',
+            $this->expiresAt !== null && $this->expiresAt <= gmdate('Y-m-d H:i:s') => 'expired',
+            default => null,
+        };
     }
 }

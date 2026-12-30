@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace CrisperCode\Mcp;
 
 use CrisperCode\Config\FrameworkConfig;
+use CrisperCode\Entity\McpConnection;
 use CrisperCode\Entity\User;
 use CrisperCode\EntityFactory;
 use CrisperCode\EntityManager\McpConnectionManager;
@@ -71,21 +72,31 @@ class McpEndpoint implements RequestHandlerInterface
 
         $connection = $this->connections->authenticate($matches[1]);
         if ($connection === null) {
-            return null;
+            $inactive = $this->connections->findByKey($matches[1]);
+
+            return $this->reject($inactive?->inactiveReason() ?? 'unknown', $inactive);
         }
 
         $user = $this->entityFactory->findById(User::class, $connection->userId);
-        if (!$user instanceof User || ($this->requireVerifiedEmail && !$user->emailVerified)) {
-            $this->logger->warning('MCP key rejected', [
-                'reason' => $user instanceof User ? 'email not verified' : 'no such user',
-                'user_id' => $connection->userId,
-                'connection_id' => $connection->id,
-            ]);
-
-            return null;
+        if (!$user instanceof User) {
+            return $this->reject('no such user', $connection);
+        }
+        if ($this->requireVerifiedEmail && !$user->emailVerified) {
+            return $this->reject('email not verified', $connection);
         }
 
         return new McpCaller($user, $connection, array_values($this->userRoles->getRoles($user->id)));
+    }
+
+    private function reject(string $reason, ?McpConnection $connection): null
+    {
+        $this->logger->warning('MCP key rejected', [
+            'reason' => $reason,
+            'user_id' => $connection?->userId,
+            'connection_id' => $connection?->id,
+        ]);
+
+        return null;
     }
 
     private function unauthorised(): ResponseInterface
